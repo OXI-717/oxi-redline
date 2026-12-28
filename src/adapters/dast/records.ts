@@ -37,6 +37,54 @@ export interface EvidenceBuildInput {
   evidenceId?: string;
   /** Extra tool-specific redaction. `raw_sha256` still covers the unredacted input. */
   redact?: (raw: string) => string;
+  /** Credential values the run used. They are removed before the shared sanitizer runs. */
+  secrets?: readonly string[];
+}
+
+const SECRET_MARKER = "[REDACTED:role-credential]";
+const HEADER_FLAGS = new Set(["-H", "--header"]);
+
+/** Values of role headers plus the credential parts a tool may print on their own. */
+export function headerSecrets(headers: readonly Record<string, string>[]): string[] {
+  const secrets = new Set<string>();
+  for (const [name, value] of headers.flatMap((entry) => Object.entries(entry))) {
+    secrets.add(value);
+    const parts: string[] = [];
+    const scheme = /^(?:bearer|basic|token|apikey)\s+(.+)$/i.exec(value.trim());
+    if (scheme !== null) parts.push(scheme[1]!);
+    if (name.toLowerCase() === "cookie") {
+      for (const pair of value.split(";")) parts.push(pair.slice(pair.indexOf("=") + 1).trim());
+    }
+    for (const part of parts) if (part.length >= 6) secrets.add(part);
+  }
+  return [...secrets];
+}
+
+/** Removes each secret in its plain, JSON-escaped, URL-encoded and base64 spellings. */
+export function scrubSecrets(text: string, secrets: readonly string[]): string {
+  const spellings = new Set<string>();
+  for (const secret of secrets) {
+    if (secret === "") continue;
+    spellings.add(secret);
+    spellings.add(JSON.stringify(secret).slice(1, -1));
+    spellings.add(encodeURIComponent(secret));
+    if (secret.length >= 6) spellings.add(Buffer.from(secret, "utf8").toString("base64"));
+  }
+  let scrubbed = text;
+  for (const spelling of [...spellings].sort((left, right) => right.length - left.length)) {
+    scrubbed = scrubbed.replaceAll(spelling, SECRET_MARKER);
+  }
+  return scrubbed;
+}
+
+/** A header argument keeps its name only: any header may carry a credential. */
+function dropHeaderValues(argv: readonly string[]): string[] {
+  const keepName = (header: string): string => `${header.split(":", 1)[0]}: [REDACTED:header]`;
+  return argv.map((argument, index) => {
+    if (index > 0 && HEADER_FLAGS.has(argv[index - 1]!)) return keepName(argument);
+    const inline = /^(--header=|-H=?)(.*:.*)$/s.exec(argument);
+    return inline === null ? argument : `${inline[1]}${keepName(inline[2]!)}`;
+  });
 }
 
 /**
@@ -53,8 +101,15 @@ export function buildEvidenceRecord(input: EvidenceBuildInput): EvidenceRecord {
     }
     prepared = input.redact(input.raw);
   }
+  const secrets = input.secrets ?? [];
+  if (secrets.length > 0) {
+    const text = typeof prepared === "string" ? prepared : Buffer.from(prepared).toString("utf8");
+    prepared = scrubSecrets(text, secrets);
+  }
   const slice = prepareEvidence(prepared);
-  const argv = sanitizeArgv(input.argv).map((argument) => sanitizeField(argument, MAX_ARGUMENT_CHARACTERS));
+  const argv = sanitizeArgv(dropHeaderValues(input.argv).map((argument) => scrubSecrets(argument, secrets))).map(
+    (argument) => sanitizeField(argument, MAX_ARGUMENT_CHARACTERS),
+  );
   if (argv.length > MAX_ARGV_ENTRIES) {
     throw new DastAdapterError("invalid_option", `argv must not exceed ${MAX_ARGV_ENTRIES} entries`);
   }
@@ -184,7 +239,8 @@ export function buildCoverageEntry(input: CoverageBuildInput): CoverageEntry {
     coverage_ref: coverageRef,
     status: input.status,
     llm_status: null,
-    guarantee_level: input.guaranteeLevel ?? "sandbox-proxy-passthrough",
+    // No sandbox starts these tools, so a caller has to claim a level explicitly.
+    guarantee_level: input.guaranteeLevel ?? "none",
     reason,
     ts: input.ts ?? nowUtc(),
     evidence_id: input.evidenceId ?? null,

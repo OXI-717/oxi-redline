@@ -9,6 +9,7 @@ import {
 import { validateArgv, verifyPinnedFile } from "./process";
 import { proxyEnvironment, requireProxyUrl } from "./proxy";
 import { buildCoverageEntry, buildEvidenceRecord, buildFinding, hostRef, routeRef } from "./records";
+import { answeredByTarget, exitProblem, targetKey, targetReach } from "./reach";
 import { assertUrlInScope } from "./scope";
 import {
   DastAdapterError,
@@ -95,6 +96,8 @@ export function buildNucleiCommand(options: NucleiOptions): DastCommand {
     "-proxy",
     proxyUrl,
     "-jsonl",
+    // Without match status an unreachable target and a clean one both print nothing.
+    "-ms",
     "-silent",
     "-nc",
     "-pt",
@@ -142,8 +145,55 @@ function requestMethod(record: Record<string, unknown>): string {
   return "GET";
 }
 
+function nucleiRecords(raw: string): Record<string, unknown>[] {
+  return parseNdjsonLines(raw, "nuclei");
+}
+
+function responseParts(record: Record<string, unknown>): { status: number | null; body: string | null } {
+  const response = asString(record.response);
+  const status = response === null ? null : /^HTTP\/\S+ (\d{3})/.exec(response);
+  if (response === null || status === null) return { status: null, body: null };
+  const separator = response.indexOf("\r\n\r\n");
+  return { status: Number(status[1]), body: separator === -1 ? null : response.slice(separator + 4) };
+}
+
+/** Targets for which every recorded template run got an answer from the target. */
+function answeredTargets(records: readonly Record<string, unknown>[]): Set<string> {
+  const answered = new Set<string>();
+  const failed = new Set<string>();
+  for (const record of records) {
+    const port = asString(record.port);
+    const host = asString(record.host);
+    const url = asString(record.url) ?? asString(record["matched-at"]);
+    const key = targetKey(url ?? (host === null ? "" : port === null ? host : `${host}:${port}`));
+    if (key === null) continue;
+    const { status, body } = responseParts(record);
+    if (asString(record.error) === null && answeredByTarget(status, body)) answered.add(key);
+    else failed.add(key);
+  }
+  for (const key of failed) answered.delete(key);
+  return answered;
+}
+
+/** Requests and responses of templates that did not match add only noise and target data. */
+function compactNucleiOutput(records: readonly Record<string, unknown>[]): string {
+  const matched: string[] = [];
+  const unmatched: string[] = [];
+  for (const record of records) {
+    const { "template-encoded": _encoded, ...rest } = record;
+    if (record["matcher-status"] !== false) {
+      matched.push(JSON.stringify(rest));
+      continue;
+    }
+    const { request: _request, response: _response, "curl-command": _curl, info: _info, ...summary } = rest;
+    unmatched.push(JSON.stringify({ ...summary, "response-status": responseParts(record).status }));
+  }
+  return [...matched, ...unmatched].join("\n");
+}
+
+/** Matches only: a record with `matcher-status: false` reports a template that did not match. */
 export function parseNucleiOutput(raw: string): NucleiResult[] {
-  return parseNdjsonLines(raw, "nuclei").map((record) => {
+  return nucleiRecords(raw).filter((record) => record["matcher-status"] !== false).map((record) => {
     const type = asString(record.type);
     if (type !== null && type !== "http") {
       throw new DastAdapterError("parse_failed", "nuclei returned a non-http result");
@@ -192,6 +242,7 @@ function pathFromMatchedAt(matchedAt: string): string {
 export function convertNucleiOutput(options: NucleiConversionOptions): DastConversionResult {
   const capturedAt = options.capturedAt ?? options.clock?.() ?? nowUtc();
   const results = parseNucleiOutput(String(options.rawOutput));
+  const records = nucleiRecords(String(options.rawOutput));
   const evidence = buildEvidenceRecord({
     runId: options.runId,
     sourceTool: "nuclei",
@@ -204,9 +255,12 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
     templateSha256: options.templateSha256 ?? null,
     artifact: options.artifact ?? null,
     evidenceId: options.evidenceId,
-    redact: options.redact,
+    redact: () => {
+      const compact = compactNucleiOutput(records);
+      return options.redact === undefined ? compact : options.redact(compact);
+    },
   });
-  const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
+  const guaranteeLevel = options.guaranteeLevel ?? "none";
   const findings = results.map((result) => {
     const payload = [
       `template=${result.templateId}`,
@@ -242,28 +296,22 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
       }),
     );
   }
-  const exitCode = options.exitCode ?? null;
-  const incomplete = exitCode !== null && exitCode !== 0;
+  const reach = targetReach(options.targets ?? [], answeredTargets(records));
+  const problem = exitProblem("nuclei", options.exitCode);
   const findingHosts = new Set(results.map((result) => result.host));
-  const targetHosts = new Set<string>();
-  for (const target of options.targets ?? []) {
-    const host = extractHostname(target);
-    if (host !== null) targetHosts.add(host);
-  }
-  for (const host of new Set([...targetHosts, ...findingHosts])) {
+  let unconfirmed = 0;
+  for (const host of new Set([...reach.hosts, ...findingHosts])) {
     const count = results.filter((result) => result.host === host).length;
+    const missing = reach.unconfirmed(host);
+    if (missing !== null && reach.hosts.includes(host)) unconfirmed += 1;
+    const reason = count > 0 ? `${count} nuclei findings` : (problem ?? missing);
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
         source: "nuclei",
         coverageRef: hostRef(host),
-        status: count > 0 ? "fail" : incomplete ? "no_data" : "pass",
-        reason:
-          count > 0
-            ? `${count} nuclei findings`
-            : incomplete
-              ? `nuclei exited with code ${exitCode} before coverage completed`
-              : null,
+        status: count > 0 ? "fail" : reason === null ? "pass" : "no_data",
+        reason,
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
@@ -308,58 +356,28 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
       ts: capturedAt,
     }),
   );
-  if (incomplete) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "nuclei",
-        coverageRef: "module:nuclei",
-        status: "no_data",
-        reason: `nuclei exited with code ${exitCode}`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (findings.length > 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "nuclei",
-        coverageRef: "module:nuclei",
-        status: "fail",
-        reason: `${findings.length} nuclei findings`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if ((options.targets?.length ?? 0) === 0 && results.length === 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "nuclei",
-        coverageRef: "module:nuclei",
-        status: "no_data",
-        reason: "nuclei returned no records and no targets were recorded",
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "nuclei",
-        coverageRef: "module:nuclei",
-        status: "pass",
-        reason: null,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  }
+  // A scanner that says it failed is incomplete even when it printed findings.
+  const failedRun = typeof options.exitCode === "number" && options.exitCode !== 0;
+  const incompleteReason =
+    problem ??
+    (reach.hosts.length === 0
+      ? "no targets were recorded for this run"
+      : unconfirmed > 0
+        ? `no answer was recorded from ${unconfirmed} of ${reach.hosts.length} target hosts`
+        : null);
+  const moduleStatus =
+    !failedRun && findings.length > 0 ? "fail" : incompleteReason === null ? "pass" : "no_data";
+  coverage.push(
+    buildCoverageEntry({
+      runId: options.runId,
+      source: "nuclei",
+      coverageRef: "module:nuclei",
+      status: moduleStatus,
+      reason: moduleStatus === "fail" ? `${findings.length} nuclei findings` : incompleteReason,
+      evidenceId: evidence.evidence_id,
+      guaranteeLevel,
+      ts: capturedAt,
+    }),
+  );
   return { findings, evidence, coverage };
 }

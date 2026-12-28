@@ -18,33 +18,65 @@ function pyIdentifier(raw: string): string {
   return (cleaned || "finding").slice(0, 48);
 }
 
-function extractRouteFromPayload(finding: Finding): string {
-  const match = /(?:GET|POST|PUT|PATCH|DELETE|ANY)\s+(\/[^\s"']+)/i.exec(finding.normalized_payload);
-  if (match) return match[1]!;
-  const pathMatch = /(\/[A-Za-z0-9._/{}:-]+)/.exec(finding.normalized_payload);
-  return pathMatch?.[1] ?? "/admin/protected";
+interface StructuralRoute {
+  method: string;
+  route: string;
 }
 
-function extractMethodFromPayload(finding: Finding): string {
-  const matches = [...finding.normalized_payload.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\b/gi)].map((m) =>
-    m[1]!.toUpperCase(),
-  );
-  if (matches.length === 0) return "POST";
+// Only the leading `METHOD[|METHOD] /path` written by a route analyzer counts.
+// A path picked out of a code snippet would invent an endpoint.
+const STRUCTURAL_ROUTE =
+  /^((?:GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|ANY)(?:\|(?:GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|ANY))*) (\/[^\s"']*)/;
+
+function structuralRoute(finding: Finding): StructuralRoute | null {
+  const match = STRUCTURAL_ROUTE.exec(finding.normalized_payload);
+  if (match === null) return null;
+  const methods = match[1]!.split("|").map((method) => (method === "ANY" ? "POST" : method));
   // Multi-method routes (e.g. "GET|DELETE") must be exercised with a
   // MUTATING verb — a GET request cannot demonstrate the missing guard.
-  const mutating = matches.find((m) => m !== "GET" && m !== "HEAD");
-  return mutating ?? matches[0]!;
+  const mutating = methods.find((method) => method !== "GET" && method !== "HEAD" && method !== "OPTIONS");
+  return { method: mutating ?? methods[0]!, route: match[2]! };
 }
+
+function renderSkip(finding: Finding, testFnName: string, todo: string, reason: string): string {
+  const fid = pyStr(finding.finding_id);
+  return [
+    `@pytest.mark.security_regression`,
+    `@pytest.mark.requires_human_review`,
+    `def ${testFnName}(regression_client):`,
+    `    """Negative regression test stub for ${pyStr(finding.title)} (${pyStr(finding.location)})."""`,
+    `    # Finding ID: ${fid}`,
+    `    # TODO(human-reviewer): ${todo}`,
+    `    finding_under_test = ${fid}`,
+    `    pytest.skip(`,
+    `        f"Negative regression test for finding {finding_under_test} ${reason}"`,
+    `    )`,
+  ].join("\n");
+}
+
+const ROUTE_BOUND_CLASSES = [
+  "auth-bypass",
+  "unauthenticated",
+  "ssrf",
+  "mass-assignment",
+  "cors-credentials-wildcard",
+  "exposed-api-docs",
+  "missing-rate-limit",
+];
 
 function renderTestBody(finding: Finding, testFnName: string): string {
   const attack = finding.attack_class.toLowerCase();
   const fid = pyStr(finding.finding_id);
   const loc = pyStr(finding.location);
   const title = pyStr(finding.title);
+  const target = structuralRoute(finding);
+  if (target === null && ROUTE_BOUND_CLASSES.some((name) => attack.includes(name))) {
+    return renderSkip(finding, testFnName, "name the method and route before enabling in CI.", "has no known route");
+  }
+  const route = pyStr(target?.route ?? "");
 
   if (attack.includes("auth-bypass") || attack.includes("unauthenticated")) {
-    const method = pyStr(extractMethodFromPayload(finding));
-    const route = pyStr(extractRouteFromPayload(finding));
+    const method = pyStr(target!.method);
     return [
       `@pytest.mark.security_regression`,
       `@pytest.mark.requires_human_review`,
@@ -61,7 +93,6 @@ function renderTestBody(finding: Finding, testFnName: string): string {
   }
 
   if (attack.includes("ssrf")) {
-    const route = pyStr(extractRouteFromPayload(finding));
     return [
       `@pytest.mark.security_regression`,
       `@pytest.mark.requires_human_review`,
@@ -82,7 +113,6 @@ function renderTestBody(finding: Finding, testFnName: string): string {
   }
 
   if (attack.includes("mass-assignment")) {
-    const route = pyStr(extractRouteFromPayload(finding));
     return [
       `@pytest.mark.security_regression`,
       `@pytest.mark.requires_human_review`,
@@ -109,7 +139,7 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `def ${testFnName}(regression_client):`,
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
-      `    response = regression_client.get("/", headers={"Origin": "https://untrusted.example.invalid"})`,
+      `    response = regression_client.get(${route}, headers={"Origin": "https://untrusted.example.invalid"})`,
       `    acao = response.headers.get("Access-Control-Allow-Origin", "")`,
       `    acac = response.headers.get("Access-Control-Allow-Credentials", "").lower()`,
       `    assert not (acac == "true" and acao in ("*", "https://untrusted.example.invalid")), (`,
@@ -119,7 +149,6 @@ function renderTestBody(finding: Finding, testFnName: string): string {
   }
 
   if (attack.includes("exposed-api-docs")) {
-    const route = pyStr(extractRouteFromPayload(finding));
     return [
       `@pytest.mark.security_regression`,
       `@pytest.mark.requires_human_review`,
@@ -135,7 +164,6 @@ function renderTestBody(finding: Finding, testFnName: string): string {
   }
 
   if (attack.includes("missing-rate-limit")) {
-    const route = pyStr(extractRouteFromPayload(finding));
     return [
       `@pytest.mark.security_regression`,
       `@pytest.mark.requires_human_review`,
@@ -153,19 +181,12 @@ function renderTestBody(finding: Finding, testFnName: string): string {
     ].join("\n");
   }
 
-  const attackClass = pyStr(finding.attack_class);
-  return [
-    `@pytest.mark.security_regression`,
-    `@pytest.mark.requires_human_review`,
-    `def ${testFnName}(regression_client):`,
-    `    """Negative regression test stub for ${title} (${loc})."""`,
-    `    # Finding ID: ${fid}`,
-    `    # TODO(human-reviewer): tailor request payload and assertion for ${attackClass} before enabling in CI.`,
-    `    finding_under_test = ${fid}`,
-    `    pytest.skip(`,
-    `        f"Negative regression test for finding {finding_under_test} requires human-authored assertions"`,
-    `    )`,
-  ].join("\n");
+  return renderSkip(
+    finding,
+    testFnName,
+    `tailor request payload and assertion for ${pyStr(finding.attack_class)} before enabling in CI.`,
+    "requires human-authored assertions",
+  );
 }
 
 export interface GeneratePytestOptions {

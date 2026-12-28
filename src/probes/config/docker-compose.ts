@@ -7,6 +7,7 @@ import {
   type ConfigAuditResult,
   type FindingDraft,
 } from "./types";
+import { sanitizePreservingLines } from "./redact";
 
 export interface ComposePortBinding {
   raw: string;
@@ -23,6 +24,8 @@ export interface ComposeService {
   line: number;
   image: string | null;
   privileged: boolean;
+  /** The text of `privileged:` as written, after interpolation defaults. */
+  privilegedValue: string | null;
   privilegedLine: number | null;
   networkMode: string | null;
   networkModeLine: number | null;
@@ -40,6 +43,11 @@ export interface ComposeParseResult {
    * instead of claiming a full pass while these are present.
    */
   unsupportedConstructs: string[];
+  /**
+   * Exposure settings written with a variable: the deployment may set a value
+   * other than the default the parser reads, so they can fail but never pass.
+   */
+  interpolatedSettings: string[];
 }
 
 const SENSITIVE_DB_PORTS = new Map<number, string>([
@@ -73,6 +81,39 @@ function stripYamlComment(line: string): string {
     }
   }
   return line;
+}
+
+const INTERPOLATION_DEFAULT = /\$\$|\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^${}]*)\}/g;
+/** A `$VAR` or `${...}` left in a value: its content is unknown to a static check. */
+const UNRESOLVED_VARIABLE = /\$[{A-Za-z_]/;
+
+/** Replaces `${VAR:-default}` and `${VAR-default}` with the default, innermost first. */
+function applyInterpolationDefaults(line: string): string {
+  let text = line;
+  for (let round = 0; round < 8; round += 1) {
+    const next = text.replace(INTERPOLATION_DEFAULT, (match, fallback: string | undefined) => fallback ?? match);
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
+
+/** Service keys whose value decides exposure or privileges. */
+const EXPOSURE_KEYS = new Set([
+  "ports",
+  "volumes",
+  "network_mode",
+  "privileged",
+  "cap_add",
+  "security_opt",
+  "devices",
+  "pid",
+  "ipc",
+  "userns_mode",
+]);
+
+function hasUnresolvedVariable(value: string | null | undefined): boolean {
+  return value !== null && value !== undefined && UNRESOLVED_VARIABLE.test(value.replaceAll("$$", ""));
 }
 
 function unquote(value: string): string {
@@ -263,6 +304,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
   const lines = content.split(/\r?\n/);
   const services: ComposeService[] = [];
   const unsupportedConstructs: string[] = [];
+  const interpolatedSettings: string[] = [];
+  /** Key of the service property the current line belongs to. */
+  let openProperty: string | null = null;
 
   let inServices = false;
   let servicesIndent = -1;
@@ -298,7 +342,14 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
   };
 
+  const checkLongPortValue = (key: string, value: string, lineNum: number): void => {
+    if (["host_ip", "published", "target"].includes(key) && hasUnresolvedVariable(value)) {
+      unsupportedConstructs.push(`unresolved variable in ports entry at line ${lineNum}`);
+    }
+  };
+
   const pushLongPort = (flow: Map<string, string>, lineNum: number): void => {
+    for (const [key, value] of flow) checkLongPortValue(key, value, lineNum);
     const accumulator: LongPortAccumulator = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
     for (const [key, value] of flow) applyLongPortField(accumulator, key, value);
     currentLongPort = accumulator;
@@ -336,6 +387,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       return;
     }
     for (const [key, value] of flow) {
+      if (key === "extends") unsupportedConstructs.push(`extends of service ${service.name} at line ${lineNum}`);
       if (!["image", "privileged", "network_mode", "ports", "volumes"].includes(key)) continue;
       const val = unquote(value);
       if (value.startsWith("*")) {
@@ -344,6 +396,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         service.image = val;
       } else if (key === "privileged") {
         service.privileged = val.toLowerCase() === "true";
+        service.privilegedValue = val;
         service.privilegedLine = lineNum;
       } else if (key === "network_mode") {
         service.networkMode = val;
@@ -356,17 +409,33 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
   };
 
+  /** `text` is taken before defaults are substituted. */
+  const noteVariable = (key: string | null, text: string, lineNum: number): void => {
+    if (key !== null && EXPOSURE_KEYS.has(key) && hasUnresolvedVariable(text)) {
+      interpolatedSettings.push(`the deployment value of a variable in ${key} at line ${lineNum} is unknown`);
+    }
+  };
+
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx]!;
-    const stripped = stripYamlComment(rawLine);
-    if (stripped.trim() === "") continue;
+    const literal = stripYamlComment(lines[idx]!);
+    const stripped = applyInterpolationDefaults(literal);
+    if (stripped.trim() === "") {
+      // An empty default leaves nothing to parse, but the variable still counts.
+      noteVariable(openProperty, literal, idx + 1);
+      continue;
+    }
 
     const indent = stripped.search(/\S/);
     const trimmed = stripped.trim();
     const lineNum = idx + 1;
 
+    if (indent === 0 && /^["']?include["']?\s*:/.test(trimmed)) {
+      unsupportedConstructs.push(`include of another compose file at line ${lineNum}`);
+    }
+
     // Multiline inline array continuation.
     if (flowArray.key !== null) {
+      noteVariable(flowArray.key, literal, lineNum);
       flowArray.buffer += flowArray.buffer.length > 0 ? ` ${trimmed}` : trimmed;
       const closeIdx = scanFlow(flowArray.buffer.slice(1)).end;
       if (closeIdx !== -1) {
@@ -391,6 +460,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       flushLongVolume();
       inServices = false;
       currentService = null;
+      openProperty = null;
       activeListKey = null;
       continue;
     }
@@ -416,6 +486,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         line: lineNum,
         image: null,
         privileged: false,
+        privilegedValue: null,
         privilegedLine: null,
         networkMode: null,
         networkModeLine: null,
@@ -425,12 +496,22 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       };
       services.push(currentService);
       propertyIndent = -1;
-      if (value !== "") applyFlowService(currentService, value, lineNum);
+      openProperty = null;
+      if (value !== "") {
+        applyFlowService(currentService, value, lineNum);
+        const written = literal.trim();
+        const flow = parseFlowMapping(stripAnchor(written.slice(written.indexOf(":") + 1).trim()));
+        for (const [key, text] of flow ?? []) noteVariable(key, text, lineNum);
+      }
       continue;
     }
 
     if (!currentService) continue;
     if (propertyIndent === -1) propertyIndent = indent;
+    if (indent === propertyIndent && !trimmed.startsWith("-")) {
+      openProperty = unquote(/^("[^"]*"|'[^']*'|[a-zA-Z0-9_-]+)\s*:/.exec(trimmed)?.[1] ?? "");
+    }
+    noteVariable(openProperty, literal, lineNum);
 
     // Property directly under service
     if (indent > serviceIndent && activeListKey !== null && indent <= activeListIndent && !trimmed.startsWith("-")) {
@@ -460,6 +541,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         if (kvMatch) {
           currentLongPort = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
           applyLongPortField(currentLongPort, kvMatch[1]!, kvMatch[2]!);
+          checkLongPortValue(kvMatch[1]!, kvMatch[2]!, lineNum);
         } else if (item.length > 0) {
           currentService.ports.push(parsePortShortSyntax(item, lineNum));
         }
@@ -469,6 +551,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(trimmed);
         if (kvMatch) {
           applyLongPortField(currentLongPort, kvMatch[1]!, kvMatch[2]!);
+          checkLongPortValue(kvMatch[1]!, kvMatch[2]!, lineNum);
           continue;
         }
       }
@@ -522,10 +605,21 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         unsupportedConstructs.push(`YAML merge key at line ${lineNum}`);
         continue;
       }
+      // A deeper key belongs to a nested map: it is neither a service property
+      // nor the end of the ports or volumes list around it.
+      if (indent > propertyIndent) continue;
       const val = unquote(stripAnchor(propMatch[2]!));
+      if (key === "extends" && indent === propertyIndent) {
+        unsupportedConstructs.push(`extends of service ${currentService.name} at line ${lineNum}`);
+      }
       if (["image", "privileged", "network_mode"].includes(key) && val.startsWith("*")) {
         unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
         continue;
+      }
+      // Folded and block values are not read, so they must not pass as unset.
+      const written = stripAnchor(propMatch[2]!);
+      if ((key === "privileged" || key === "network_mode") && indent === propertyIndent && (written === "" || /^[|>]/.test(written))) {
+        unsupportedConstructs.push(`${key} value not on its own line at line ${lineNum}`);
       }
       if (key === "ports") {
         flushLongPort();
@@ -571,6 +665,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         currentService.image = val;
       } else if (key === "privileged") {
         currentService.privileged = val.toLowerCase() === "true";
+        currentService.privilegedValue = val;
         currentService.privilegedLine = lineNum;
       } else if (key === "network_mode") {
         currentService.networkMode = val;
@@ -584,7 +679,23 @@ export function parseDockerCompose(content: string): ComposeParseResult {
   flushLongPort();
   flushLongVolume();
   if (flowArray.key !== null) unsupportedConstructs.push(`unterminated ${flowArray.key} list`);
-  return { services, unsupportedConstructs };
+
+  // Settings that decide exposure must be fully known.
+  for (const service of services) {
+    const settings = [
+      ...service.ports.map((port) => [port.raw, port.line] as const),
+      ...service.volumes.map((volume) => [volume.raw, volume.line] as const),
+      ...service.longVolumes.flatMap((volume) => [[volume.source, volume.line], [volume.target, volume.line]] as const),
+      [service.networkMode, service.networkModeLine] as const,
+    ];
+    for (const [value, line] of settings) {
+      if (hasUnresolvedVariable(value)) unsupportedConstructs.push(`unresolved variable at line ${line}`);
+    }
+    if (service.privilegedValue !== null && hasUnresolvedVariable(service.privilegedValue)) {
+      unsupportedConstructs.push(`unresolved variable at line ${service.privilegedLine}`);
+    }
+  }
+  return { services, unsupportedConstructs, interpolatedSettings };
 }
 
 function isWildcardOrPublicHostIp(hostIp: string | null): boolean {
@@ -627,9 +738,11 @@ export function auditDockerCompose(
 ): ConfigAuditResult {
   const normPath = normalizeAssetPath(filePath);
   const asset = options.asset ?? normPath;
-  const lines = content.split(/\r?\n/);
-  const { services, unsupportedConstructs } = parseDockerCompose(content);
+  const lines = sanitizePreservingLines(content).split(/\r?\n/);
+  const { services, unsupportedConstructs, interpolatedSettings } = parseDockerCompose(content);
   const drafts: FindingDraft[] = [];
+  /** Findings that a variable could turn into something else. */
+  let unconfirmed = 0;
 
   for (const service of services) {
     for (const binding of service.ports) {
@@ -639,6 +752,11 @@ export function auditDockerCompose(
         .filter((hit) => hit.name !== null);
       if (sensitiveHits.length > 0 && isWildcardOrPublicHostIp(binding.hostIp) && !isPrivateNonLoopbackIp(binding.hostIp)) {
         const hit = sensitiveHits[0]!;
+        // A variable that may hold the host IP or the container port leaves the binding open.
+        const portKnown = binding.containerPort !== null || binding.containerPortRange !== undefined;
+        const hostKnown =
+          !hasUnresolvedVariable(binding.raw) || (binding.hostIp !== null && !hasUnresolvedVariable(binding.hostIp));
+        if (!portKnown || !hostKnown) unconfirmed += 1;
         const effectiveHost = binding.hostIp ?? "0.0.0.0";
         const rangeNote = binding.containerPortRange
           ? ` range ${binding.containerPortRange.start}-${binding.containerPortRange.end}`
@@ -734,16 +852,24 @@ export function auditDockerCompose(
   const findings = built.map((b) => b.finding);
   const evidence = built.map((b) => b.evidence);
 
+  // fail > no_data > pass: an unknown setting never hides a confirmed finding.
+  const unchecked = [...unsupportedConstructs, ...interpolatedSettings];
+  const confirmed = drafts.length - unconfirmed;
   const coverageStatus =
-    services.length === 0 || unsupportedConstructs.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass";
+    services.length === 0 ? "no_data" : confirmed > 0 ? "fail" : unchecked.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass";
+  const detected = `detected ${findings.length} docker-compose exposure issue(s)`;
   const coverageReason =
     services.length === 0
       ? "docker-compose file contained no parseable services"
-      : unsupportedConstructs.length > 0
-        ? `compose file uses YAML constructs the deterministic parser cannot evaluate: ${unsupportedConstructs.join("; ")}`
-        : findings.length > 0
-          ? `detected ${findings.length} docker-compose exposure issue(s)`
-          : null;
+      : coverageStatus === "fail"
+        ? unchecked.length > 0
+          ? `${detected}; not fully checked: ${unchecked.join("; ")}`
+          : detected
+        : unsupportedConstructs.length > 0
+          ? `compose file uses constructs the deterministic parser cannot evaluate: ${unchecked.join("; ")}`
+          : unchecked.length > 0
+            ? unchecked.join("; ")
+            : null;
 
   const coverage = [
     buildCoverageEntry(

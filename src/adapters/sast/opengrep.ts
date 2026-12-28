@@ -17,7 +17,8 @@ import {
   type Severity,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
-import { coverageRelevantSkips, createIsolatedCopy, type IsolationOptions } from "./isolation";
+import { coverageRelevantSkips, createIsolatedCopy, type IsolatedWorkspace, type IsolationOptions } from "./isolation";
+import { describeFailure, resolveOutsideTarget } from "./paths";
 import {
   SastExecutionError,
   type CommandRunner,
@@ -29,11 +30,18 @@ import {
 
 export const OPENGREP_MIN_VERSION = "2.2.0";
 export const OPENGREP_DEFAULT_TIMEOUT_MS = 120_000;
+/**
+ * Longest message and snippet of one lead. Minified code puts a whole file on
+ * one line, and both texts go into bounded contract fields.
+ */
+const MAX_MESSAGE_CHARACTERS = 2_048;
+const MAX_SNIPPET_CHARACTERS = 4_096;
 
 export interface OpengrepOptions {
   runId: string;
   asset: string;
   targetDir: string;
+  /** Absolute rule files or directories outside `targetDir`. */
   rulesPaths: readonly string[];
   pin: ToolPin;
   timeoutMs?: number;
@@ -149,12 +157,12 @@ export function parseOpengrepSarif(rawJson: string): SarifLead[] {
 
       leads.push({
         ruleId: sanitizeBeforeHash(ruleId),
-        message: sanitizeBeforeHash(rawMessage),
+        message: sanitizeField(rawMessage, MAX_MESSAGE_CHARACTERS),
         severity: ruleInfo?.severity ?? mapSarifLevelToSeverity(res.level),
         file,
         startLine,
         endLine,
-        snippet: sanitizeBeforeHash(rawSnippet),
+        snippet: sanitizeField(rawSnippet, MAX_SNIPPET_CHARACTERS),
         cwe: ruleInfo?.cwe ?? null,
       });
     }
@@ -172,6 +180,8 @@ export function buildOpengrepArgv(
     "scan",
     "--enable-interfile",
     "--sarif",
+    // A `nosemgrep` comment in the scanned code must not hide a finding.
+    "--disable-nosem",
     // Keep rule ids verbatim: opengrep 2.x otherwise prefixes them with the
     // absolute rules path (host-specific, and the 128-char attack-class cap
     // then amputates the actual rule name).
@@ -337,9 +347,29 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
     };
   }
 
-  const workspace = options.skipIsolationCopy
-    ? { rootDir: options.targetDir, copiedFiles: [], skippedEntries: [], cleanup: async () => {} }
-    : await createIsolatedCopy(options.targetDir, options.isolation);
+  const abort = (status: CoverageEntry["status"], reason: string): SastAdapterResult => ({
+    tool: "opengrep",
+    toolVersion: options.pin.expectedVersion,
+    findings: [],
+    evidence: [],
+    coverage: [makeCoverage(options, "module:opengrep", status, reason, null, capturedAt)],
+    sarifLeads: [],
+    guaranteeLevel,
+  });
+
+  // Rules are resolved and refused before anything is staged or started.
+  let rulesPaths: string[];
+  let workspace: IsolatedWorkspace;
+  try {
+    rulesPaths = await Promise.all(
+      options.rulesPaths.map((path) => resolveOutsideTarget(path, options.targetDir, "opengrep rules path")),
+    );
+    workspace = options.skipIsolationCopy
+      ? { rootDir: options.targetDir, copiedFiles: [], skippedEntries: [], cleanup: async () => {} }
+      : await createIsolatedCopy(options.targetDir, options.isolation);
+  } catch (error) {
+    return abort("no_data", `opengrep scan could not be prepared: ${describeFailure(error)}`);
+  }
 
   try {
     // 1. Verify pinned Opengrep version before scanning.
@@ -377,7 +407,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
       verifyMinimumSemver(actualVersion, options.pin.minimumVersion || OPENGREP_MIN_VERSION, "opengrep");
     } catch (error) {
       const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
-      const reason = error instanceof Error ? error.message : "opengrep preflight check failed";
+      const reason = describeFailure(error);
       return {
         tool: "opengrep",
         toolVersion: options.pin.expectedVersion,
@@ -392,7 +422,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
     // 2. Execute Opengrep strictly on the isolated root: cwd IS the root and
     // the scan target is ".", with the project root pinned to the same place,
     // so the scanner can never walk anything outside the staged copy.
-    const argv = buildOpengrepArgv(options.rulesPaths, perFileTimeoutSec, maxTargetBytes);
+    const argv = buildOpengrepArgv(rulesPaths, perFileTimeoutSec, maxTargetBytes);
     let scanRes: ExecResult;
     try {
       scanRes = await runner.run({
@@ -404,7 +434,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
       });
     } catch (error) {
       const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
-      const reason = error instanceof Error ? error.message : "opengrep execution failed";
+      const reason = `opengrep execution failed: ${describeFailure(error)}`;
       return {
         tool: "opengrep",
         toolVersion: actualVersion,
@@ -520,7 +550,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
     // Replace host-specific argv values before recording evidence so neither
     // the temp root nor the host rules directory leaks, and evidence ids stay
     // stable across machines.
-    const rulesPathSet = new Set(options.rulesPaths);
+    const rulesPathSet = new Set(rulesPaths);
     const sanitizedCommandArgv = argv.map((arg) => {
       if (arg === workspace.rootDir) return "<isolated-root>";
       if (rulesPathSet.has(arg)) return `rules/opengrep/${basename(arg)}`;
@@ -530,55 +560,63 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
     const evidence: EvidenceRecord[] = [];
     const evidenceIds = new Set<string>();
 
+    let unrecorded = 0;
     for (const lead of sarifLeads) {
-      const evdRaw = [
-        `rule: ${lead.ruleId}`,
-        `location: ${lead.file}:${lead.startLine}-${lead.endLine}`,
-        lead.cwe ? `cwe: ${lead.cwe}` : null,
-        `message: ${lead.message}`,
-        lead.snippet ? `snippet:\n${lead.snippet}` : null,
-      ]
-        .filter((line): line is string => line !== null)
-        .join("\n");
+      try {
+        const evdRaw = [
+          `rule: ${lead.ruleId}`,
+          `location: ${lead.file}:${lead.startLine}-${lead.endLine}`,
+          lead.cwe ? `cwe: ${lead.cwe}` : null,
+          `message: ${lead.message}`,
+          lead.snippet ? `snippet:\n${lead.snippet}` : null,
+        ]
+          .filter((line): line is string => line !== null)
+          .join("\n");
 
-      const evd = makeEvidence(options, actualVersion, sanitizedCommandArgv, evdRaw, capturedAt);
-      if (!evidenceIds.has(evd.evidence_id)) {
-        evidenceIds.add(evd.evidence_id);
-        evidence.push(evd);
+        const evd = makeEvidence(options, actualVersion, sanitizedCommandArgv, evdRaw, capturedAt);
+
+        const identity = findingIdentity({
+          attack_class: normalizeRuleIdToAttackClass(lead.ruleId),
+          asset: options.asset,
+          location: `${lead.file}:${lead.startLine}`,
+          payload: `${lead.ruleId}: ${lead.snippet || lead.message}`,
+        });
+
+        const finding = parseContract("finding", {
+          schema_version: SCHEMA_VERSION,
+          finding_id: identity.finding_id,
+          dedup_key: identity.dedup_key,
+          run_id: options.runId,
+          attack_class: identity.attack_class,
+          asset: identity.asset,
+          location: identity.location,
+          normalized_payload: identity.normalized_payload,
+          title: sanitizeField(`[Opengrep:${lead.ruleId}] ${lead.message}`, 256),
+          severity: lead.severity,
+          status: "candidate",
+          reproduced_by: null,
+          refuted_by: null,
+          evidence_ids: [evd.evidence_id],
+          remediation: sanitizeField(
+            `Review interfile taint or control flow flagged by Opengrep rule ${lead.ruleId}${lead.cwe ? ` (${lead.cwe})` : ""} and apply defensive validation/authorization.`,
+            16_384,
+          ),
+          regression_test_ref: null,
+          created_at: capturedAt,
+          updated_at: capturedAt,
+        });
+
+        if (!evidenceIds.has(evd.evidence_id)) {
+          evidenceIds.add(evd.evidence_id);
+          evidence.push(evd);
+        }
+        findings.push(finding);
+      } catch {
+        unrecorded += 1;
       }
-
-      const identity = findingIdentity({
-        attack_class: normalizeRuleIdToAttackClass(lead.ruleId),
-        asset: options.asset,
-        location: `${lead.file}:${lead.startLine}`,
-        payload: `${lead.ruleId}: ${lead.snippet || lead.message}`,
-      });
-
-      const finding = parseContract("finding", {
-        schema_version: SCHEMA_VERSION,
-        finding_id: identity.finding_id,
-        dedup_key: identity.dedup_key,
-        run_id: options.runId,
-        attack_class: identity.attack_class,
-        asset: identity.asset,
-        location: identity.location,
-        normalized_payload: identity.normalized_payload,
-        title: sanitizeField(`[Opengrep:${lead.ruleId}] ${lead.message}`, 256),
-        severity: lead.severity,
-        status: "candidate",
-        reproduced_by: null,
-        refuted_by: null,
-        evidence_ids: [evd.evidence_id],
-        remediation: sanitizeField(
-          `Review interfile taint or control flow flagged by Opengrep rule ${lead.ruleId}${lead.cwe ? ` (${lead.cwe})` : ""} and apply defensive validation/authorization.`,
-          16_384,
-        ),
-        regression_test_ref: null,
-        created_at: capturedAt,
-        updated_at: capturedAt,
-      });
-
-      findings.push(finding);
+    }
+    if (unrecorded > 0) {
+      coverageProblems.push(`${unrecorded} lead(s) could not be recorded as findings`);
     }
 
     const coverage: CoverageEntry[] = [

@@ -10,9 +10,9 @@ import type { HttpExchange, ProbeCleanup, ProbeOutcome, SessionRevocationSpec } 
 import { isSuccess, jsonBody, requireNonEmptyHeaders, statusList } from "./shared";
 
 /**
- * A blocked test account must invalidate its existing session. The check
- * sends the block request, then reuses the old session against a protected
- * endpoint. A 2xx means the session survived the block.
+ * A blocked test account must invalidate its existing session. The check first
+ * proves that the endpoint refuses a request without a session, then sends the
+ * block request and reuses the old session. A 2xx means it survived the block.
  */
 export async function runSessionRevocationCheck(spec: SessionRevocationSpec): Promise<ProbeOutcome> {
   validateBaseUrl(spec.baseUrl, spec.allowedHosts);
@@ -43,6 +43,7 @@ export async function runSessionRevocationCheck(spec: SessionRevocationSpec): Pr
     const exchange = await sendHttp({
       baseUrl: spec.baseUrl,
       allowedHosts: spec.allowedHosts,
+      proxyUrl: spec.proxyUrl,
       method,
       path,
       headers,
@@ -52,6 +53,18 @@ export async function runSessionRevocationCheck(spec: SessionRevocationSpec): Pr
     exchanges.push(exchange);
     return exchange;
   };
+
+  // Control: a path that answers without any session says nothing about revocation.
+  const anonymous = await send("GET", spec.checkPath, {}, null);
+  if (anonymous.response === null || !revokedStatuses.includes(anonymous.response.status)) {
+    return {
+      kind: "session-revocation",
+      verdict: "blocked",
+      reason: "the checked path did not reject a request without a session",
+      exchanges,
+      details: { anonymousStatus: anonymous.response?.status ?? null },
+    };
+  }
 
   const before = await send("GET", spec.checkPath, sessionHeaders, null);
   if (before.error !== null) {

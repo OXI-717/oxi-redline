@@ -15,9 +15,10 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const MAX_REQUESTS = 200;
 
 /**
- * Rate limiting must hold when a client rotates `X-Forwarded-For`. If any
- * response in the burst is rate-limited, the control held; if every request is
- * accepted, spoofing bypassed the limit.
+ * Rate limiting must hold when a client rotates `X-Forwarded-For`. The limit
+ * is first reached without spoofing. If any spoofed request is then limited,
+ * the control held; if all are accepted while unspoofed requests are still
+ * limited, spoofing bypassed it.
  */
 export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<ProbeOutcome> {
   validateBaseUrl(spec.baseUrl, spec.allowedHosts);
@@ -41,36 +42,57 @@ export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<
   const sessionHeaders = normalizeHeaders(spec.session?.headers, "session headers");
   const body = jsonBody(spec.body, "body");
   const exchanges: HttpExchange[] = [];
+  const controlStatuses: number[] = [];
   const statuses: number[] = [];
 
-  for (let index = 0; index < spec.maxRequests; index += 1) {
-    const address = spec.spoofAddresses[index % spec.spoofAddresses.length]!;
-    const headers = mergeHeaders(extraHeaders, sessionHeaders, { [spoofHeader]: address });
+  const send = async (address: string | null): Promise<number | null> => {
+    const spoof = address === null ? {} : { [spoofHeader]: address };
     const exchange = await sendHttp({
       baseUrl: spec.baseUrl,
       allowedHosts: spec.allowedHosts,
+      proxyUrl: spec.proxyUrl,
       method,
       path: spec.path,
-      headers,
+      headers: mergeHeaders(extraHeaders, sessionHeaders, spoof),
       body,
       timeoutMs: spec.timeoutMs,
     });
     exchanges.push(exchange);
-    if (exchange.error !== null || exchange.response === null) {
-      return {
-        kind: "rate-limit-xff",
-        verdict: "blocked",
-        reason: "network error during the rate-limit check",
-        exchanges,
-        details: { requests: index + 1, statuses, spoofedHeader: spoofHeader },
-      };
+    return exchange.error === null && exchange.response !== null ? exchange.response.status : null;
+  };
+  const blocked = (reason: string): ProbeOutcome => ({
+    kind: "rate-limit-xff",
+    verdict: "blocked",
+    reason,
+    exchanges,
+    details: { requests: exchanges.length, controlStatuses, statuses, spoofedHeader: spoofHeader, rateLimitedStatuses },
+  });
+
+  // Control: without spoofing the limit has to show itself, or there is nothing to bypass.
+  let limitSeen = false;
+  for (let index = 0; index < spec.maxRequests && !limitSeen; index += 1) {
+    const status = await send(null);
+    if (status === null) return blocked("network error during the rate-limit check");
+    controlStatuses.push(status);
+    limitSeen = rateLimitedStatuses.includes(status);
+    if (!limitSeen && !isSuccess(status)) {
+      return blocked(`the control request without spoofing returned status ${status}`);
     }
-    statuses.push(exchange.response.status);
+  }
+  if (!limitSeen) {
+    return blocked(`no rate limit was observed within ${spec.maxRequests} requests without spoofing`);
+  }
+
+  for (let index = 0; index < spec.maxRequests; index += 1) {
+    const status = await send(spec.spoofAddresses[index % spec.spoofAddresses.length]!);
+    if (status === null) return blocked("network error during the rate-limit check");
+    statuses.push(status);
   }
 
   const limited = statuses.find((status) => rateLimitedStatuses.includes(status));
   const details = {
-    requests: statuses.length,
+    requests: exchanges.length,
+    controlStatuses,
     statuses,
     spoofedHeader: spoofHeader,
     distinctAddresses: new Set(spec.spoofAddresses).size,
@@ -86,10 +108,15 @@ export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<
     };
   }
   if (statuses.every(isSuccess)) {
+    // A window that reset between the two phases would look like a bypass.
+    const after = await send(null);
+    if (after === null || !rateLimitedStatuses.includes(after)) {
+      return blocked("the limit no longer applied to unspoofed requests after the spoofed ones");
+    }
     return {
       kind: "rate-limit-xff",
       verdict: "reproduced",
-      reason: `every request was accepted while ${spoofHeader} was spoofed`,
+      reason: `the limit applied without spoofing and every request passed while ${spoofHeader} was spoofed`,
       exchanges,
       details,
     };

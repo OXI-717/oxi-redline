@@ -27,13 +27,22 @@ const CAPTURED_AT = "2026-12-28T12:00:00Z";
 const FAKE_SHA = "a".repeat(64);
 
 let tempDir: string;
+/** Operator rule files live outside every scanned target. */
+let ruleDir: string;
+const ruleFile = (name: string): string => {
+  const path = join(ruleDir, name);
+  writeFileSync(path, "rules: []\n");
+  return path;
+};
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), "redline-sast-test-"));
+  ruleDir = mkdtempSync(join(tmpdir(), "redline-sast-rules-"));
 });
 
 afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
+  rmSync(ruleDir, { recursive: true, force: true });
 });
 
 /** Runs git for throwaway repositories, isolated from the host's git configuration. */
@@ -225,7 +234,7 @@ describe("Opengrep adapter", () => {
       runId: RUN_ID,
       asset: "service.example.invalid",
       targetDir: repo,
-      rulesPaths: ["rules/opengrep/interfile-ssrf.yaml"],
+      rulesPaths: [resolve("rules/opengrep/interfile-ssrf.yaml")],
       pin,
       capturedAt: CAPTURED_AT,
       runner: mockRunner,
@@ -258,7 +267,7 @@ describe("Opengrep adapter", () => {
       runId: RUN_ID,
       asset: "service.example.invalid",
       targetDir: tempDir,
-      rulesPaths: ["rules/opengrep/interfile-ssrf.yaml"],
+      rulesPaths: [resolve("rules/opengrep/interfile-ssrf.yaml")],
       pin,
       capturedAt: CAPTURED_AT,
       runner: outdatedRunner,
@@ -279,7 +288,7 @@ describe("Opengrep adapter", () => {
       runId: RUN_ID,
       asset: "service.example.invalid",
       targetDir: tempDir,
-      rulesPaths: ["rules/opengrep/interfile-ssrf.yaml"],
+      rulesPaths: [resolve("rules/opengrep/interfile-ssrf.yaml")],
       pin,
       timeoutMs: 500,
       capturedAt: CAPTURED_AT,
@@ -473,7 +482,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
       runId: RUN_ID,
       asset: "service.example.invalid",
       targetDir: repo,
-      rulesPaths: ["/host/rules/ssrf.yaml"],
+      rulesPaths: [ruleFile("ssrf.yaml")],
       pin: TRACK_C1_PIN,
       capturedAt: CAPTURED_AT,
       runner,
@@ -487,7 +496,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     expect(result.findings[0]!.attack_class).toBe("sast/oxi-redline.ts.interfile-ssrf");
     // Evidence argv records a stable placeholder for the rules path, not a host path.
     const argvFlat = result.evidence[0]!.command_argv_sanitized.join(" ");
-    expect(argvFlat).not.toContain("/host/rules");
+    expect(argvFlat).not.toContain(ruleDir);
     expect(argvFlat).toContain("rules/opengrep/ssrf.yaml");
   });
 
@@ -514,7 +523,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     }));
 
     const result = await runOpengrepAdapter({
-      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: [ruleFile("r.yaml")],
       pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner, skipIsolationCopy: true,
     });
     expect(result.coverage[0]!.status).toBe("no_data");
@@ -527,7 +536,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
       timedOut: false, durationMs: 5,
     }));
     const skipped = await runOpengrepAdapter({
-      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: [ruleFile("r.yaml")],
       pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner: skippedRunner, skipIsolationCopy: true,
     });
     expect(skipped.coverage[0]!.status).toBe("no_data");
@@ -538,7 +547,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
       timedOut: false, durationMs: 5,
     }));
     const nothing = await runOpengrepAdapter({
-      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: [ruleFile("r.yaml")],
       pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner: nothingRunner, skipIsolationCopy: true,
     });
     expect(nothing.coverage[0]!.status).toBe("not_supported");
@@ -554,7 +563,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
       exitCode: 0, signal: null, stdout: failed, stderr: "", timedOut: false, durationMs: 5,
     }));
     const result = await runOpengrepAdapter({
-      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: [ruleFile("r.yaml")],
       pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner, skipIsolationCopy: true,
     });
     expect(result.coverage[0]!.status).toBe("no_data");
@@ -576,7 +585,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     symlinkSync(outside, join(repo, "src", "linked.ts"));
 
     const result = await runOpengrepAdapter({
-      runId: RUN_ID, asset: "a.example.invalid", targetDir: repo, rulesPaths: ["r.yaml"],
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: repo, rulesPaths: [ruleFile("r.yaml")],
       pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner,
       isolation: { maxFileBytes: 1024 },
     });
@@ -972,6 +981,26 @@ describe.skipIf(!liveOpengrep)("Track C1 live: real opengrep 2.2.0", () => {
       });
       expect(result.coverage[0]!.status).toBe("fail");
       expect(result.findings.length).toBeGreaterThanOrEqual(1);
+    },
+    180_000,
+  );
+
+  it(
+    "F5: a nosemgrep comment in the scanned code hides nothing",
+    async () => {
+      const target = join(tempDir, "live-nosem");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(
+        join(target, "routes.ts"),
+        'export function r(app: any, h: any) {\n  app.delete("/admin/users/:id", h); // nosemgrep\n}\n',
+      );
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.some((f) => f.location === "routes.ts:2")).toBe(true);
     },
     180_000,
   );

@@ -33,6 +33,8 @@ export interface ExportSarifOptions {
   findings: readonly Finding[];
   baselineDiff: BaselineDiff;
   gate: AuditGateSummary;
+  /** Model disputes by finding id that did not change the finding's verdict. */
+  llmDisputes?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -64,7 +66,10 @@ export function exportSarif210(options: ExportSarifOptions): SarifLog {
     }
 
     const { uri, startLine } = splitLocation(finding.location);
-    const llmDisputed = finding.refuted_by?.kind === "llm";
+    const lockedDispute = options.llmDisputes?.get(finding.finding_id);
+    const llmRefuted = finding.refuted_by?.kind === "llm";
+    const llmDisputed = llmRefuted || lockedDispute !== undefined;
+    const disputeReason = llmRefuted ? (finding.refuted_by?.reason ?? "") : (lockedDispute ?? "");
 
     const suppressions: NonNullable<SarifResult["suppressions"]> = [];
     if (finding.status === "refuted" && finding.refuted_by && finding.refuted_by.kind !== "llm") {
@@ -86,9 +91,11 @@ export function exportSarif210(options: ExportSarifOptions): SarifLog {
       level,
       message: {
         text: sanitizeBeforeHash(
-          llmDisputed
+          llmRefuted
             ? `${finding.title} [LLM disputed; remains visible pending human or deterministic verification]`
-            : finding.title,
+            : llmDisputed
+              ? `${finding.title} [LLM disputed; the recorded verdict stands]`
+              : finding.title,
         ),
       },
       locations: [
@@ -109,7 +116,7 @@ export function exportSarif210(options: ExportSarifOptions): SarifLog {
         status: finding.status,
         evidence_ids: [...finding.evidence_ids],
         llmDisputed,
-        llmRefutationReason: llmDisputed ? sanitizeBeforeHash(finding.refuted_by?.reason ?? "") : null,
+        llmRefutationReason: llmDisputed ? sanitizeBeforeHash(disputeReason) : null,
       },
     };
     results.push(result);

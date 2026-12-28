@@ -3,6 +3,7 @@ import { asFiniteNumber, asString, extractHostname, parseNdjsonLines } from "./n
 import { validateArgv } from "./process";
 import { proxyEnvironment, requireProxyUrl } from "./proxy";
 import { buildCoverageEntry, buildEvidenceRecord, hostRef } from "./records";
+import { answeredByTarget, exitProblem, targetKey, targetReach } from "./reach";
 import { assertUrlInScope } from "./scope";
 import {
   DastAdapterError,
@@ -31,6 +32,10 @@ export interface HttpxRecord {
   title: string | null;
   error: string | null;
   failed: boolean;
+  /** Host and port of the target that was probed. */
+  target: string | null;
+  /** Start of the response body. */
+  preview: string | null;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number, label: string): number {
@@ -68,6 +73,10 @@ export function buildHttpxCommand(options: HttpxOptions): DastCommand {
     "-proxy",
     proxyUrl,
     "-json",
+    // A short preview tells the scope proxy's plain-text refusal from an answer of the target.
+    "-bp",
+    "64",
+    "-duc",
     "-silent",
     "-nc",
     "-threads",
@@ -110,6 +119,8 @@ export function parseHttpxOutput(raw: string): HttpxRecord[] {
       url: url.href,
       host,
       status: status === null ? null : Math.trunc(status),
+      target: targetKey(asString(record.input) ?? urlText),
+      preview: asString(record.body_preview),
       title: asString(record.title),
       error: failed ? sanitizeBeforeHash(rawError ?? "no HTTP response").slice(0, 512) : null,
       failed,
@@ -138,83 +149,57 @@ export function convertHttpxOutput(options: HttpxConversionOptions): DastConvers
     evidenceId: options.evidenceId,
     redact: options.redact,
   });
-  const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
-  const byHost = new Map<string, { ok: boolean; error: string | null }>();
+  const guaranteeLevel = options.guaranteeLevel ?? "none";
+  const answered = new Set<string>();
+  const failures = new Map<string, string>();
+  const recordHosts = new Set<string>();
   for (const record of records) {
-    const previous = byHost.get(record.host);
-    const ok = !record.failed;
-    if (previous === undefined || (!previous.ok && ok)) {
-      byHost.set(record.host, { ok, error: record.error });
+    recordHosts.add(record.host);
+    if (!record.failed && answeredByTarget(record.status, record.preview)) {
+      if (record.target !== null) answered.add(record.target);
+    } else {
+      failures.set(record.host, record.error ?? `a proxy or gateway answered with status ${record.status}`);
     }
   }
+  const reach = targetReach(options.targets ?? [], answered);
+  const problem = exitProblem("httpx", options.exitCode);
   const coverage = [];
-  for (const [host, result] of byHost) {
+  let unconfirmed = 0;
+  for (const host of new Set([...reach.hosts, ...recordHosts])) {
+    const missing = reach.unconfirmed(host);
+    if (missing !== null && reach.hosts.includes(host)) unconfirmed += 1;
+    const reason = missing === null ? problem : (failures.get(host) ?? missing);
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
         source: "httpx",
         coverageRef: hostRef(host),
-        status: result.ok ? "pass" : "no_data",
-        reason: result.ok ? null : (result.error ?? "no HTTP response"),
+        status: reason === null ? "pass" : "no_data",
+        reason,
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
       }),
     );
   }
-  const exitCode = options.exitCode ?? null;
-  if (exitCode !== null && exitCode !== 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "httpx",
-        coverageRef: "module:httpx",
-        status: "no_data",
-        reason: `httpx exited with code ${exitCode}`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (records.length === 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "httpx",
-        coverageRef: "module:httpx",
-        status: "no_data",
-        reason: "httpx returned no records",
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (byHost.size > 0 && [...byHost.values()].every((result) => !result.ok)) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "httpx",
-        coverageRef: "module:httpx",
-        status: "no_data",
-        reason: "all httpx probes failed",
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "httpx",
-        coverageRef: "module:httpx",
-        status: "pass",
-        reason: null,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  }
+  const moduleReason =
+    problem ??
+    (reach.hosts.length === 0
+      ? "no targets were recorded for this run"
+      : unconfirmed > 0
+        ? `no answer was recorded from ${unconfirmed} of ${reach.hosts.length} target hosts`
+        : null);
+  coverage.push(
+    buildCoverageEntry({
+      runId: options.runId,
+      source: "httpx",
+      coverageRef: "module:httpx",
+      status: moduleReason === null ? "pass" : "no_data",
+      reason: moduleReason,
+      evidenceId: evidence.evidence_id,
+      guaranteeLevel,
+      ts: capturedAt,
+    }),
+  );
   return { findings: [], evidence, coverage };
 }

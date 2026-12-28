@@ -6,10 +6,25 @@ import { hostMatchesAllowed } from "./scope";
 import { DastAdapterError } from "./types";
 
 const MAX_DOCUMENT_DEPTH = 256;
+/** Bounds how many `$ref` hops may be followed, not how deep the JSON tree is. */
 const MAX_INLINE_DEPTH = 16;
+/** Bounds the inlined copy, so references that fan out cannot grow without limit. */
+const MAX_INLINED_NODES = 200_000;
 const MAX_EXTERNAL_DOCUMENTS = 32;
 const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const FETCH_TIMEOUT_MS = 15_000;
+
+// The same lists as rust/crates/redline-engine/src/sandbox/openapi.rs.
+const REFERENCE_FIELDS = ["$ref", "$dynamicRef", "$recursiveRef", "operationRef", "externalValue"] as const;
+const DIALECT_FIELDS = ["$schema", "jsonSchemaDialect"] as const;
+/** Dialect identifiers that validators carry themselves and never fetch. */
+const KNOWN_DIALECTS = new Set([
+  "https://json-schema.org/draft/2020-12/schema",
+  "https://json-schema.org/draft/2019-09/schema",
+  "http://json-schema.org/draft-07/schema#",
+  "http://json-schema.org/draft-04/schema#",
+  "https://spec.openapis.org/oas/3.1/dialect/base",
+]);
 
 export type OpenApiRefReason =
   | "file_ref_forbidden"
@@ -43,8 +58,13 @@ interface RefClassification {
 }
 
 function classifyRef(ref: string, options: OpenApiRefOptions): RefClassification {
-  if (ref === "" || /[\r\n\0]/.test(ref)) {
-    throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is empty or contains control characters");
+  // URL parsers drop tabs and newlines and read a backslash as a slash, so
+  // such a reference means something else to the consumer than to us.
+  if (ref === "" || /[\s\p{Cc}\\]/u.test(ref)) {
+    throw new OpenApiRefError(
+      "invalid_ref",
+      "an OpenAPI reference is empty or contains whitespace, control characters or a backslash",
+    );
   }
   if (ref.startsWith("#")) return { kind: "local", url: null };
   if (/^file:/i.test(ref)) {
@@ -55,17 +75,17 @@ function classifyRef(ref: string, options: OpenApiRefOptions): RefClassification
     try {
       url = new URL(ref);
     } catch {
-      throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a valid URL");
+      throw new OpenApiRefError("invalid_ref", "an OpenAPI reference is not a valid URL");
     }
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      throw new OpenApiRefError("scheme_forbidden", "an OpenAPI $ref uses a forbidden scheme");
+    if (url.protocol !== "https:" || !/^https:\/\//i.test(ref)) {
+      throw new OpenApiRefError("scheme_forbidden", "only https:// remote references are allowed");
     }
     if (url.username !== "" || url.password !== "") {
-      throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref must not contain credentials");
+      throw new OpenApiRefError("invalid_ref", "an OpenAPI reference must not contain credentials");
     }
-    if (url.hostname === "") throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref has no host");
+    if (url.hostname === "") throw new OpenApiRefError("invalid_ref", "an OpenAPI reference has no host");
     if (!hostMatchesAllowed(url.hostname, options.allowedHosts)) {
-      throw new OpenApiRefError("host_not_allowed", "an OpenAPI $ref points to a host outside the allowlist");
+      throw new OpenApiRefError("host_not_allowed", "an OpenAPI reference points to a host outside the allowlist");
     }
     return { kind: "external", url };
   }
@@ -75,11 +95,50 @@ function classifyRef(ref: string, options: OpenApiRefOptions): RefClassification
   );
 }
 
-/** Throws on the first unsafe or malformed `$ref`. Never returns a problem list. */
+/** Names a `discriminator` mapping may use instead of a reference. */
+function componentNames(document: unknown): Set<string> {
+  const schemas = asObject(asObject(asObject(document)?.components)?.schemas);
+  return new Set(schemas === null ? [] : Object.keys(schemas));
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Checks every field of one object that a consumer may load or resolve against. */
+function checkNode(record: Record<string, unknown>, components: Set<string>, options: OpenApiRefOptions): void {
+  // `$id` moves the base of every relative and local reference.
+  if (typeof record.$id === "string") {
+    throw new OpenApiRefError("invalid_ref", "an OpenAPI document must not declare $id");
+  }
+  if (Object.hasOwn(record, "$ref") && typeof record.$ref !== "string") {
+    throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a string");
+  }
+  for (const field of REFERENCE_FIELDS) {
+    const value = record[field];
+    if (typeof value === "string") classifyRef(value, options);
+  }
+  for (const field of DIALECT_FIELDS) {
+    const value = record[field];
+    if (typeof value === "string" && !KNOWN_DIALECTS.has(value)) classifyRef(value, options);
+  }
+  const discriminator = asObject(record.discriminator);
+  if (discriminator !== null) {
+    const targets = [...Object.values(asObject(discriminator.mapping) ?? {}), discriminator.defaultMapping];
+    for (const target of targets) {
+      if (typeof target === "string" && !components.has(target)) classifyRef(target, options);
+    }
+  }
+}
+
+/** Throws on the first unsafe or malformed reference. Never returns a problem list. */
 export function validateOpenApiRefs(document: unknown, options: OpenApiRefOptions): void {
   if (options.allowedHosts.length === 0) {
     throw new OpenApiRefError("host_not_allowed", "an explicit allowed-hosts list is required for $ref validation");
   }
+  const components = componentNames(document);
   const seen = new WeakSet<object>();
   const stack: { value: unknown; depth: number }[] = [{ value: document, depth: 0 }];
   while (stack.length > 0) {
@@ -95,11 +154,7 @@ export function validateOpenApiRefs(document: unknown, options: OpenApiRefOption
       continue;
     }
     const record = value as Record<string, unknown>;
-    if (Object.prototype.hasOwnProperty.call(record, "$ref")) {
-      const ref = record.$ref;
-      if (typeof ref !== "string") throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a string");
-      classifyRef(ref, options);
-    }
+    checkNode(record, components, options);
     for (const child of Object.values(record)) stack.push({ value: child, depth: depth + 1 });
   }
 }
@@ -189,6 +244,7 @@ export async function resolveOpenApiRefs(
         throw new OpenApiRefError("too_large", "an external OpenAPI document is too large");
       }
       root = parseOpenApiDocument(text);
+      validateOpenApiRefs(root, options);
       cache.set(baseHref, root);
     }
     return { root, baseHref };
@@ -200,14 +256,23 @@ export async function resolveOpenApiRefs(
     docKey: string;
   }
 
+  let nodes = 0;
   const walk = async (
     value: unknown,
     depth: number,
     stack: Set<string>,
     context: WalkContext,
   ): Promise<unknown> => {
-    if (depth > MAX_INLINE_DEPTH) {
+    // `stack` holds one entry per `$ref` hop on the way to this node.
+    if (stack.size > MAX_INLINE_DEPTH) {
       throw new OpenApiRefError("too_deep", "OpenAPI $ref nesting is too deep");
+    }
+    if (depth > MAX_DOCUMENT_DEPTH) {
+      throw new OpenApiRefError("too_deep", "the OpenAPI document is nested too deeply");
+    }
+    nodes += 1;
+    if (nodes > MAX_INLINED_NODES) {
+      throw new OpenApiRefError("too_large", "the inlined OpenAPI document is too large");
     }
     if (Array.isArray(value)) {
       return Promise.all(value.map((child) => walk(child, depth + 1, stack, context)));

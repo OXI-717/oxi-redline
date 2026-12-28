@@ -140,10 +140,13 @@ export interface ProbeEvidenceInput {
   secrets: readonly string[];
   targetRevision?: string | null;
   guaranteeLevel?: GuaranteeLevel;
+  /** Placed before the exchanges, so a long transcript cannot cut it off. */
+  note?: string | null;
 }
 
 export function buildProbeEvidence(input: ProbeEvidenceInput): EvidenceRecord {
-  const raw = formatExchanges(input.exchanges);
+  const transcript = formatExchanges(input.exchanges);
+  const raw = input.note ? `! ${input.note}\n\n${transcript}` : transcript;
   return buildEvidenceRecord({
     runId: input.runId,
     sourceTool: "probe-engine",

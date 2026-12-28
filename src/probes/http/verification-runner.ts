@@ -9,6 +9,7 @@ import {
 } from "../../contracts/index";
 import { buildCoverageEntry } from "../../adapters/dast/records";
 import { coverageRefForCheck, runProbeCheck } from "./checks/index";
+import { bindCandidate } from "./binding";
 import { buildProbeEvidence, collectProbeSecrets, PROBE_ENGINE_VERSION } from "./evidence";
 import type { ProbeCheck, ProbeOutcome, ProbeVerdict } from "./types";
 
@@ -32,6 +33,8 @@ export interface VerificationResult {
   evidence: EvidenceRecord | null;
   outcome: ProbeOutcome;
   coverage: CoverageEntry;
+  /** Present when a change made by the check could not be undone. */
+  cleanupCoverage: CoverageEntry | null;
 }
 
 function laterTimestamp(now: string, floor: string): string {
@@ -54,8 +57,15 @@ export class VerificationRunner {
 
   async verify(runId: string, candidate: Finding, check: ProbeCheck): Promise<VerificationResult> {
     const finding = parseContract("finding", candidate);
+    // Refuse before the first request: a check may only judge its own candidate.
+    bindCandidate(runId, finding, check);
     const outcome = await runProbeCheck(check);
     const capturedAt = this.clock();
+    const notRestored = outcome.cleanup?.attempted === true && !outcome.cleanup.restored ? outcome.cleanup : null;
+    const cleanupNote =
+      notRestored === null
+        ? null
+        : `CLEANUP FAILED: ${notRestored.detail ?? "not restored"}; the target may still hold the changed state`;
     const evidence = buildProbeEvidence({
       runId,
       check,
@@ -64,6 +74,7 @@ export class VerificationRunner {
       secrets: collectProbeSecrets(check),
       targetRevision: this.options.targetRevision ?? null,
       guaranteeLevel: this.options.guaranteeLevel,
+      note: cleanupNote,
     });
 
     let stored = true;
@@ -76,15 +87,36 @@ export class VerificationRunner {
       stored = false;
     }
 
+    // A change known to have been applied is a failure; an unconfirmed one is unknown.
+    const { confirmed, blockStatus } = outcome.details;
+    const changeApplied = confirmed === true || (typeof blockStatus === "number" && blockStatus >= 200 && blockStatus < 300);
+    const cleanupEntry = (evidenceId: string | null): CoverageEntry | null =>
+      cleanupNote === null
+        ? null
+        : buildCoverageEntry({
+            runId,
+            source: "probe-engine",
+            coverageRef: `${coverageRefForCheck(check)}#cleanup`,
+            status: changeApplied ? "fail" : "no_data",
+            reason: cleanupNote,
+            evidenceId,
+            guaranteeLevel: this.options.guaranteeLevel ?? "none",
+            ts: this.clock(),
+          });
+    // An earlier reproduction or refutation is never erased by a weaker result.
+    const settled = finding.status === "reproduced" || finding.status === "refuted";
+
     if (!stored) {
       const now = this.clock();
-      const blockedFinding = parseContract("finding", {
-        ...finding,
-        status: "blocked",
-        reproduced_by: null,
-        refuted_by: null,
-        updated_at: laterTimestamp(now, finding.created_at),
-      });
+      const blockedFinding = settled
+        ? finding
+        : parseContract("finding", {
+            ...finding,
+            status: "blocked",
+            reproduced_by: null,
+            refuted_by: null,
+            updated_at: laterTimestamp(now, finding.created_at),
+          });
       const coverage = buildCoverageEntry({
         runId,
         source: "probe-engine",
@@ -104,6 +136,7 @@ export class VerificationRunner {
           reason: "the evidence record could not be stored",
         },
         coverage,
+        cleanupCoverage: cleanupEntry(null),
       };
     }
 
@@ -133,6 +166,12 @@ export class VerificationRunner {
         coverageReason = reason;
         break;
       case "refuted":
+        if (finding.status === "reproduced") {
+          updated = parseContract("finding", { ...finding, evidence_ids: evidenceIds, updated_at: updatedAt });
+          coverageStatus = "no_data";
+          coverageReason = `this check did not reproduce an earlier reproduced finding, which is kept: ${reason}`;
+          break;
+        }
         updated = parseContract("finding", {
           ...finding,
           status: "refuted",
@@ -152,9 +191,7 @@ export class VerificationRunner {
       case "blocked":
         updated = parseContract("finding", {
           ...finding,
-          status: "blocked",
-          reproduced_by: null,
-          refuted_by: null,
+          ...(settled ? {} : { status: "blocked", reproduced_by: null, refuted_by: null }),
           evidence_ids: evidenceIds,
           updated_at: updatedAt,
         });
@@ -172,7 +209,7 @@ export class VerificationRunner {
       guaranteeLevel: this.options.guaranteeLevel ?? "none",
       ts: now,
     });
-    return { finding: updated, evidence, outcome, coverage };
+    return { finding: updated, evidence, outcome, coverage, cleanupCoverage: cleanupEntry(evidence.evidence_id) };
   }
 }
 

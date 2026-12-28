@@ -3,6 +3,7 @@ import { asFiniteNumber, asRecord, asString, parseNdjsonLines } from "./ndjson";
 import { validateArgv } from "./process";
 import { proxyEnvironment, requireProxyUrl } from "./proxy";
 import { buildCoverageEntry, buildEvidenceRecord, hostRef, routeRef } from "./records";
+import { answeredByTarget, exitProblem, targetKey, targetReach } from "./reach";
 import { assertUrlInScope } from "./scope";
 import {
   DastAdapterError,
@@ -32,6 +33,7 @@ export interface KatanaEndpoint {
   path: string;
   status: number | null;
   error: string | null;
+  body: string | null;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number, label: string): number {
@@ -72,7 +74,8 @@ export function buildKatanaCommand(options: KatanaOptions): DastCommand {
     ...options.targetUrls.flatMap((target) => ["-u", target]),
     "-proxy",
     proxyUrl,
-    "-json",
+    "-jsonl",
+    "-duc",
     "-silent",
     "-nc",
     "-cs",
@@ -115,13 +118,18 @@ export function parseKatanaOutput(raw: string): KatanaEndpoint[] {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       throw new DastAdapterError("parse_failed", "a katana record has a non-HTTP URL");
     }
+    const response = asRecord(record.response);
     const rawError = asString(record.error) ?? (record.failed === true ? "request failed" : null);
     return {
       method: parseMethod(asString(record.method) ?? asString(request?.method)),
       url: url.href,
       host: url.hostname.toLowerCase(),
       path: url.pathname === "" ? "/" : url.pathname,
-      status: asFiniteNumber(record.status_code) ?? asFiniteNumber(record.status),
+      status:
+        asFiniteNumber(response?.status_code) ??
+        asFiniteNumber(record.status_code) ??
+        asFiniteNumber(record.status),
+      body: asString(response?.body),
       error: rawError === null ? null : sanitizeBeforeHash(rawError).slice(0, 512),
     };
   });
@@ -149,23 +157,22 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
     evidenceId: options.evidenceId,
     redact: options.redact,
   });
-  const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
-  const routes = new Map<string, { method: string; path: string; ok: boolean; error: string | null }>();
-  const hosts = new Map<string, { ok: boolean; error: string | null }>();
+  const guaranteeLevel = options.guaranteeLevel ?? "none";
+  const routes = new Map<string, { ok: boolean; error: string | null }>();
+  const hostErrors = new Map<string, string>();
+  const answered = new Set<string>();
   for (const endpoint of endpoints) {
-    const ok = endpoint.error === null;
-    const previousHost = hosts.get(endpoint.host);
-    if (previousHost === undefined || (!previousHost.ok && ok)) {
-      hosts.set(endpoint.host, { ok, error: endpoint.error });
-    }
+    const ok = endpoint.error === null && answeredByTarget(endpoint.status, endpoint.body);
+    const error = ok ? null : (endpoint.error ?? `no answer from the target (status ${endpoint.status ?? "missing"})`);
+    const key = targetKey(endpoint.url);
+    if (ok && key !== null) answered.add(key);
+    if (error !== null) hostErrors.set(endpoint.host, error);
     const ref = routeRef(endpoint.method, endpoint.path);
     const previous = routes.get(ref);
-    if (previous === undefined || (!previous.ok && ok)) {
-      routes.set(ref, { method: endpoint.method, path: endpoint.path, ok, error: endpoint.error });
-    }
+    if (previous === undefined || (!previous.ok && ok)) routes.set(ref, { ok, error });
   }
-  const exitCode = options.exitCode ?? null;
-  const incomplete = exitCode !== null && exitCode !== 0;
+  const reach = targetReach(options.targets ?? [], answered);
+  const problem = exitProblem("katana", options.exitCode);
   const coverage = [];
   for (const [ref, route] of routes) {
     coverage.push(
@@ -174,25 +181,25 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
         source: "katana",
         coverageRef: ref,
         status: route.ok ? "pass" : "no_data",
-        reason: route.ok ? null : (route.error ?? "crawl request failed"),
+        reason: route.error,
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
       }),
     );
   }
-  for (const [host, result] of hosts) {
+  let unconfirmed = 0;
+  for (const host of new Set([...reach.hosts, ...endpoints.map((endpoint) => endpoint.host)])) {
+    const missing = reach.unconfirmed(host);
+    if (missing !== null && reach.hosts.includes(host)) unconfirmed += 1;
+    const reason = missing === null ? problem : (hostErrors.get(host) ?? missing);
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
         source: "katana",
         coverageRef: hostRef(host),
-        status: incomplete ? "no_data" : result.ok ? "pass" : "no_data",
-        reason: incomplete
-          ? `katana exited with code ${exitCode} before coverage completed`
-          : result.ok
-            ? null
-            : (result.error ?? "crawl request failed"),
+        status: reason === null ? "pass" : "no_data",
+        reason,
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
@@ -214,45 +221,26 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
       }),
     );
   }
-  if (incomplete) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "katana",
-        coverageRef: "module:katana",
-        status: "no_data",
-        reason: `katana exited with code ${exitCode}`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (endpoints.length === 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "katana",
-        coverageRef: "module:katana",
-        status: "no_data",
-        reason: "katana returned no endpoints",
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "katana",
-        coverageRef: "module:katana",
-        status: "pass",
-        reason: null,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  }
+  const moduleReason =
+    problem ??
+    (endpoints.length === 0
+      ? "katana returned no endpoints"
+      : reach.hosts.length === 0
+        ? "no targets were recorded for this run"
+        : unconfirmed > 0
+          ? `no answer was recorded from ${unconfirmed} of ${reach.hosts.length} target hosts`
+          : null);
+  coverage.push(
+    buildCoverageEntry({
+      runId: options.runId,
+      source: "katana",
+      coverageRef: "module:katana",
+      status: moduleReason === null ? "pass" : "no_data",
+      reason: moduleReason,
+      evidenceId: evidence.evidence_id,
+      guaranteeLevel,
+      ts: capturedAt,
+    }),
+  );
   return { findings: [], evidence, coverage };
 }

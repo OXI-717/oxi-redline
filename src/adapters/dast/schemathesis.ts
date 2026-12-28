@@ -1,6 +1,8 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+// Schemathesis adapter, checked against Schemathesis 4.36.5: its command line,
+// its `[auth.wfc]` configuration and its NDJSON report file.
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { nowUtc, sanitizeBeforeHash, type CoverageEntry, type EvidenceRecord, type Finding } from "../../contracts/index";
 import { asFiniteNumber, asRecord, asString, extractHostname, parseNdjsonLines } from "./ndjson";
 import { OpenApiRefError, resolveOpenApiRefs, validateOpenApiRefs } from "./openapi-ref";
@@ -10,8 +12,10 @@ import {
   buildCoverageEntry,
   buildEvidenceRecord,
   buildFinding,
+  headerSecrets,
   normalizeAttackClass,
   routeRef,
+  scrubSecrets,
 } from "./records";
 import { assertUrlInScope } from "./scope";
 import {
@@ -23,7 +27,8 @@ import {
 } from "./types";
 
 const DEFAULT_BINARY = "/usr/local/bin/schemathesis";
-export const SCHEMATHESIS_REQUIRED_CHECKS = ["ignored_auth", "ST402"] as const;
+export const SCHEMATHESIS_TESTED_VERSION = "4.36.5";
+export const SCHEMATHESIS_REQUIRED_CHECKS = ["ignored_auth", "object_level_authorization"] as const;
 const ALLOWED_CHECKS = new Set<string>([
   ...SCHEMATHESIS_REQUIRED_CHECKS,
   "status_code_conformance",
@@ -33,6 +38,7 @@ const ALLOWED_CHECKS = new Set<string>([
 ]);
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const ROLE_LABEL = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MAX_REPORT_BYTES = 32 * 1024 * 1024;
 
 export interface SchemathesisRole {
   label: string;
@@ -50,6 +56,45 @@ export interface SchemathesisOptions {
   maxExamples?: number;
   workers?: number;
   binaryPath?: string;
+  /** Private directory for the configuration, credential and report files of this run. */
+  workDirectory: string;
+}
+
+/** The files of one role inside the work directory. */
+export function schemathesisPaths(workDirectory: string, label: string): { auth: string; config: string; report: string } {
+  return {
+    auth: join(workDirectory, "auth.json"),
+    config: join(workDirectory, `schemathesis-${label}.toml`),
+    report: join(workDirectory, `report-${label}.ndjson`),
+  };
+}
+
+/**
+ * `object_level_authorization` runs only with two users listed as peers in the
+ * configuration. Credentials live in these files, never in the argument vector.
+ */
+export function schemathesisConfigFiles(
+  options: SchemathesisOptions,
+  role: SchemathesisRole,
+): { path: string; content: string }[] {
+  const paths = schemathesisPaths(options.workDirectory, role.label);
+  const auth = {
+    auth: options.roles.map((entry) => ({
+      name: entry.label,
+      fixedHeaders: Object.entries(entry.headers).map(([name, value]) => ({ name, value })),
+    })),
+  };
+  const config = [
+    "[auth.wfc]",
+    `path = ${JSON.stringify(paths.auth)}`,
+    `user = ${JSON.stringify(role.label)}`,
+    `peers = ${JSON.stringify(options.roles.map((entry) => entry.label))}`,
+    "",
+  ].join("\n");
+  return [
+    { path: paths.auth, content: JSON.stringify(auth) },
+    { path: paths.config, content: config },
+  ];
 }
 
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number, label: string): number {
@@ -132,6 +177,9 @@ function validateOptions(options: SchemathesisOptions): NormalizedSchemathesis {
   if (options.schemaPath.trim() === "" || /[\r\n\0]/.test(options.schemaPath)) {
     throw new DastAdapterError("invalid_option", "schemaPath is empty or contains control characters");
   }
+  if (!isAbsolute(options.workDirectory) || /[\r\n\0]/.test(options.workDirectory)) {
+    throw new DastAdapterError("invalid_option", "workDirectory must be an absolute path");
+  }
   validateRoles(options.roles);
   const checks = validateChecks(options.checks);
   validateOpenApiRefs(options.schemaDocument, { allowedHosts: options.allowedHosts });
@@ -156,12 +204,15 @@ export function buildSchemathesisCommand(
     throw new DastAdapterError("invalid_option", "the command role must be one of the configured roles");
   }
   validateRole(role);
-  const headerArgs = Object.entries(role.headers).flatMap(([name, value]) => ["--header", `${name}: ${value}`]);
+  const paths = schemathesisPaths(options.workDirectory, role.label);
   const argv = [
     normalized.binaryPath,
+    // An explicit file also stops a `schemathesis.toml` found near the working directory.
+    "--config-file",
+    paths.config,
     "run",
     options.schemaPath,
-    "--base-url",
+    "--url",
     normalized.baseUrl,
     "--proxy",
     normalized.proxyUrl,
@@ -169,11 +220,15 @@ export function buildSchemathesisCommand(
     normalized.checks.join(","),
     "--report",
     "ndjson",
+    "--report-ndjson-path",
+    paths.report,
+    "--generation-database",
+    "none",
     "--max-examples",
     String(normalized.maxExamples),
     "--workers",
     String(normalized.workers),
-    ...headerArgs,
+    "--no-color",
   ];
   validateArgv(argv);
   return {
@@ -194,155 +249,225 @@ export function buildSchemathesisCommands(options: SchemathesisOptions): DastCom
 
 export interface SchemathesisFailure {
   check: string;
+  code: string | null;
   operation: string;
   role: string | null;
   status: number | null;
   message: string;
-  method: string | null;
-  path: string | null;
-  url: string | null;
+}
+
+export interface SchemathesisError {
+  operation: string | null;
+  type: string;
+  message: string;
+}
+
+export interface SchemathesisOperation {
+  operation: string;
+  statuses: number[];
+  checks: string[];
+  /** A request with the role's credentials got a 2xx answer and every check on it succeeded. */
+  answered: boolean;
 }
 
 export interface ParsedSchemathesis {
   failures: SchemathesisFailure[];
-  passed: string[];
-  events: number;
+  errors: SchemathesisError[];
+  operations: SchemathesisOperation[];
+  /** The report ends with `EngineFinished` and `stop_reason: completed`. */
+  completed: boolean;
+  version: string | null;
 }
 
-const FAILURE_TYPES = new Set(["failure", "case_failure", "check_failed", "check_failure"]);
-const PASSED_TYPES = new Set(["case_passed", "case_ok", "success"]);
-const IGNORED_TYPES = new Set([
-  "suite_started",
-  "suite_finished",
-  "case_started",
-  "case_skipped",
-  "progress",
-  "log",
-  "summary",
-  "info",
+const SCENARIO_EVENTS = new Set(["ScenarioFinished", "FuzzScenarioFinished"]);
+const ERROR_EVENTS = new Set(["NonFatalError", "FatalError", "Interrupted"]);
+const IGNORED_EVENTS = new Set([
+  "LoadingStarted",
+  "LoadingFinished",
+  "EngineStarted",
+  "PhaseStarted",
+  "PhaseFinished",
+  "SetupWarnings",
+  "SuiteStarted",
+  "SuiteFinished",
+  "ScenarioStarted",
+  "FuzzScenarioStarted",
+  "RateLimitRetry",
 ]);
+const OPERATION_LABEL = /^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|TRACE) (\/\S*)$/i;
 
-function operationFrom(record: Record<string, unknown>, method: string | null, path: string | null): string | null {
-  const direct = asString(record.operation) ?? asString(record.endpoint);
-  if (direct !== null) return direct;
-  if (path !== null) return `${(method ?? "GET").toUpperCase()} ${path}`;
-  const request = asRecord(record.request) ?? asRecord(asRecord(record.case)?.request);
-  const requestUrl = asString(record.url) ?? asString(request?.url);
-  if (requestUrl !== null) {
-    try {
-      const parsed = new URL(requestUrl);
-      return `${(method ?? "GET").toUpperCase()} ${parsed.pathname}`;
-    } catch {
-      return null;
-    }
-  }
-  return null;
+function bounded(text: string): string {
+  return sanitizeBeforeHash(text).slice(0, 1024);
 }
 
-export function parseSchemathesisOutput(raw: string, defaultRole?: string): ParsedSchemathesis {
-  const records = parseNdjsonLines(raw, "schemathesis");
-  const failures: SchemathesisFailure[] = [];
-  const passed: string[] = [];
-  let events = 0;
-  for (const record of records) {
-    events += 1;
-    const type = asString(record.type) ?? asString(record.event);
-    if (type === null) throw new DastAdapterError("parse_failed", "a Schemathesis event has no type");
-    if (FAILURE_TYPES.has(type)) {
-      const check = asString(record.check) ?? asString(record.check_name) ?? asString(record.name);
-      if (check === null) throw new DastAdapterError("parse_failed", "a Schemathesis failure has no check name");
-      const request = asRecord(record.request) ?? asRecord(asRecord(record.case)?.request);
-      const operationRecord = asRecord(asRecord(record.case)?.operation);
-      const method =
-        asString(record.method) ?? asString(request?.method) ?? asString(operationRecord?.method);
-      const path = asString(record.path) ?? asString(operationRecord?.path);
-      const operation = operationFrom(record, method, path);
-      if (operation === null) {
-        throw new DastAdapterError("parse_failed", "a Schemathesis failure has no operation");
-      }
-      const response = asRecord(record.response);
-      const status =
-        asFiniteNumber(response?.status_code) ??
-        asFiniteNumber(response?.status) ??
-        asFiniteNumber(record.status_code) ??
-        asFiniteNumber(record.status);
-      const rawMessage =
-        asString(record.failure) ??
-        asString(record.message) ??
-        asString(record.error) ??
-        (record.failure === undefined ? null : JSON.stringify(record.failure));
-      const message = sanitizeBeforeHash(rawMessage ?? "check failed").slice(0, 1024);
-      failures.push({
-        check,
-        operation,
-        role: asString(record.role) ?? asString(record.auth) ?? asString(record.session) ?? defaultRole ?? null,
-        status: status === null ? null : Math.trunc(status),
-        message,
-        method: method === null ? null : method.toUpperCase(),
-        path,
-        url: asString(record.url) ?? asString(request?.url),
+/** Reads the NDJSON report: one object per line whose only key names the event. */
+export function parseSchemathesisOutput(raw: string, role?: string): ParsedSchemathesis {
+  const failures = new Map<string, SchemathesisFailure>();
+  const errors: SchemathesisError[] = [];
+  const operations = new Map<string, { statuses: Set<number>; checks: Set<string>; answered: boolean }>();
+  let completed = false;
+  let version: string | null = null;
+
+  const operationEntry = (operation: string) => {
+    let entry = operations.get(operation);
+    if (entry === undefined) {
+      entry = { statuses: new Set(), checks: new Set(), answered: false };
+      operations.set(operation, entry);
+    }
+    return entry;
+  };
+
+  const readScenario = (payload: Record<string, unknown>): void => {
+    const recorder = asRecord(payload.recorder);
+    if (recorder === null) throw new DastAdapterError("parse_failed", "a Schemathesis scenario has no recorder");
+    const label = asString(recorder.label);
+    const status = asString(payload.status);
+    if (status === "error" || status === "interrupted") {
+      errors.push({
+        operation: label !== null && OPERATION_LABEL.test(label) ? label : null,
+        type: `scenario_${status}`,
+        message: "",
       });
-    } else if (PASSED_TYPES.has(type)) {
-      const request = asRecord(record.request) ?? asRecord(asRecord(record.case)?.request);
-      const operationRecord = asRecord(asRecord(record.case)?.operation);
-      const method = asString(record.method) ?? asString(request?.method) ?? asString(operationRecord?.method);
-      const path = asString(record.path) ?? asString(operationRecord?.path);
-      const operation = operationFrom(record, method, path);
-      if (operation !== null) passed.push(operation);
-    } else if (!IGNORED_TYPES.has(type)) {
-      throw new DastAdapterError("parse_failed", `unknown Schemathesis event type ${type}`);
+    }
+    const cases = asRecord(recorder.cases) ?? {};
+    const interactions = asRecord(recorder.interactions) ?? {};
+    for (const [caseId, list] of Object.entries(asRecord(recorder.checks) ?? {})) {
+      if (!Array.isArray(list)) throw new DastAdapterError("parse_failed", "Schemathesis checks are not a list");
+      const value = asRecord(asRecord(cases[caseId])?.value);
+      const method = asString(value?.method);
+      const path = asString(value?.path);
+      const operation = method !== null && path !== null ? `${method.toUpperCase()} ${path}` : label;
+      const response = asRecord(asRecord(interactions[caseId])?.response);
+      const statusCode = asFiniteNumber(response?.status_code);
+      let allPassed = list.length > 0;
+      for (const item of list) {
+        const check = asRecord(item);
+        const name = asString(check?.name);
+        if (name === null) throw new DastAdapterError("parse_failed", "a Schemathesis check has no name");
+        if (operation !== null) operationEntry(operation).checks.add(name);
+        if (check?.status === "success") continue;
+        allPassed = false;
+        if (check?.status !== "failure") continue;
+        const failure = asRecord(asRecord(check.failure_info)?.failure);
+        const target = asString(failure?.operation) ?? operation;
+        if (target === null) {
+          throw new DastAdapterError("parse_failed", "a Schemathesis failure has no operation");
+        }
+        const key = `${name}\n${target}`;
+        if (failures.has(key)) continue;
+        failures.set(key, {
+          check: name,
+          code: asString(failure?.code),
+          operation: target,
+          role: role ?? null,
+          status: statusCode === null ? null : Math.trunc(statusCode),
+          message: bounded(asString(failure?.message) ?? asString(failure?.title) ?? "check failed"),
+        });
+      }
+      if (operation === null) continue;
+      const entry = operationEntry(operation);
+      if (statusCode !== null) entry.statuses.add(Math.trunc(statusCode));
+      const asRole = role === undefined || value?.auth_identity === role;
+      if (allPassed && asRole && statusCode !== null && statusCode >= 200 && statusCode < 300) {
+        entry.answered = true;
+      }
+    }
+  };
+
+  for (const record of parseNdjsonLines(raw, "schemathesis")) {
+    const keys = Object.keys(record);
+    const event = keys.length === 1 ? keys[0]! : null;
+    const payload = event === null ? null : asRecord(record[event]);
+    if (event === null || payload === null) {
+      throw new DastAdapterError("parse_failed", "a Schemathesis report line is not a single event");
+    }
+    if (SCENARIO_EVENTS.has(event)) {
+      readScenario(payload);
+    } else if (ERROR_EVENTS.has(event)) {
+      const info = asRecord(payload.value) ?? asRecord(payload.exception) ?? {};
+      const label = asString(payload.label);
+      errors.push({
+        operation: label !== null && OPERATION_LABEL.test(label) ? label : null,
+        type: asString(info.type) ?? event,
+        message: bounded(asString(info.message) ?? ""),
+      });
+    } else if (event === "EngineFinished") {
+      completed = payload.stop_reason === "completed";
+    } else if (event === "Initialize") {
+      version = asString(payload.schemathesis_version);
+    } else if (!IGNORED_EVENTS.has(event)) {
+      throw new DastAdapterError("parse_failed", "unknown Schemathesis event type");
     }
   }
-  return { failures, passed, events };
+  return {
+    failures: [...failures.values()],
+    errors,
+    operations: [...operations].map(([operation, entry]) => ({
+      operation,
+      statuses: [...entry.statuses].sort((left, right) => left - right),
+      checks: [...entry.checks].sort(),
+      answered: entry.answered,
+    })),
+    completed,
+    version,
+  };
 }
 
 export interface SchemathesisConversionOptions extends DastConversionOptions {
   baseUrl: string;
+  /** Both test roles: every header value is removed from whatever gets recorded. */
+  roles: readonly SchemathesisRole[];
   command?: Pick<DastCommand, "argv">;
 }
 
-function splitOperation(
-  operation: string,
-  failure?: SchemathesisFailure,
-): { method: string; path: string } {
-  const match = /^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)\s+(\S+)/i.exec(operation.trim());
+function splitOperation(operation: string): { method: string; path: string } {
+  const match = OPERATION_LABEL.exec(operation.trim());
   if (match !== null) return { method: match[1]!.toUpperCase(), path: match[2]! };
-  if (failure?.path !== undefined && failure.path !== null) {
-    return { method: (failure.method ?? "GET").toUpperCase(), path: failure.path };
-  }
   const path = operation.trim().startsWith("/") ? operation.trim() : `/${operation.trim()}`;
-  return { method: (failure?.method ?? "GET").toUpperCase(), path };
+  return { method: "GET", path };
 }
 
 function checkAttackClass(check: string): string {
-  const normalized = check.toLowerCase();
-  if (normalized === "ignored_auth") return "schemathesis/ignored-auth";
-  if (normalized === "st402") return "schemathesis/st402";
+  if (check === "ignored_auth") return "schemathesis/ignored-auth";
+  if (check === "object_level_authorization") return "schemathesis/object-level-authorization";
   return `schemathesis/${normalizeAttackClass(check)}`;
 }
 
-function checkSeverity(check: string): "high" | "medium" {
-  const normalized = check.toLowerCase();
-  return normalized === "ignored_auth" || normalized === "st402" ? "high" : "medium";
+function isAccessControl(check: string): boolean {
+  return check === "ignored_auth" || check === "object_level_authorization";
 }
 
 function failureTitle(check: string, operation: string): string {
-  const normalized = check.toLowerCase();
-  if (normalized === "ignored_auth") return `Authentication ignored on ${operation}`;
-  if (normalized === "st402") return `BOLA (ST402) across test roles on ${operation}`;
+  if (check === "ignored_auth") return `Authentication ignored on ${operation}`;
+  if (check === "object_level_authorization") return `BOLA across test roles on ${operation}`;
   return `Schemathesis check ${check} failed on ${operation}`;
 }
 
 function failureRemediation(check: string): string | null {
-  const normalized = check.toLowerCase();
-  if (normalized === "ignored_auth") return "Require authentication on every protected operation.";
-  if (normalized === "st402") return "Enforce object ownership checks for every test role.";
+  if (check === "ignored_auth") return "Require authentication on every protected operation.";
+  if (check === "object_level_authorization") return "Enforce object ownership checks for every test role.";
   return null;
+}
+
+/**
+ * The report holds request headers and base64 response bodies, so the evidence
+ * keeps only what a verdict rests on: failures, errors and answered operations.
+ */
+function reportProjection(parsed: ParsedSchemathesis, exitCode: number | null): string {
+  const lines: object[] = [
+    { event: "run", schemathesis_version: parsed.version, completed: parsed.completed, exit_code: exitCode },
+    ...parsed.failures.map((failure) => ({ event: "failure", ...failure })),
+    ...parsed.errors.map((error) => ({ event: "error", ...error })),
+    ...parsed.operations.map((operation) => ({ event: "operation", ...operation })),
+  ];
+  return lines.map((line) => JSON.stringify(line)).join("\n");
 }
 
 export function convertSchemathesisOutput(options: SchemathesisConversionOptions): DastConversionResult {
   const capturedAt = options.capturedAt ?? options.clock?.() ?? nowUtc();
   const parsed = parseSchemathesisOutput(String(options.rawOutput), options.role);
+  const secrets = headerSecrets(options.roles.map((role) => role.headers));
+  const exitCode = options.exitCode ?? null;
   const evidence = buildEvidenceRecord({
     runId: options.runId,
     sourceTool: "schemathesis",
@@ -355,124 +480,100 @@ export function convertSchemathesisOutput(options: SchemathesisConversionOptions
     templateSha256: null,
     artifact: options.artifact ?? null,
     evidenceId: options.evidenceId,
-    redact: options.redact,
+    redact: () => {
+      const projection = reportProjection(parsed, exitCode);
+      return options.redact === undefined ? projection : options.redact(projection);
+    },
+    secrets,
   });
-  const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
-  const fallbackHost = extractHostname(options.baseUrl) ?? "unknown.invalid";
+  const guaranteeLevel = options.guaranteeLevel ?? "none";
+  const asset = extractHostname(options.baseUrl) ?? "unknown.invalid";
   const findings = parsed.failures.map((failure) => {
-    const asset =
-      (failure.url === null ? null : extractHostname(failure.url)) ??
-      (failure.operation.includes("://") ? extractHostname(failure.operation) : null) ??
-      fallbackHost;
+    const operation = scrubSecrets(failure.operation, secrets);
     const payload = [
       `check=${failure.check}`,
       ...(failure.role === null ? [] : [`role=${failure.role}`]),
       ...(failure.status === null ? [] : [`status=${failure.status}`]),
-      `failure=${failure.message}`,
+      `failure=${scrubSecrets(failure.message, secrets)}`,
     ].join(" ");
     return buildFinding({
       runId: options.runId,
       attackClass: checkAttackClass(failure.check),
       asset,
-      location: failure.operation,
+      location: operation,
       payload,
-      title: failureTitle(failure.check, failure.operation),
-      severity: checkSeverity(failure.check),
+      title: failureTitle(failure.check, operation),
+      severity: isAccessControl(failure.check) ? "high" : "medium",
       evidenceIds: [evidence.evidence_id],
       remediation: failureRemediation(failure.check),
       createdAt: capturedAt,
       updatedAt: capturedAt,
     });
   });
-  const routes = new Map<string, { status: "pass" | "fail"; reason: string | null }>();
-  for (const operation of parsed.passed) {
-    const { method, path } = splitOperation(operation);
+
+  // Exit code 1 means failures or errors; which of the two is in the report.
+  const failedRun = exitCode !== null && exitCode !== 0 && exitCode !== 1;
+  const incomplete = failedRun
+    ? `schemathesis exited with code ${exitCode}`
+    : !parsed.completed
+      ? "the schemathesis report does not show a completed run"
+      : null;
+  const routes = new Map<string, { status: "pass" | "fail" | "no_data"; reason: string | null }>();
+  const rank = { pass: 0, no_data: 1, fail: 2 } as const;
+  const record = (operation: string, status: "pass" | "fail" | "no_data", reason: string | null): void => {
+    const { method, path } = splitOperation(scrubSecrets(operation, secrets));
     const ref = routeRef(method, path);
-    if (!routes.has(ref)) routes.set(ref, { status: "pass", reason: null });
+    const previous = routes.get(ref);
+    if (previous === undefined || rank[status] > rank[previous.status]) routes.set(ref, { status, reason });
+  };
+  for (const operation of parsed.operations) {
+    // Stateful scenarios without a request record carry a title, not an operation.
+    if (!OPERATION_LABEL.test(operation.operation)) continue;
+    const reason =
+      incomplete ?? (operation.answered ? null : "no successful answer was recorded with the role credentials");
+    record(operation.operation, reason === null ? "pass" : "no_data", reason);
+  }
+  for (const error of parsed.errors) {
+    if (error.operation !== null) record(error.operation, "no_data", `schemathesis error: ${error.type}`);
   }
   for (const failure of parsed.failures) {
-    const { method, path } = splitOperation(failure.operation, failure);
-    routes.set(routeRef(method, path), {
-      status: "fail",
-      reason: `schemathesis check ${failure.check} failed`,
+    record(failure.operation, "fail", `schemathesis check ${failure.check} failed`);
+  }
+  const coverageEntry = (coverageRef: string, status: "pass" | "fail" | "no_data", reason: string | null) =>
+    buildCoverageEntry({
+      runId: options.runId,
+      source: "schemathesis",
+      coverageRef,
+      status,
+      reason,
+      evidenceId: evidence.evidence_id,
+      guaranteeLevel,
+      ts: capturedAt,
     });
-  }
-  const coverage: CoverageEntry[] = [];
-  for (const [ref, route] of routes) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "schemathesis",
-        coverageRef: ref,
-        status: route.status,
-        reason: route.reason,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  }
-  const exitCode = options.exitCode ?? null;
-  const completed = parsed.passed.length + parsed.failures.length;
-  if (exitCode !== null && exitCode !== 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "schemathesis",
-        coverageRef: "module:schemathesis",
-        status: "no_data",
-        reason: `schemathesis exited with code ${exitCode}`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (findings.length > 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "schemathesis",
-        coverageRef: "module:schemathesis",
-        status: "fail",
-        reason: `${findings.length} schemathesis failures`,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
-  } else if (completed === 0) {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "schemathesis",
-        coverageRef: "module:schemathesis",
-        status: "no_data",
-        reason: "schemathesis completed no checks",
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
+  const coverage: CoverageEntry[] = [...routes].map(([ref, route]) => coverageEntry(ref, route.status, route.reason));
+
+  const unexplained =
+    parsed.errors.length > 0
+      ? `schemathesis recorded ${parsed.errors.length} errors`
+      : exitCode === null
+        ? "the exit code of schemathesis is unknown"
+        : exitCode === 1
+          ? "schemathesis reported a problem that the report does not explain"
+          : !parsed.operations.some((operation) => operation.answered)
+            ? "no operation was answered successfully with the role credentials"
+            : null;
+  if (!failedRun && findings.length > 0) {
+    coverage.push(coverageEntry("module:schemathesis", "fail", `${findings.length} schemathesis failures`));
   } else {
-    coverage.push(
-      buildCoverageEntry({
-        runId: options.runId,
-        source: "schemathesis",
-        coverageRef: "module:schemathesis",
-        status: "pass",
-        reason: null,
-        evidenceId: evidence.evidence_id,
-        guaranteeLevel,
-        ts: capturedAt,
-      }),
-    );
+    const reason = incomplete ?? unexplained;
+    coverage.push(coverageEntry("module:schemathesis", reason === null ? "pass" : "no_data", reason));
   }
   return { findings, evidence, coverage };
 }
 
-export interface SchemathesisRunOptions extends Omit<SchemathesisOptions, "schemaPath" | "schemaDocument"> {
+export interface SchemathesisRunOptions
+  extends Omit<SchemathesisOptions, "schemaPath" | "schemaDocument" | "workDirectory"> {
   schemaDocument: unknown;
-  schemaPath?: string;
   fetchDocument?: (url: string) => Promise<string>;
   runId: string;
   toolVersion: string;
@@ -488,8 +589,26 @@ export interface SchemathesisRunResult {
   coverage: CoverageEntry[];
 }
 
+async function readReport(path: string, maxBytes: number): Promise<string> {
+  let size: number;
+  try {
+    size = (await stat(path)).size;
+  } catch {
+    // No report: the run is recorded as incomplete.
+    return "";
+  }
+  if (size > maxBytes) {
+    throw new DastAdapterError("output_too_large", "the schemathesis report exceeded the byte limit");
+  }
+  return readFile(path, "utf8");
+}
+
+function writePrivate(path: string, content: string): Promise<void> {
+  return writeFile(path, content, { encoding: "utf8", mode: 0o600 });
+}
+
 /**
- * Validates and inlines the OpenAPI document, writes a private local copy,
+ * Validates and inlines the OpenAPI document, writes private local copies,
  * then runs one Schemathesis invocation per test role. The scanner never
  * receives the original external document.
  */
@@ -504,20 +623,27 @@ export async function runSchemathesisAdapter(
   const directory = await mkdtemp(join(tmpdir(), "redline-openapi-"));
   try {
     const schemaPath = join(directory, "openapi.json");
-    await writeFile(schemaPath, JSON.stringify(resolved.document), { encoding: "utf8", mode: 0o600 });
-    const commands = buildSchemathesisCommands({ ...options, schemaDocument: resolved.document, schemaPath });
+    await writePrivate(schemaPath, JSON.stringify(resolved.document));
+    const prepared = { ...options, schemaDocument: resolved.document, schemaPath, workDirectory: directory };
+    const commands = buildSchemathesisCommands(prepared);
     const findings: Finding[] = [];
     const evidence: EvidenceRecord[] = [];
     const coverage: CoverageEntry[] = [];
     for (const [index, command] of commands.entries()) {
       const role = options.roles[index]!;
-      const result = await runDastCommand(command, execution);
+      for (const file of schemathesisConfigFiles(prepared, role)) await writePrivate(file.path, file.content);
+      const result = await runDastCommand(command, { ...execution, cwd: directory });
+      const report = await readReport(
+        schemathesisPaths(directory, role.label).report,
+        execution.maxOutputBytes ?? MAX_REPORT_BYTES,
+      );
       const conversion = convertSchemathesisOutput({
         runId: options.runId,
         tool: "schemathesis",
         toolVersion: options.toolVersion,
         argv: command.argv,
-        rawOutput: result.stdout,
+        rawOutput: report,
+        roles: options.roles,
         role: role.label,
         baseUrl: options.baseUrl,
         exitCode: result.exitCode,

@@ -37,24 +37,28 @@ import type {
 } from "./types";
 
 const DEFAULT_BLOCKING_SEVERITIES: readonly Severity[] = ["critical", "high"];
+// A minified line can be far longer than the contract allows for one payload.
+const MAX_LEAD_SNIPPET_CHARACTERS = 4096;
+const MAX_LEAD_MESSAGE_CHARACTERS = 2048;
+const MAX_LEAD_PAYLOAD_CHARACTERS = 8192;
 
 function convertSarifLeadsToCandidates(
   options: CodeAuditOptions,
   capturedAt: string,
-): { findings: Finding[]; evidence: EvidenceRecord[] } {
+): { findings: Finding[]; evidence: EvidenceRecord[]; failed: number } {
   const findings: Finding[] = [];
   const evidence: EvidenceRecord[] = [];
-  if (!options.opengrepLeads || options.opengrepLeads.length === 0) {
-    return { findings, evidence };
-  }
+  let failed = 0;
 
-  for (const lead of options.opengrepLeads) {
+  const convert = (lead: NonNullable<CodeAuditOptions["opengrepLeads"]>[number]): void => {
+    const message = sanitizeField(lead.message, MAX_LEAD_MESSAGE_CHARACTERS);
+    const snippet = lead.snippet ? sanitizeField(lead.snippet, MAX_LEAD_SNIPPET_CHARACTERS) : "";
     const rawBody = [
       `opengrep_rule: ${lead.ruleId}`,
       `location: ${lead.file}:${lead.startLine}-${lead.endLine}`,
       lead.cwe ? `cwe: ${lead.cwe}` : null,
-      `message: ${lead.message}`,
-      lead.snippet ? `snippet:\n${lead.snippet}` : null,
+      `message: ${message}`,
+      snippet ? `snippet:\n${snippet}` : null,
     ]
       .filter((line): line is string => line !== null)
       .join("\n");
@@ -83,14 +87,13 @@ function convertSarifLeadsToCandidates(
       raw_sha256: slice.raw_sha256,
       captured_at: capturedAt,
     });
-    evidence.push(evd);
 
     const attackClass = `sast/${lead.ruleId.toLowerCase().replace(/[^a-z0-9._/-]+/g, "-")}`.slice(0, 128);
     const identity = findingIdentity({
       attack_class: attackClass,
       asset: options.asset,
       location: `${lead.file}:${lead.startLine}`,
-      payload: `${lead.ruleId}: ${lead.snippet || lead.message}`,
+      payload: sanitizeField(`${lead.ruleId}: ${snippet || message}`, MAX_LEAD_PAYLOAD_CHARACTERS),
     });
 
     findings.push(
@@ -103,7 +106,7 @@ function convertSarifLeadsToCandidates(
         asset: identity.asset,
         location: identity.location,
         normalized_payload: identity.normalized_payload,
-        title: sanitizeField(`[SARIF Lead:${lead.ruleId}] ${lead.message}`, 256),
+        title: sanitizeField(`[SARIF Lead:${lead.ruleId}] ${message}`, 256),
         severity: lead.severity,
         status: "candidate",
         reproduced_by: null,
@@ -118,9 +121,19 @@ function convertSarifLeadsToCandidates(
         updated_at: capturedAt,
       }),
     );
+    // Stored only together with its finding, so a refused lead leaves nothing behind.
+    evidence.push(evd);
+  };
+
+  for (const lead of options.opengrepLeads ?? []) {
+    try {
+      convert(lead);
+    } catch {
+      failed += 1;
+    }
   }
 
-  return { findings, evidence };
+  return { findings, evidence, failed };
 }
 
 function evaluateAuditGate(
@@ -308,22 +321,6 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
   const sarifConverted = convertSarifLeadsToCandidates(options, capturedAt);
   allRawFindings.push(...sarifConverted.findings);
   for (const evd of sarifConverted.evidence) evidenceMap.set(evd.evidence_id, evd);
-  if (options.opengrepLeads && options.opengrepLeads.length > 0) {
-    allCoverage.push(
-      parseContract("coverage-ledger", {
-        schema_version: SCHEMA_VERSION,
-        run_id: options.runId,
-        source: "code-audit-sast-leads",
-        coverage_ref: "module:opengrep-sarif-leads",
-        status: "fail",
-        llm_status: null,
-        guarantee_level: guaranteeLevel,
-        reason: `ingested ${options.opengrepLeads.length} Opengrep SARIF lead(s) for review`,
-        ts: capturedAt,
-        evidence_id: sarifConverted.evidence[0]?.evidence_id ?? null,
-      }),
-    );
-  }
   phasesCompleted.push("sast-leads");
 
   // Phase 4: Strict candidate qualification rules
@@ -333,7 +330,62 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
     includeTestFiles: options.includeTestFiles,
   });
   let verifiedFindings: Finding[] = qualified.accepted;
+  /** Disputes of findings whose verdict a model may not change. */
+  const llmDisputes = new Map<string, string>();
   phasesCompleted.push("candidate-rules");
+
+  // Lead coverage is recorded after qualification: a `fail` needs a finding that explains it.
+  const leadCount = options.opengrepLeads?.length ?? 0;
+  if (leadCount > 0) {
+    const leadEvidence = new Set(sarifConverted.evidence.map((evd) => evd.evidence_id));
+    const acceptedEvidence = qualified.accepted
+      .flatMap((finding) => finding.evidence_ids)
+      .filter((id) => leadEvidence.has(id));
+    const leadIds = new Set(sarifConverted.findings.map((finding) => finding.finding_id));
+    const unprocessed = qualified.rejected.filter((r) => r.kind === "hard" && leadIds.has(r.findingId)).length;
+    const leadCoverage = (ref: string, status: "pass" | "fail" | "no_data", reason: string, evidenceId: string | null) =>
+      parseContract("coverage-ledger", {
+        schema_version: SCHEMA_VERSION,
+        run_id: options.runId,
+        source: "code-audit-sast-leads",
+        coverage_ref: ref,
+        status,
+        llm_status: null,
+        guarantee_level: guaranteeLevel,
+        reason,
+        ts: capturedAt,
+        evidence_id: evidenceId,
+      });
+    if (acceptedEvidence.length > 0) {
+      allCoverage.push(
+        leadCoverage(
+          "module:opengrep-sarif-leads",
+          "fail",
+          `ingested ${leadCount} Opengrep SARIF lead(s); ${new Set(acceptedEvidence).size} kept for review`,
+          acceptedEvidence[0]!,
+        ),
+      );
+    } else if (sarifConverted.failed === 0 && unprocessed === 0) {
+      allCoverage.push(
+        leadCoverage(
+          "module:opengrep-sarif-leads",
+          "pass",
+          `all ${leadCount} Opengrep SARIF lead(s) were excluded by the candidate rules`,
+          null,
+        ),
+      );
+    }
+    if (sarifConverted.failed > 0 || unprocessed > 0) {
+      allCoverage.push(
+        leadCoverage(
+          "module:opengrep-sarif-leads/unprocessed",
+          "no_data",
+          `${sarifConverted.failed + unprocessed} Opengrep SARIF lead(s) could not be processed`,
+          null,
+        ),
+      );
+    }
+  }
 
   // Phase 5: Independent cross-family verification (when enabled & allowed by privacy class)
   const shouldVerify =
@@ -437,22 +489,41 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
               continue;
             }
 
+            const disputed = response.verdict === "refuted";
+            // Only the re-executor or a human set these verdicts; a model may not undo them.
+            const locked =
+              finding.status === "reproduced" ||
+              finding.reproduced_by !== null ||
+              (finding.refuted_by !== null && finding.refuted_by.kind !== "llm");
+            const disputeReason = sanitizeField(response.reason || "disputed by independent LLM verifier", 1024);
+            const gap = untrustedLead.truncated
+              ? "the evidence was truncated before the independent verifier reviewed it"
+              : disputed || response.verdict === "confirm_candidate"
+                ? null
+                : sanitizeField(`independent verifier was inconclusive: ${response.reason}`, 2048);
+            const note =
+              disputed && locked
+                ? sanitizeField(`disputed by the verifier, the recorded verdict stands: ${disputeReason}`, 2048)
+                : null;
             allCoverage.push(
               parseContract("coverage-ledger", {
                 schema_version: SCHEMA_VERSION,
                 run_id: options.runId,
                 source: "code-audit-verifier",
                 coverage_ref: `module:verify-${finding.finding_id.slice(0, 12)}`,
-                status: "pass",
+                status: gap === null ? "pass" : "no_data",
                 llm_status: "OK",
                 guarantee_level: guaranteeLevel,
-                reason: null,
+                reason: gap ?? note,
                 ts: capturedAt,
                 evidence_id: finding.evidence_ids[0] ?? null,
               }),
             );
 
-            if (response.verdict === "refuted") {
+            if (disputed && locked) {
+              llmDisputes.set(finding.finding_id, disputeReason);
+              updatedFindings.push(finding);
+            } else if (disputed) {
               // LLM may dispute a finding, NEVER hide it and NEVER drop it from the report.
               updatedFindings.push(
                 parseContract("finding", {
@@ -509,6 +580,7 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
     baselineDiff.baselinedFindings,
   );
   const sarif = exportSarif210({
+    llmDisputes,
     findings: verifiedFindings,
     baselineDiff,
     gate,
