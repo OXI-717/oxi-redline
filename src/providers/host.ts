@@ -14,6 +14,17 @@ export class ProviderNotApproved extends Error {
   override readonly name = "ProviderNotApproved";
 }
 
+export class ProviderNotInstalled extends Error {
+  override readonly name = "ProviderNotInstalled";
+}
+
+export interface ExecuteHandlers extends Omit<RunHandlers, "onRecord"> {
+  /** After the handshake: the welcome carries the span of this session. */
+  onOpen?(welcome: Welcome): void;
+  /** After a record was stored, or skipped as already stored. */
+  onApplied?(frame: DataFrame, applied: boolean): void;
+}
+
 export interface ProviderHostOptions {
   /** The `providers.d` directory. */
   directory: string;
@@ -68,18 +79,21 @@ export class ProviderHost {
     runId: string,
     providerId: string,
     request: Omit<RunRequest, "resume_from_seq">,
-    handlers: Omit<RunHandlers, "onRecord"> = {},
+    handlers: ExecuteHandlers = {},
     signal?: AbortSignal,
   ): Promise<RunResult> {
     const { descriptor } = await this.requireApproved(providerId);
     const session = await this.open(descriptor, runId, signal);
+    const { onOpen, onApplied, ...forwarded } = handlers;
     try {
+      onOpen?.(session.welcome);
       return await session.run(
         { ...request, resume_from_seq: store.cursor(runId, descriptor.id) },
         {
-          ...handlers,
+          ...forwarded,
           onRecord: (frame) => {
-            store.applyProviderRecord(runId, frame.source, frame.seq, toRecord(frame));
+            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, toRecord(frame));
+            onApplied?.(frame, applied);
           },
         },
       );
@@ -97,7 +111,7 @@ export class ProviderHost {
   private async requireApproved(providerId: string): Promise<DiscoveredProvider> {
     const { providers } = await this.discover();
     const provider = providers.find((candidate) => candidate.descriptor.id === providerId);
-    if (provider === undefined) throw new Error("The provider is not installed");
+    if (provider === undefined) throw new ProviderNotInstalled("The provider is not installed");
     if (!provider.approved) throw new ProviderNotApproved("A human must approve this provider first");
     return provider;
   }
