@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/run-state.schema.json",
+  "title": "RunState",
+  "description": "Durable state of one run. A completed run has final balances and no resume token; an interrupted run always has a resume token.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "target_id",
+    "state",
+    "resume_token",
+    "last_seq",
+    "final_balances",
+    "code_revision",
+    "token_budget_usd",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schema_version"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "target_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "state": {
+      "enum": [
+        "scheduled",
+        "running",
+        "suspended",
+        "draining",
+        "completed",
+        "crashed"
+      ]
+    },
+    "resume_token": {
+      "anyOf": [
+        {
+          "$ref": "common.schema.json#/$defs/resume_token"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_seq": {
+      "description": "Host-assigned ordinal of the last durably applied record of this run. Replayed records do not advance it.",
+      "$ref": "common.schema.json#/$defs/counter"
+    },
+    "final_balances": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "findings",
+            "evidence",
+            "coverage",
+            "spent_usd"
+          ],
+          "properties": {
+            "findings": {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            "evidence": {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            "coverage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pass",
+                "fail",
+                "no_data",
+                "not_supported"
+              ],
+              "properties": {
+                "pass": {
+                  "$ref": "common.schema.json#/$defs/counter"
+                },
+                "fail": {
+                  "$ref": "common.schema.json#/$defs/counter"
+                },
+                "no_data": {
+                  "$ref": "common.schema.json#/$defs/counter"
+                },
+                "not_supported": {
+                  "$ref": "common.schema.json#/$defs/counter"
+                }
+              }
+            },
+            "spent_usd": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000000
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "code_revision": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,64}$"
+    },
+    "token_budget_usd": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    },
+    "updated_at": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "completed"
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "then": {
+        "properties": {
+          "final_balances": {
+            "type": "object"
+          },
+          "resume_token": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "final_balances": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "running",
+              "suspended",
+              "draining",
+              "crashed"
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "then": {
+        "properties": {
+          "resume_token": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "type": "on_progress",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "redline-engine",
+  "seq": 1,
+  "phase": "probe",
+  "completed": 3,
+  "total": 10,
+  "message": null
+}

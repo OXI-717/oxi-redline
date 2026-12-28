@@ -1,0 +1,328 @@
+{
+  "description": "Each input is the concatenation of its parts, so that no token-shaped literal is stored in the repository.",
+  "cases": [
+    {
+      "name": "plain-text",
+      "input": [
+        "GET /health returned 200 in 12 ms"
+      ],
+      "expected": "GET /health returned 200 in 12 ms"
+    },
+    {
+      "name": "authorization-line",
+      "input": [
+        "Host: example.com\r\nAuthorization: Bearer ",
+        "MARKER",
+        "abcdef123\r\nAccept: */*"
+      ],
+      "expected": "Host: example.com\r\nAuthorization: [REDACTED:header]\r\nAccept: */*"
+    },
+    {
+      "name": "cookie-line",
+      "input": [
+        "Cookie: sid=",
+        "MARKER",
+        "; theme=dark\nX-Other: 1"
+      ],
+      "expected": "Cookie: [REDACTED:header]\nX-Other: 1"
+    },
+    {
+      "name": "json-header",
+      "input": [
+        "{\"authorization\":\"Bearer ",
+        "MARKER",
+        "\",\"path\":\"/a\"}"
+      ],
+      "expected": "{\"authorization\":\"[REDACTED:header]\",\"path\":\"/a\"}"
+    },
+    {
+      "name": "json-header-escaped-quote",
+      "input": [
+        "{\"cookie\":\"a=\\\"",
+        "MARKER",
+        "\\\"; b=1\",\"path\":\"/a\"}"
+      ],
+      "expected": "{\"cookie\":\"[REDACTED:header]\",\"path\":\"/a\"}"
+    },
+    {
+      "name": "escaped-json-header",
+      "input": [
+        "\"{\\\"authorization\\\":\\\"Bearer ",
+        "MARKER",
+        "\\\",\\\"x\\\":1}\""
+      ],
+      "expected": "\"{\\\"authorization\\\":\\\"[REDACTED:header]\\\",\\\"x\\\":1}\""
+    },
+    {
+      "name": "jwt",
+      "input": [
+        "got eyJ",
+        "hbGciOi",
+        "MARKER",
+        ".eyJ",
+        "zdWIi",
+        "MARKER",
+        ".c2ln",
+        "MARKER",
+        " done"
+      ],
+      "expected": "got [REDACTED:jwt] done"
+    },
+    {
+      "name": "github-token",
+      "input": [
+        "remote gh",
+        "p_",
+        "MARKER",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        " end"
+      ],
+      "expected": "remote [REDACTED:token] end"
+    },
+    {
+      "name": "aws-key",
+      "input": [
+        "id AK",
+        "IA",
+        "MARKER",
+        "ABCDEFGHIJ",
+        " end"
+      ],
+      "expected": "id [REDACTED:token] end"
+    },
+    {
+      "name": "slack-token",
+      "input": [
+        "use xo",
+        "xb-",
+        "MARKER",
+        "-000000000000",
+        " end"
+      ],
+      "expected": "use [REDACTED:token] end"
+    },
+    {
+      "name": "prefixed-key",
+      "input": [
+        "key s",
+        "k-",
+        "MARKER",
+        "-abcdefghijklmnop",
+        " end"
+      ],
+      "expected": "key [REDACTED:token] end"
+    },
+    {
+      "name": "bot-token",
+      "input": [
+        "bot 123456",
+        "789:",
+        "MARKER",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        " end"
+      ],
+      "expected": "bot [REDACTED:token] end"
+    },
+    {
+      "name": "bearer-inline",
+      "input": [
+        "sent bearer ",
+        "MARKER",
+        "abc.def to example.com"
+      ],
+      "expected": "sent bearer [REDACTED:token] to example.com"
+    },
+    {
+      "name": "basic-inline",
+      "input": [
+        "sent Basic ",
+        "MARKER",
+        "Zm9vYmFy== ok"
+      ],
+      "expected": "sent Basic [REDACTED:token] ok"
+    },
+    {
+      "name": "url-credentials",
+      "input": [
+        "clone https://user:",
+        "MARKER",
+        "@example.com/repo.git now"
+      ],
+      "expected": "clone https://[REDACTED:url-credentials]@example.com/repo.git now"
+    },
+    {
+      "name": "query-token",
+      "input": [
+        "GET /cb?code=",
+        "MARKER",
+        "&state=1&access_token=",
+        "MARKER",
+        "&page=2"
+      ],
+      "expected": "GET /cb?code=[REDACTED:secret]&state=1&access_token=[REDACTED:secret]&page=2"
+    },
+    {
+      "name": "json-password",
+      "input": [
+        "{\"db_password\":\"a\\\"",
+        "MARKER",
+        "\",\"port\":5432}"
+      ],
+      "expected": "{\"db_password\":\"[REDACTED:secret]\",\"port\":5432}"
+    },
+    {
+      "name": "json-number-secret",
+      "input": [
+        "{\"client_secret\": 99",
+        "1234",
+        ",\"port\":1}"
+      ],
+      "expected": "{\"client_secret\": [REDACTED:secret],\"port\":1}"
+    },
+    {
+      "name": "env-assignment",
+      "input": [
+        "VENDOR_SECRET=",
+        "MARKER",
+        " SIGNING_KEY='",
+        "MARKER",
+        "'"
+      ],
+      "expected": "VENDOR_SECRET=[REDACTED:secret] SIGNING_KEY='[REDACTED:secret]'"
+    },
+    {
+      "name": "snake-key",
+      "input": [
+        "stripe_key: ",
+        "MARKER",
+        "\nregion: eu"
+      ],
+      "expected": "stripe_key: [REDACTED:secret]\nregion: eu"
+    },
+    {
+      "name": "cli-flag",
+      "input": [
+        "tool --api-key ",
+        "MARKER",
+        " --verbose"
+      ],
+      "expected": "tool --api-key [REDACTED:secret] --verbose"
+    },
+    {
+      "name": "email",
+      "input": [
+        "contact ",
+        "marker",
+        "@",
+        "example.com, or marker%40example.com."
+      ],
+      "expected": "contact [REDACTED:email], or [REDACTED:email]."
+    },
+    {
+      "name": "phone",
+      "input": [
+        "call +155500",
+        "01234 now"
+      ],
+      "expected": "call [REDACTED:phone] now"
+    },
+    {
+      "name": "private-key",
+      "input": [
+        "a\n-----BEGIN ",
+        "PRIVATE KEY-----\nMII",
+        "MARKER",
+        "\n-----END ",
+        "PRIVATE KEY-----\nb"
+      ],
+      "expected": "a\n[REDACTED:private-key]\nb"
+    },
+    {
+      "name": "private-key-truncated",
+      "input": [
+        "-----BEGIN RSA ",
+        "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nMII",
+        "MARKER"
+      ],
+      "expected": "[REDACTED:private-key]"
+    },
+    {
+      "name": "non-ascii",
+      "input": [
+        "пароль password=",
+        "MARKER",
+        "ключ; имя=значение 日本 token: ",
+        "MARKER",
+        "語 конец"
+      ],
+      "expected": "пароль password=[REDACTED:secret]; имя=значение 日本 token: [REDACTED:secret] конец"
+    }
+  ],
+  "argv": [
+    {
+      "name": "separate-value",
+      "input": [
+        "tool",
+        "--api-key",
+        "MARKER",
+        "--verbose"
+      ],
+      "expected": [
+        "tool",
+        "--api-key",
+        "[REDACTED:secret]",
+        "--verbose"
+      ]
+    },
+    {
+      "name": "joined-value",
+      "input": [
+        "tool",
+        "--password=MARKER"
+      ],
+      "expected": [
+        "tool",
+        "--password=[REDACTED:secret]"
+      ]
+    },
+    {
+      "name": "userinfo",
+      "input": [
+        "curl",
+        "-u",
+        "user:MARKER",
+        "https://example.com"
+      ],
+      "expected": [
+        "curl",
+        "-u",
+        "[REDACTED:secret]",
+        "https://example.com"
+      ]
+    },
+    {
+      "name": "header",
+      "input": [
+        "curl",
+        "-H",
+        "Authorization: Bearer MARKER"
+      ],
+      "expected": [
+        "curl",
+        "-H",
+        "Authorization: [REDACTED:header]"
+      ]
+    },
+    {
+      "name": "flag-at-end",
+      "input": [
+        "tool",
+        "--token"
+      ],
+      "expected": [
+        "tool",
+        "--token"
+      ]
+    }
+  ]
+}

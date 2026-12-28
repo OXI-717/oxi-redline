@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/finding.schema.json",
+  "title": "Finding",
+  "description": "Content-addressed finding. Text fields are sanitized before hashing. A refutation by a language model never hides a finding; only a human or a deterministic check can.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "finding_id",
+    "dedup_key",
+    "run_id",
+    "attack_class",
+    "asset",
+    "location",
+    "normalized_payload",
+    "title",
+    "severity",
+    "status",
+    "reproduced_by",
+    "refuted_by",
+    "evidence_ids",
+    "remediation",
+    "regression_test_ref",
+    "created_at",
+    "updated_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schema_version"
+    },
+    "finding_id": {
+      "description": "SHA-256 over the domain-separated, length-prefixed tuple (attack_class, asset, location, normalized_payload). See vectors.finding-id.json.",
+      "$ref": "common.schema.json#/$defs/sha256"
+    },
+    "dedup_key": {
+      "description": "Same construction without the payload: groups payload variants of one weakness.",
+      "$ref": "common.schema.json#/$defs/sha256"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "attack_class": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._/-]{0,127}$"
+    },
+    "asset": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "location": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "normalized_payload": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 8192
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "severity": {
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "status": {
+      "enum": [
+        "candidate",
+        "reproduced",
+        "blocked",
+        "refuted",
+        "not_tested"
+      ]
+    },
+    "reproduced_by": {
+      "description": "Set only by the deterministic core re-executor.",
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "version",
+            "evidence_id",
+            "ts"
+          ],
+          "properties": {
+            "kind": {
+              "const": "deterministic_reexecutor"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/semver"
+            },
+            "evidence_id": {
+              "$ref": "common.schema.json#/$defs/evidence_id"
+            },
+            "ts": {
+              "$ref": "common.schema.json#/$defs/utc_timestamp"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "refuted_by": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "actor",
+            "reason",
+            "ts"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "llm",
+                "human",
+                "deterministic_check"
+              ]
+            },
+            "actor": {
+              "$ref": "common.schema.json#/$defs/identifier"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "ts": {
+              "$ref": "common.schema.json#/$defs/utc_timestamp"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evidence_ids": {
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/evidence_id"
+      }
+    },
+    "remediation": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "regression_test_ref": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    },
+    "updated_at": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "reproduced"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reproduced_by": {
+            "type": "object"
+          },
+          "evidence_ids": {
+            "minItems": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reproduced_by": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "refuted"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "refuted_by": {
+            "type": "object"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "refuted_by": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

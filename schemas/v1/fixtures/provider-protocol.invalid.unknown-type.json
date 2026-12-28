@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "type": "shutdown",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "redline-engine",
+  "seq": 1
+}

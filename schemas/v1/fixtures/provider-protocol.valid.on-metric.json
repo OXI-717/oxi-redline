@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0.0",
+  "type": "on_metric",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "redline-engine",
+  "seq": 2,
+  "name": "request_rate",
+  "unit": "rps",
+  "value": 12.5,
+  "window_ms": 1000,
+  "labels": {
+    "scenario": "smoke"
+  },
+  "metrics_dropped": 0
+}

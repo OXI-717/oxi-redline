@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run_00000000demo",
+  "source": "outpost-agent",
+  "coverage_ref": "module:docker-user",
+  "status": "not_supported",
+  "llm_status": null,
+  "guarantee_level": "outpost-least-privilege",
+  "reason": "Rootless container runtime",
+  "ts": "2026-01-15T10:05:00.250Z",
+  "evidence_id": null
+}

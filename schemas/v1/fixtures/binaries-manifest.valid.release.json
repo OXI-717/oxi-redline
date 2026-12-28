@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0.0",
+  "release": "v0.1.0",
+  "channel": "current",
+  "minimum_version": "0.1.0",
+  "source_commit": "0123456789abcdef0123456789abcdef01234567",
+  "workflow_identity": "https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v0.1.0",
+  "generated_at": "2026-01-15T12:00:00Z",
+  "artifacts": [
+    {
+      "name": "redline-engine",
+      "target": "x86_64-unknown-linux-musl",
+      "file": "redline-engine-x86_64-unknown-linux-musl",
+      "bytes": 1048576,
+      "sha256": "b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2"
+    },
+    {
+      "name": "outpost-agent",
+      "target": "x86_64-pc-windows-msvc",
+      "file": "outpost-agent-x86_64-pc-windows-msvc.exe",
+      "bytes": 524288,
+      "sha256": "188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0"
+    }
+  ]
+}

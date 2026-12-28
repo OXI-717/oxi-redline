@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/common.schema.json",
+  "title": "Common definitions",
+  "description": "Primitive definitions shared by every oxi-redline v1 contract. This file defines no document of its own.",
+  "$defs": {
+    "schema_version": {
+      "description": "Contract version. A v1 reader accepts exactly this version; the next minor version must keep reading it (N-1).",
+      "const": "1.0.0"
+    },
+    "semver": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^run_[a-z0-9]{8,64}$"
+    },
+    "span_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "evidence_id": {
+      "type": "string",
+      "pattern": "^evd_[a-z0-9]{8,64}$"
+    },
+    "resume_token": {
+      "type": "string",
+      "pattern": "^rt_[0-9a-f]{64}$"
+    },
+    "source": {
+      "description": "Stable identifier of the component that emitted the record.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "utc_timestamp": {
+      "description": "RFC 3339 timestamp in UTC, always with the Z suffix. Calendar validity is a semantic rule.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "level": {
+      "description": "L0: static analysis without traffic. L1: passive, harmless requests. L2: active checks, and load within the caps of the manifest; needs proof of control over the addresses. L3: attack chains that can change data. L4: attack chains under a separate contract.",
+      "enum": [
+        "L0",
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ]
+    },
+    "host": {
+      "description": "Exact lower-case host name or canonical IPv4 literal. A wildcard must be explicit and cover at least a two-label suffix. Numeric short forms such as 0x7f.1 are rejected.",
+      "type": "string",
+      "maxLength": 253,
+      "anyOf": [
+        {
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+        },
+        {
+          "pattern": "^\\*\\.([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+        },
+        {
+          "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$"
+        }
+      ],
+      "not": {
+        "pattern": "(^|\\.)localhost$"
+      }
+    }
+  }
+}

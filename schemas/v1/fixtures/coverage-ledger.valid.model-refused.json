@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run_00000000demo",
+  "source": "code-audit",
+  "coverage_ref": "file:src/orders.py",
+  "status": "no_data",
+  "llm_status": "REFUSE",
+  "guarantee_level": "sandbox",
+  "reason": "The model refused the task",
+  "ts": "2026-01-15T10:05:00.250Z",
+  "evidence_id": null
+}

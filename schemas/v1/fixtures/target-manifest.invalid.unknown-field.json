@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "target_id": "demo-shop",
+  "contour": "external-owned",
+  "allowed_hosts": [
+    "shop.example.com",
+    "*.api.example.com"
+  ],
+  "allowed_ip_cidrs": [
+    "198.51.100.0/24"
+  ],
+  "allowed_ports": [
+    443
+  ],
+  "allowed_methods": [
+    "GET",
+    "HEAD",
+    "OPTIONS"
+  ],
+  "excluded_paths": [
+    "/admin/delete"
+  ],
+  "max_level": "L1",
+  "network_profile": "dast-passthrough",
+  "global_rps_cap": 20,
+  "max_concurrency": 4,
+  "privacy_class": "deterministic-only",
+  "ownership_proof": {
+    "authorization_ref": "auth-2026-0001",
+    "authorization_sha256": "d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c",
+    "approved_at": "2026-01-15T09:00:00Z",
+    "checks": [
+      {
+        "method": "dns-txt",
+        "subject": "shop.example.com",
+        "nonce_sha256": "59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253",
+        "installation_key_id": "install-demo",
+        "verified_at": "2026-01-15T09:00:00Z",
+        "expires_at": "2026-01-16T09:00:00Z"
+      }
+    ]
+  },
+  "window_utc": {
+    "start": "2026-01-15T10:00:00Z",
+    "end": "2026-01-15T12:00:00Z"
+  },
+  "emergency_contact": {
+    "role": "on-call engineer",
+    "channel": "email",
+    "address": "oncall@example.com"
+  },
+  "scope_override": true
+}

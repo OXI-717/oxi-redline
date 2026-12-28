@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0.0",
+  "type": "welcome",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "example-provider",
+  "seq": 0,
+  "provider": {
+    "name": "example-provider",
+    "version": "1.2.3"
+  },
+  "accepted_schema_version": "1.0.0",
+  "capabilities": [
+    {
+      "name": "handshake",
+      "state": "available"
+    },
+    {
+      "name": "x-example-audit",
+      "state": "available"
+    }
+  ],
+  "capability_bitmap": 1,
+  "max_line_bytes": 1048576
+}
