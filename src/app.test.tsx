@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { fireEvent, waitFor } from "@testing-library/react";
+import { fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CoverageView, FindingView, RunDetailView, RunView } from "./api";
 import { CHANGED } from "./changed";
@@ -30,7 +30,7 @@ const detail: RunDetailView = {
     complete: false,
     clean: false,
     open_findings: null,
-    hidden_findings: 0,
+    closed_findings: 0,
     statement: "Incomplete coverage: this is not a clean result.",
   },
   coverage: counts,
@@ -69,9 +69,13 @@ async function open(rpc: Parameters<typeof renderSlot>[2] = {}) {
 
 const rpc = {
   runs_list: () => ({ runs: [run] }),
-  findings_list: ({ include_hidden }: { include_hidden: boolean }) => ({
-    findings: include_hidden ? [finding, { ...finding, finding_id: "1".repeat(64), refuted_by: "human" }] : [finding],
-    hidden: 1,
+  findings_list: () => ({
+    findings: [
+      finding,
+      { ...finding, finding_id: "1".repeat(64), refuted_by: "human" },
+      { ...finding, finding_id: "2".repeat(64), refuted_by: "deterministic_check" },
+    ],
+    closed: 2,
   }),
   run_get: () => detail,
   coverage_list: () => ({
@@ -100,16 +104,18 @@ describe("panel", () => {
     ]);
   });
 
-  it("shows a disputed finding, counts hidden ones and renders text safely", async () => {
+  it("lists every refuted finding, counts closed ones and renders text safely", async () => {
     const view = await open({ rpc });
     fireEvent.click(await view.findByRole("button", { name: `Show run ${run.run_id}` }));
     tab("Findings");
-    await view.findByText(finding.title);
+    await view.findAllByText(finding.title);
     expect(document.querySelector("img")).toBeNull();
     view.getByText("disputed by a model");
-    view.getByText(/1 refuted by a person/);
-    fireEvent.click(view.getByRole("button", { name: "Show" }));
-    await waitFor(() => expect(view.getAllByText(finding.title)).toHaveLength(2));
+    view.getByText("closed by a person");
+    view.getByText("closed by a check");
+    expect(view.getAllByText(finding.title)).toHaveLength(3);
+    view.getByText(/Closed by a person or a deterministic check: 2/);
+    expect(view.queryByRole("button", { name: "Show" })).toBeNull();
   });
 
   it("never calls incomplete coverage clean", async () => {

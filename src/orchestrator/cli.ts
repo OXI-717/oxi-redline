@@ -1,7 +1,7 @@
 // `bb redline` commands. They hold no logic of their own: the store, the
 // provider host and the orchestrator decide.
 import { constants } from "node:fs";
-import { open, writeFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import {
   PLUGIN_CLI_OUTPUT_MAX_BYTES,
@@ -16,7 +16,7 @@ import type { Discovery } from "../providers/index";
 import type { RedlineStore } from "../storage/index";
 import { OrchestratorError, readProgress, type Orchestrator, type Started } from "./orchestrator";
 import { MAX_PLAN_BYTES, PlanError, parsePlan, type RunPlan } from "./plan";
-import { REPORT_FORMATS, assess, buildReport, renderReport } from "./report";
+import { REPORT_FORMATS, assess, collectReport, reportChunks, writeReport } from "./report";
 
 export interface Services {
   store: RedlineStore;
@@ -173,11 +173,11 @@ export function runCommands(services: Services): Record<string, PluginCliCommand
       },
       positionals: runId,
       run: async ({ options, positionals }) => {
-        const report = buildReport(store, positionals.run_id);
-        if (report === null) throw new PluginCliError("The run does not exist", { code: "not_found" });
-        const text = renderReport(report, options.format);
+        const chunks = reportChunks(store, positionals.run_id, options.format);
+        if (chunks === null) throw new PluginCliError("The run does not exist", { code: "not_found" });
         if (options.output === undefined) {
-          if (Buffer.byteLength(text) > PLUGIN_CLI_OUTPUT_MAX_BYTES) {
+          const { text, truncated } = collectReport(chunks, PLUGIN_CLI_OUTPUT_MAX_BYTES);
+          if (truncated) {
             throw new PluginCliError("The report is too large for stdout", {
               code: "report_too_large",
               hint: "Use --output to write it to a file.",
@@ -188,11 +188,15 @@ export function runCommands(services: Services): Record<string, PluginCliCommand
         if (!isAbsolute(options.output)) {
           throw new PluginCliError("The output path must be absolute", { code: "invalid_output" });
         }
-        await writeFile(options.output, text, { flag: "wx", mode: 0o600 }).catch(() => {
+        try {
+          writeReport(options.output, chunks);
+        } catch (error) {
+          // Only a failure of the file system is the caller's to fix.
+          if (typeof (error as NodeJS.ErrnoException).syscall !== "string") throw error;
           throw new PluginCliError("The report file cannot be created; it must not exist yet", {
             code: "invalid_output",
           });
-        });
+        }
         return { exitCode: 0, stdout: `Wrote the ${options.format} report of ${positionals.run_id}` };
       },
     }),

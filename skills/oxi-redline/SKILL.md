@@ -76,13 +76,18 @@ approval stops the runs that depend on it.
 | `stop_reason` | Meaning |
 | --- | --- |
 | `stop_requested` | A stop from the CLI, a tool or the panel, or a waiting command disconnected. |
-| `budget_exhausted` | Reported costs exceed `token_budget_usd`. This run cannot be resumed. |
-| `loop_detected`, `record_limit` | A provider repeated itself, or sent more than `max_records`. |
+| `budget_exhausted` | Reported costs exceed `token_budget_usd`, or a positive budget is used up before a further step. This run cannot be resumed. |
+| `loop_detected` | A provider repeated itself. |
+| `record_limit` | The run holds `max_records` records and progress frames. Nothing beyond the limit is stored, and the run cannot be resumed. |
 | `deadline` | `max_duration_s` or the end of `window_utc` was reached. |
 | `provider_failed` | A provider crashed or broke the protocol. The run is `crashed`. |
 | `provider_unavailable`, `approval_revoked` | A provider or an approval is missing. |
 | `missing_evidence` | A record names evidence that was never stored. |
 | `plugin_unloaded` | The plugin was reloaded or disabled. |
+
+A budget of `0` allows only steps that report no cost. Cost frames do not count
+towards `max_records`, so a cost is never lost at the limit; more than
+`max_records` of them in one step stop the run all the same.
 
 A step that failed `max_attempts` times is given up on the next resume. Its gap
 stays in the ledger, so the run can complete but cannot be clean.
@@ -97,10 +102,11 @@ stays in the ledger, so the run can complete but cannot be clean.
 4. Report refusals, provider blocks and evasions of models when there are any:
    the work they refused was not done.
 5. A finding with `refuted_by: "llm"` is still open. A model may dispute a finding.
-   Only a person or a deterministic check can close it.
+   Only a person or a deterministic check can close it. No view or export leaves a
+   refuted finding out or suppresses it.
 6. Only `reproduced` findings were confirmed by the deterministic re-executor.
    Call the others candidates.
-7. Mention `hidden_findings` when the number is not zero.
+7. Mention `closed_findings` when the number is not zero.
 
 The guarantee level of a coverage entry says which isolation was in force. Entries
 of the source `orchestrator` describe the plan itself and have level `none`.

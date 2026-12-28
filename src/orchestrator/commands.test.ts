@@ -281,3 +281,44 @@ describe("panel rpc", () => {
     expect(resumed.data()).toMatchObject({ state: "completed" });
   });
 });
+
+describe("refuted findings", () => {
+  it("are listed by every view, whoever refuted them", async () => {
+    const at = "2026-01-15T10:05:00Z";
+    const disputed = {
+      ...(candidate("GET /disputed") as object),
+      status: "refuted",
+      refuted_by: { kind: "llm", actor: "model", reason: "Looks random", ts: at },
+    };
+    const findings = [disputed, candidate("GET /by-person"), candidate("GET /by-check")];
+    const { path } = await approve([sends("probe", { evidence: true, findings }), commit(1, 3, 0)].join("\n"));
+    const id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id as string;
+    const stored = store().listFindings(id, { includeHidden: true }).items;
+    for (const [location, kind] of [
+      ["GET /by-person", "human"],
+      ["GET /by-check", "deterministic_check"],
+    ] as const) {
+      const target = stored.find((finding) => finding.location === location)!;
+      store().recordRefutation(id, target.finding_id, { kind, actor: "reviewer", reason: "Test account" });
+    }
+    const all = ["GET /disputed", "GET /by-person", "GET /by-check"];
+
+    const panel = await rpc("findings_list", { run_id: id });
+    expect(panel.findings.map((finding: any) => finding.location).sort()).toEqual([...all].sort());
+    expect(panel.closed).toBe(2);
+    const newest = JSON.parse((await tool("redline_findings", { run_id: id })).text);
+    expect(newest.findings).toHaveLength(3);
+    expect(newest.closed_findings).toBe(2);
+    for (const format of ["sarif", "jsonl", "markdown"]) {
+      const text = (await cli("report", id, "--format", format)).stdout;
+      for (const location of all) expect(text).toContain(location);
+    }
+    const results = JSON.parse((await cli("report", id, "--format", "sarif")).stdout).runs[0].results;
+    expect(results.map((result: any) => result.suppressions)).toEqual([[], [], []]);
+    expect(results.map((result: any) => result.properties.refutedBy).sort()).toEqual([
+      "deterministic_check",
+      "human",
+      "llm",
+    ]);
+  });
+});

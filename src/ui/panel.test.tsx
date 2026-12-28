@@ -31,7 +31,7 @@ const detailOf = (run: RunView): RunDetailView => ({
     complete: false,
     clean: false,
     open_findings: null,
-    hidden_findings: 0,
+    closed_findings: 0,
     statement: `Statement of ${run.target_id}`,
   },
   coverage: { pass: 1, fail: 0, no_data: 1, not_supported: 0 },
@@ -173,7 +173,7 @@ describe("findings", () => {
           (item) =>
             (severity === undefined || item.severity === severity) && (status === undefined || item.status === status),
         ),
-        hidden: 0,
+        closed: 0,
       }),
       evidence_get: () => ({ evidence }),
     });

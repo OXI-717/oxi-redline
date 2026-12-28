@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoverageEntry, EvidenceRecord, Finding } from "../contracts/index";
 import { RedlineStore } from "../storage/index";
 import { migrateTestDatabase, openTestDatabase } from "../storage/testing";
-import { assess, buildReport, renderReport } from "./report";
+import { REPORT_LIMITS, assess, collectReport, reportChunks, type ReportFormat, type ReportLimits } from "./report";
 import { candidate, fixture } from "./testing";
 
 const RUN = "run_00000000demo";
@@ -51,9 +51,10 @@ const addEvidence = () => apply({ kind: "evidence", evidence: fixture<EvidenceRe
 const addFinding = (location: string, extra: Partial<Finding> = {}) =>
   apply({ kind: "finding", finding: { ...(candidate(location) as Finding), ...extra } });
 
-const report = () => buildReport(store, RUN)!;
-const markdown = () => renderReport(report(), "markdown");
-const sarif = () => (JSON.parse(renderReport(report(), "sarif")) as { version: string; runs: any[] }).runs[0];
+const render = (format: ReportFormat, limits: ReportLimits = REPORT_LIMITS) =>
+  [...reportChunks(store, RUN, format, limits)!].join("");
+const markdown = () => render("markdown");
+const sarif = () => (JSON.parse(render("sarif")) as { version: string; runs: any[] }).runs[0];
 
 describe("verdict", () => {
   it("is clean only for a completed run with passing coverage", () => {
@@ -102,7 +103,7 @@ describe("exporters", () => {
     store.completeRun(RUN);
   });
 
-  it("writes SARIF 2.1.0 that suppresses only what a person or a check closed", () => {
+  it("writes SARIF 2.1.0 that suppresses nothing, whoever refuted it", () => {
     const run = sarif();
     expect(run.tool.driver).toMatchObject({ name: "OXI Redline", rules: [{ id: "idor" }] });
     const byLocation = Object.fromEntries(
@@ -118,13 +119,14 @@ describe("exporters", () => {
     expect(disputed).toMatchObject({ suppressions: [], properties: { status: "refuted", refutedBy: "llm" } });
     expect(byLocation["shop.example.com GET /closed"]).toMatchObject({
       level: "note",
-      suppressions: [{ kind: "external", justification: "Test account" }],
+      suppressions: [],
+      properties: { refutedBy: "human", refutedActor: "reviewer", refutedReason: "Test account" },
     });
     expect(run.properties).toMatchObject({ verdict: "findings", modelOutcomes: { REFUSE: 1 } });
   });
 
   it("writes one JSON object per line without raw hashes, paths or tokens", () => {
-    const text = renderReport(report(), "jsonl");
+    const text = render("jsonl");
     const lines = text.trimEnd().split("\n").map((line) => JSON.parse(line) as { type: string });
     expect(lines.map((line) => line.type)).toEqual([
       "run",
@@ -144,7 +146,7 @@ describe("exporters", () => {
   it("shows disputed findings and their sanitized evidence in Markdown", () => {
     const text = markdown();
     expect(text).toContain("Disputed by a model, still open: `Looks random`");
-    expect(text).toContain("Refuted by human: `Test account`");
+    expect(text).toContain("Refuted by human (`reviewer`): `Test account`");
     expect(text).toContain("Authorization: [REDACTED:header]");
     expect(text).toContain("| fail | `route:/orders` | `probe` | `` Synthetic gap \\| with `pipe` `` |");
   });
@@ -160,6 +162,56 @@ describe("untrusted text", () => {
   });
 
   it("has no report for an unknown run", () => {
-    expect(buildReport(store, "run_missing0")).toBeNull();
+    expect(reportChunks(store, "run_missing0", "jsonl")).toBeNull();
+  });
+});
+
+describe("report size", () => {
+  it("prints evidence that many findings share once", () => {
+    addEvidence();
+    cover("pass");
+    for (let index = 0; index < 20; index += 1) addFinding(`GET /items/${index}`);
+    const slice = fixture<EvidenceRecord>("evidence-record.valid.http-exchange").verbatim_slice.split("\n")[0]!;
+    expect(markdown().split(slice)).toHaveLength(2);
+  });
+});
+
+describe("byte budget", () => {
+  it("stops reading the store once the budget is spent", () => {
+    addEvidence();
+    cover("pass");
+    for (let index = 0; index < 450; index += 1) addFinding(`GET /items/${index}`);
+    const pages = vi.spyOn(store, "listFindings");
+    const reads = vi.spyOn(store, "getEvidence");
+    for (const format of ["markdown", "jsonl", "sarif"] as const) {
+      pages.mockClear();
+      const { text, truncated } = collectReport(reportChunks(store, RUN, format)!, 4_096);
+      expect(truncated).toBe(true);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(4_096);
+      expect(pages).toHaveBeenCalledTimes(1);
+    }
+    expect(reads).not.toHaveBeenCalled();
+    markdown();
+    // Shared by 450 findings, read once.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("cuts at a character boundary", () => {
+    expect(collectReport(["ab", "é€"], 4)).toEqual({ text: "abé", truncated: true });
+    expect(collectReport(["ab", "é€"], 3)).toEqual({ text: "ab", truncated: true });
+    expect(collectReport(["ab", "é€"], 7)).toEqual({ text: "abé€", truncated: false });
+  });
+
+  it("tells what the limits left out from what was never stored", () => {
+    const stored = fixture<EvidenceRecord>("evidence-record.valid.http-exchange");
+    const absent = "evd_absent000";
+    addEvidence();
+    cover("pass");
+    addFinding("GET /items/1", { evidence_ids: [stored.evidence_id, absent] });
+    expect(markdown()).toContain("This evidence is not stored.");
+    expect(markdown()).not.toContain("left out");
+    const small = render("markdown", { ...REPORT_LIMITS, evidence: 1 });
+    expect(small).toContain("(left out by report limits)");
+    expect(small).not.toContain("This evidence is not stored.");
   });
 });

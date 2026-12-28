@@ -1,28 +1,35 @@
 // Reports of one run as SARIF 2.1.0, JSONL or Markdown, built only from stored
 // records. Whether a run was clean comes from the coverage ledger and nowhere
-// else: an empty list of findings never says it.
+// else: an empty list of findings never says it. A report is produced in chunks
+// and reads the store as it goes, so a reader with a byte budget stops early.
+// No finding is left out or suppressed because someone refuted it.
+import { closeSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { version } from "../../package.json";
 import {
   sanitizeBeforeHash,
-  type CoverageEntry,
   type EvidenceRecord,
-  type Finding,
   type RunState,
   type Severity,
 } from "../contracts/index";
-import type { CoverageBreakdown, CoverageSummary, RedlineStore } from "../storage/index";
-import { readProgress, type StopReason } from "./orchestrator";
+import type { CoverageSummary, RedlineStore } from "../storage/index";
+import { readProgress } from "./orchestrator";
 
 export const REPORT_FORMATS = ["sarif", "jsonl", "markdown"] as const;
 export type ReportFormat = (typeof REPORT_FORMATS)[number];
 
 const PAGE = 200;
-export const MAX_REPORT_FINDINGS = 5_000;
-export const MAX_REPORT_COVERAGE = 5_000;
-export const MAX_REPORT_EVIDENCE = 2_000;
-/** Slices beyond this total are left out and marked. */
-const MAX_REPORT_SLICE_BYTES = 8 * 1024 * 1024;
+export const REPORT_LIMITS = {
+  findings: 5_000,
+  coverage: 5_000,
+  /** Distinct evidence records, each printed once. */
+  evidence: 2_000,
+  /** Slices beyond this total are left out and marked. */
+  sliceBytes: 8 * 1024 * 1024,
+};
+export type ReportLimits = typeof REPORT_LIMITS;
 const MAX_MARKDOWN_SLICE = 4 * 1024;
+const MAX_SARIF_GAPS = 200;
+const WRITE_BUFFER = 64 * 1024;
 
 export interface Assessment {
   verdict: CoverageSummary["verdict"];
@@ -31,13 +38,14 @@ export interface Assessment {
   clean: boolean;
   /** Null when none is recorded but the ledger cannot confirm that there are none. */
   open_findings: number | null;
-  hidden_findings: number;
+  /** Refuted by a person or a deterministic check. Listed, but not open. */
+  closed_findings: number;
   statement: string;
 }
 
 export function assess(store: RedlineStore, runId: string): Assessment {
   const { counts, verdict } = store.coverageSummary(runId);
-  const { open, hidden } = store.countFindings(runId);
+  const { open, hidden: closed } = store.countFindings(runId);
   const recorded = counts.pass + counts.fail + counts.no_data + counts.not_supported;
   const complete =
     store.getRun(runId)?.state === "completed" && recorded > 0 && counts.no_data + counts.not_supported === 0;
@@ -52,28 +60,12 @@ export function assess(store: RedlineStore, runId: string): Assessment {
     complete,
     clean: verdict === "clean",
     open_findings: open > 0 || verdict === "clean" ? open : null,
-    hidden_findings: hidden,
+    closed_findings: closed,
     statement,
   };
 }
 
 export type ReportEvidence = Omit<EvidenceRecord, "schema_version" | "run_id" | "raw_sha256" | "full_artifact_ref">;
-
-export interface Report {
-  run: Pick<
-    RunState,
-    "run_id" | "target_id" | "state" | "code_revision" | "token_budget_usd" | "created_at" | "updated_at"
-  > & { spent_usd: number; stop_reason: StopReason | null };
-  assessment: Assessment;
-  coverage: CoverageSummary["counts"];
-  breakdown: CoverageBreakdown;
-  /** The current entry of every reference. */
-  entries: Omit<CoverageEntry, "schema_version" | "run_id">[];
-  findings: Omit<Finding, "schema_version" | "run_id">[];
-  evidence: ReportEvidence[];
-  /** What the limits of a report left out. */
-  omitted: { entries: boolean; findings: boolean; evidence: boolean; slices: number };
-}
 
 /** A second pass of the sanitizer: the rules of this host may be newer. */
 function scrub<T>(value: T): T {
@@ -83,48 +75,29 @@ function scrub<T>(value: T): T {
   return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, scrub(child)])) as T;
 }
 
-function collect<T>(limit: number, read: (offset: number) => T[]): { items: T[]; more: boolean } {
-  const items: T[] = [];
-  for (let offset = 0; items.length <= limit; offset += PAGE) {
+/** Reads page by page, only as far as the reader goes. */
+function* paged<T>(limit: number, read: (offset: number) => T[]): Generator<T> {
+  for (let offset = 0; offset < limit; offset += PAGE) {
     const page = read(offset);
-    items.push(...page);
-    if (page.length < PAGE) break;
+    yield* page.slice(0, limit - offset);
+    if (page.length < PAGE) return;
   }
-  return { items: items.slice(0, limit), more: items.length > limit };
 }
 
-export function buildReport(store: RedlineStore, runId: string): Report | null {
-  const run = store.getRun(runId);
-  if (run === null) return null;
-  const entries = collect(MAX_REPORT_COVERAGE, (offset) =>
-    store.listCoverage(runId, { latest: true, limit: PAGE, offset }),
-  );
-  const findings = collect(
-    MAX_REPORT_FINDINGS,
-    (offset) => store.listFindings(runId, { includeHidden: true, limit: PAGE, offset }).items,
-  );
-  const wanted = [
-    ...new Set(
-      [
-        ...findings.items.flatMap((finding) => finding.evidence_ids),
-        ...entries.items.map((entry) => entry.evidence_id),
-      ].filter((id): id is string => id !== null),
-    ),
-  ];
-  const evidence: ReportEvidence[] = [];
-  let slices = 0;
-  let sliceBytes = 0;
-  for (const id of wanted.slice(0, MAX_REPORT_EVIDENCE)) {
-    const record = store.getEvidence(runId, id);
-    if (record === null) continue;
-    const { schema_version: _schema, run_id: _run, raw_sha256: _raw, full_artifact_ref: _artifact, ...safe } = record;
-    const { verbatim_slice: slice, ...metadata } = safe;
-    sliceBytes += Buffer.byteLength(slice);
-    const fits = sliceBytes <= MAX_REPORT_SLICE_BYTES;
-    if (!fits) slices += 1;
-    // The slice is left as it is: its public hash covers exactly these bytes.
-    evidence.push({ ...scrub(metadata), verbatim_slice: fits ? slice : "" });
-  }
+/** What one report reads from the store. */
+function source(store: RedlineStore, run: RunState, limits: ReportLimits) {
+  const runId = run.run_id;
+  const coverage = store.coverageSummary(runId).counts;
+  const assessment = assess(store, runId);
+  const { open, hidden } = store.countFindings(runId);
+  const wanted = new Set<string>();
+  /** What the limits of this report left out. Complete once all was read. */
+  const omitted = {
+    entries: coverage.pass + coverage.fail + coverage.no_data + coverage.not_supported > limits.coverage,
+    findings: open + hidden > limits.findings,
+    evidence: false,
+    slices: 0,
+  };
   const { run_id, target_id, state, code_revision, token_budget_usd, created_at, updated_at } = run;
   return {
     run: {
@@ -138,42 +111,136 @@ export function buildReport(store: RedlineStore, runId: string): Report | null {
       spent_usd: store.spent(runId),
       stop_reason: readProgress(store, runId)?.stop_reason ?? null,
     },
-    assessment: assess(store, runId),
-    coverage: store.coverageSummary(runId).counts,
+    assessment,
+    coverage,
     breakdown: store.coverageBreakdown(runId),
-    entries: entries.items.map(({ schema_version: _schema, run_id: _run, ...entry }) => scrub(entry)),
-    findings: findings.items.map(({ schema_version: _schema, run_id: _run, ...finding }) => scrub(finding)),
-    evidence,
-    omitted: {
-      entries: entries.more,
-      findings: findings.more,
-      evidence: wanted.length > MAX_REPORT_EVIDENCE,
-      slices,
+    findingCount: open + hidden,
+    omitted,
+    /** The current entry of every reference. */
+    *entries() {
+      const all = paged(limits.coverage, (offset) =>
+        store.listCoverage(runId, { latest: true, limit: PAGE, offset }),
+      );
+      for (const { schema_version: _schema, run_id: _run, ...entry } of all) yield scrub(entry);
+    },
+    *findings() {
+      const all = paged(
+        limits.findings,
+        (offset) => store.listFindings(runId, { includeHidden: true, limit: PAGE, offset }).items,
+      );
+      for (const { schema_version: _schema, run_id: _run, ...finding } of all) yield scrub(finding);
+    },
+    /** Marks evidence for the report. False when the limit leaves it out. */
+    want(id: string): boolean {
+      if (wanted.has(id)) return true;
+      if (wanted.size < limits.evidence) {
+        wanted.add(id);
+        return true;
+      }
+      omitted.evidence = true;
+      return false;
+    },
+    /** Every wanted record once. A null record was never stored. */
+    *evidence(): Generator<{ id: string; record: ReportEvidence | null }> {
+      let sliceBytes = 0;
+      for (const id of wanted) {
+        const stored = store.getEvidence(runId, id);
+        if (stored === null) {
+          yield { id, record: null };
+          continue;
+        }
+        const { schema_version: _schema, run_id: _run, raw_sha256: _raw, full_artifact_ref: _ref, ...safe } = stored;
+        const { verbatim_slice: slice, ...metadata } = safe;
+        sliceBytes += Buffer.byteLength(slice);
+        const fits = sliceBytes <= limits.sliceBytes;
+        if (!fits) omitted.slices += 1;
+        // The slice is left as it is: its public hash covers exactly these bytes.
+        yield { id, record: { ...scrub(metadata), verbatim_slice: fits ? slice : "" } };
+      }
     },
   };
 }
 
-export function renderReport(report: Report, format: ReportFormat): string {
-  if (format === "sarif") return `${JSON.stringify(toSarif(report), null, 2)}\n`;
-  if (format === "jsonl") return toJsonl(report);
-  return toMarkdown(report);
+type Source = ReturnType<typeof source>;
+
+/** The report of one run in chunks, or null when there is no such run. */
+export function reportChunks(
+  store: RedlineStore,
+  runId: string,
+  format: ReportFormat,
+  limits: ReportLimits = REPORT_LIMITS,
+): Iterable<string> | null {
+  const run = store.getRun(runId);
+  if (run === null) return null;
+  const from = source(store, run, limits);
+  if (format === "sarif") return toSarif(from);
+  if (format === "jsonl") return toJsonl(from);
+  return toMarkdown(from);
 }
 
-function toJsonl(report: Report): string {
-  const lines = [
-    { type: "run", ...report.run, assessment: report.assessment },
-    ...report.entries.map((entry) => ({ type: "coverage", ...entry })),
-    ...report.findings.map((finding) => ({ type: "finding", ...finding })),
-    ...report.evidence.map((record) => ({ type: "evidence", ...record })),
-    {
-      type: "summary",
-      coverage: report.coverage,
-      ...report.breakdown,
-      assessment: report.assessment,
-      omitted: report.omitted,
-    },
-  ];
-  return lines.map((line) => `${JSON.stringify(line)}\n`).join("");
+/** Joins chunks up to `maxBytes` and reads nothing after that. */
+export function collectReport(chunks: Iterable<string>, maxBytes: number): { text: string; truncated: boolean } {
+  const parts: string[] = [];
+  let free = maxBytes;
+  for (const chunk of chunks) {
+    const size = Buffer.byteLength(chunk);
+    if (size > free) {
+      const bytes = Buffer.from(chunk);
+      let end = Math.max(free, 0);
+      // Cut at a character boundary.
+      while (end > 0 && (bytes[end]! & 0b1100_0000) === 0b1000_0000) end -= 1;
+      parts.push(bytes.subarray(0, end).toString("utf8"));
+      return { text: parts.join(""), truncated: true };
+    }
+    parts.push(chunk);
+    free -= size;
+  }
+  return { text: parts.join(""), truncated: false };
+}
+
+/**
+ * Writes a new file with little memory. It is synchronous on purpose: no record
+ * can arrive halfway and shift the pages of the report.
+ */
+export function writeReport(path: string, chunks: Iterable<string>): void {
+  const file = openSync(path, "wx", 0o600);
+  let complete = false;
+  try {
+    let pending = "";
+    for (const chunk of chunks) {
+      pending += chunk;
+      if (pending.length < WRITE_BUFFER) continue;
+      writeFileSync(file, pending);
+      pending = "";
+    }
+    writeFileSync(file, pending);
+    complete = true;
+  } finally {
+    closeSync(file);
+    if (!complete) rmSync(path, { force: true });
+  }
+}
+
+const line = (value: object) => `${JSON.stringify(value)}\n`;
+
+function* toJsonl(from: Source): Generator<string> {
+  yield line({ type: "run", ...from.run, assessment: from.assessment });
+  for (const entry of from.entries()) {
+    if (entry.evidence_id !== null) from.want(entry.evidence_id);
+    yield line({ type: "coverage", ...entry });
+  }
+  for (const finding of from.findings()) {
+    for (const id of finding.evidence_ids) from.want(id);
+    yield line({ type: "finding", ...finding });
+  }
+  for (const { record } of from.evidence()) if (record !== null) yield line({ type: "evidence", ...record });
+  yield line({
+    type: "summary",
+    coverage: from.coverage,
+    ...from.breakdown,
+    assessment: from.assessment,
+    omitted: from.omitted,
+  });
 }
 
 const SARIF_LEVEL: Record<Severity, "error" | "warning" | "note"> = {
@@ -187,91 +254,93 @@ const SARIF_LEVEL: Record<Severity, "error" | "warning" | "note"> = {
 /** A location such as `src/orders.py:12` names a file of the checked code. */
 const FILE_LOCATION = /^([A-Za-z0-9_][A-Za-z0-9._/-]*\.[A-Za-z0-9]+):([1-9]\d{0,8})$/;
 
-const isHidden = (finding: Report["findings"][number]) =>
-  finding.status === "refuted" && finding.refuted_by !== null && finding.refuted_by.kind !== "llm";
-
-function toSarif(report: Report): object {
-  const { run, assessment } = report;
-  const rules = [...new Set(report.findings.map((finding) => finding.attack_class))].sort();
-  const gaps = report.entries.filter((entry) => entry.status === "no_data" || entry.status === "not_supported");
-  const notifications = gaps.slice(0, 200).map((entry) => ({
-    level: "warning",
-    message: { text: `${entry.status}: ${entry.coverage_ref} (${entry.source}): ${entry.reason ?? "no reason"}` },
-  }));
+function* toSarif(from: Source): Generator<string> {
+  const { run, assessment } = from;
+  const notifications: { level: string; message: { text: string } }[] = [];
   if (!assessment.complete) {
-    notifications.unshift({
+    notifications.push({
       level: "error",
       message: { text: "Coverage is incomplete. An empty result list is not a clean result." },
     });
   }
-  return {
-    $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
-    version: "2.1.0",
-    runs: [
-      {
-        tool: {
-          driver: {
-            name: "OXI Redline",
-            version,
-            informationUri: "https://github.com/OXI-717/oxi-redline",
-            rules: rules.map((id) => ({ id, shortDescription: { text: id } })),
-          },
-        },
-        automationDetails: { id: `oxi-redline/${run.target_id}/${run.run_id}` },
-        invocations: [{ executionSuccessful: assessment.complete, toolExecutionNotifications: notifications }],
-        results: report.findings.map((finding) => {
-          const file = FILE_LOCATION.exec(finding.location);
-          const physical =
-            file === null || file[1]!.includes("..")
-              ? {}
-              : { physicalLocation: { artifactLocation: { uri: file[1] }, region: { startLine: Number(file[2]) } } };
-          return {
-            ruleId: finding.attack_class,
-            ruleIndex: rules.indexOf(finding.attack_class),
-            level: SARIF_LEVEL[finding.severity],
-            message: { text: finding.title },
-            locations: [
-              { ...physical, logicalLocations: [{ fullyQualifiedName: `${finding.asset} ${finding.location}` }] },
-            ],
-            partialFingerprints: { "redlineFindingId/v1": finding.finding_id },
-            // A model can dispute a finding. Only a person or a check suppresses it.
-            suppressions: isHidden(finding)
-              ? [{ kind: "external", status: "accepted", justification: finding.refuted_by!.reason }]
-              : [],
-            properties: {
-              severity: finding.severity,
-              status: finding.status,
-              refutedBy: finding.refuted_by?.kind ?? null,
-              reproducedBy: finding.reproduced_by?.kind ?? null,
-              evidenceIds: finding.evidence_ids,
-            },
-          };
-        }),
-        properties: {
-          runId: run.run_id,
-          targetId: run.target_id,
-          state: run.state,
-          stopReason: run.stop_reason,
-          verdict: assessment.verdict,
-          clean: assessment.clean,
-          statement: assessment.statement,
-          coverage: report.coverage,
-          guaranteeLevels: report.breakdown.guarantee_levels,
-          modelOutcomes: report.breakdown.llm,
-          omitted: report.omitted,
-        },
-      },
-    ],
+  const gaps = notifications.length + MAX_SARIF_GAPS;
+  for (const entry of from.entries()) {
+    if (entry.status !== "no_data" && entry.status !== "not_supported") continue;
+    const text = `${entry.status}: ${entry.coverage_ref} (${entry.source}): ${entry.reason ?? "no reason"}`;
+    notifications.push({ level: "warning", message: { text } });
+    if (notifications.length === gaps) break;
+  }
+  const head = {
+    automationDetails: { id: `oxi-redline/${run.target_id}/${run.run_id}` },
+    invocations: [{ executionSuccessful: assessment.complete, toolExecutionNotifications: notifications }],
+    properties: {
+      runId: run.run_id,
+      targetId: run.target_id,
+      state: run.state,
+      stopReason: run.stop_reason,
+      verdict: assessment.verdict,
+      clean: assessment.clean,
+      statement: assessment.statement,
+      coverage: from.coverage,
+      guaranteeLevels: from.breakdown.guarantee_levels,
+      modelOutcomes: from.breakdown.llm,
+      omitted: { entries: from.omitted.entries, findings: from.omitted.findings },
+    },
   };
+  const schema = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
+  // The verdict comes before the results, so that a cut report keeps it.
+  yield `{"$schema":${JSON.stringify(schema)},"version":"2.1.0","runs":[${JSON.stringify(head).slice(0, -1)},"results":[`;
+  /** Rule ids in the order of their first result. */
+  const rules = new Map<string, number>();
+  let separator = "";
+  for (const finding of from.findings()) {
+    const ruleIndex = rules.get(finding.attack_class) ?? rules.size;
+    rules.set(finding.attack_class, ruleIndex);
+    const file = FILE_LOCATION.exec(finding.location);
+    const physical =
+      file === null || file[1]!.includes("..")
+        ? {}
+        : { physicalLocation: { artifactLocation: { uri: file[1] }, region: { startLine: Number(file[2]) } } };
+    yield separator +
+      JSON.stringify({
+        ruleId: finding.attack_class,
+        ruleIndex,
+        level: SARIF_LEVEL[finding.severity],
+        message: { text: finding.title },
+        locations: [
+          { ...physical, logicalLocations: [{ fullyQualifiedName: `${finding.asset} ${finding.location}` }] },
+        ],
+        partialFingerprints: { "redlineFindingId/v1": finding.finding_id },
+        // Never suppressed: a viewer would hide the result. Who refuted it, and why, is a property.
+        suppressions: [],
+        properties: {
+          severity: finding.severity,
+          status: finding.status,
+          refutedBy: finding.refuted_by?.kind ?? null,
+          refutedActor: finding.refuted_by?.actor ?? null,
+          refutedReason: finding.refuted_by?.reason ?? null,
+          reproducedBy: finding.reproduced_by?.kind ?? null,
+          evidenceIds: finding.evidence_ids,
+        },
+      });
+    separator = ",";
+  }
+  const driver = {
+    name: "OXI Redline",
+    version,
+    informationUri: "https://github.com/OXI-717/oxi-redline",
+    rules: [...rules.keys()].map((id) => ({ id, shortDescription: { text: id } })),
+  };
+  yield `],"tool":${JSON.stringify({ driver })}}]}\n`;
 }
 
 /** Untrusted text goes into code spans, where Markdown and HTML stay inert. */
 function code(text: string): string {
-  const line = text.replace(/\s+/g, " ").trim() || " ";
-  const longest = Math.max(0, ...(line.match(/`+/g) ?? []).map((run) => run.length));
+  const flat = text.replace(/\s+/g, " ").trim() || " ";
+  const longest = Math.max(0, ...(flat.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(longest + 1);
-  const pad = line.startsWith("`") || line.endsWith("`") ? " " : "";
-  return `${fence}${pad}${line}${pad}${fence}`;
+  const pad = flat.startsWith("`") || flat.endsWith("`") ? " " : "";
+  return `${fence}${pad}${flat}${pad}${fence}`;
 }
 
 const cell = (text: string) => code(text).replaceAll("|", "\\|");
@@ -292,15 +361,15 @@ function slice(record: ReportEvidence): string[] {
   ];
 }
 
-function toMarkdown(report: Report): string {
-  const { run, assessment, coverage, breakdown } = report;
-  const evidence = new Map(report.evidence.map((record) => [record.evidence_id, record]));
+const text = (...lines: string[]) => `${lines.join("\n")}\n`;
+
+function* toMarkdown(from: Source): Generator<string> {
+  const { run, assessment, coverage, breakdown, omitted } = from;
   const tally = (values: Partial<Record<string, number>>) =>
     Object.entries(values)
       .map(([name, count]) => `${name}: ${count}`)
       .join(", ") || "none recorded";
-  const gaps = report.entries.filter((entry) => entry.status !== "pass");
-  const lines = [
+  yield text(
     "# OXI Redline report",
     "",
     `- Run: ${code(run.run_id)}`,
@@ -315,11 +384,11 @@ function toMarkdown(report: Report): string {
     `**${assessment.statement}**`,
     "",
     assessment.open_findings === null
-      ? "No findings are recorded. That is not evidence that there are none."
+      ? "No open findings are recorded. That is not evidence that there are none."
       : `Open findings: ${assessment.open_findings}`,
-    ...(assessment.hidden_findings === 0
+    ...(assessment.closed_findings === 0
       ? []
-      : [`Refuted by a person or a deterministic check: ${assessment.hidden_findings}`]),
+      : [`Closed by a person or a deterministic check, listed below: ${assessment.closed_findings}`]),
     "",
     "## Coverage",
     "",
@@ -331,45 +400,56 @@ function toMarkdown(report: Report): string {
     "",
     `Model outcomes: ${tally(breakdown.llm)}`,
     "",
-    ...(gaps.length === 0
-      ? []
-      : [
-          "| Status | Reference | Source | Reason |",
-          "| --- | --- | --- | --- |",
-          ...gaps.map(
-            (entry) =>
-              `| ${entry.status} | ${cell(entry.coverage_ref)} | ${cell(entry.source)} | ${cell(entry.reason ?? "-")} |`,
-          ),
-          "",
-        ]),
-    "## Findings",
-    "",
-    ...(report.findings.length === 0 ? ["None recorded.", ""] : []),
-    ...report.findings.flatMap((finding) => [
+  );
+  let gaps = 0;
+  for (const entry of from.entries()) {
+    if (entry.status === "pass") continue;
+    if (gaps === 0) yield text("| Status | Reference | Source | Reason |", "| --- | --- | --- | --- |");
+    gaps += 1;
+    yield text(
+      `| ${entry.status} | ${cell(entry.coverage_ref)} | ${cell(entry.source)} | ${cell(entry.reason ?? "-")} |`,
+    );
+  }
+  yield text(...(gaps === 0 ? [] : [""]), "## Findings", "");
+  if (from.findingCount === 0) yield text("None recorded.", "");
+  for (const finding of from.findings()) {
+    const refuted = finding.refuted_by;
+    yield text(
       `### ${finding.severity} · ${finding.status} · ${code(finding.title)}`,
       "",
       `- Asset: ${code(finding.asset)}`,
       `- Location: ${code(finding.location)}`,
       `- Finding id: ${code(finding.finding_id)}`,
-      ...(finding.refuted_by === null
+      ...(refuted === null
         ? []
         : [
-            finding.refuted_by.kind === "llm"
-              ? `- Disputed by a model, still open: ${code(finding.refuted_by.reason)}`
-              : `- Refuted by ${finding.refuted_by.kind}: ${code(finding.refuted_by.reason)}`,
+            refuted.kind === "llm"
+              ? `- Disputed by a model, still open: ${code(refuted.reason)}`
+              : `- Refuted by ${refuted.kind} (${code(refuted.actor)}): ${code(refuted.reason)}`,
           ]),
       ...(finding.remediation === null ? [] : [`- Remediation: ${code(finding.remediation)}`]),
+      ...(finding.evidence_ids.length === 0
+        ? []
+        : [
+            `- Evidence: ${finding.evidence_ids
+              .map((id) => `${code(id)}${from.want(id) ? "" : " (left out by report limits)"}`)
+              .join(", ")}`,
+          ]),
       "",
-      ...finding.evidence_ids.flatMap((id) => {
-        const record = evidence.get(id);
-        return record === undefined
-          ? [`Evidence ${code(id)} is not stored.`, ""]
-          : [`Evidence ${code(id)} from ${code(record.source_tool)}:`, "", ...slice(record), ""];
-      }),
-    ]),
-    ...(report.omitted.entries || report.omitted.findings || report.omitted.evidence || report.omitted.slices > 0
-      ? ["Parts of this run are left out because of report limits.", ""]
-      : []),
-  ];
-  return `${lines.join("\n")}\n`;
+    );
+  }
+  let heading = text("## Evidence", "");
+  for (const { id, record } of from.evidence()) {
+    yield heading +
+      text(
+        ...(record === null
+          ? [`### ${code(id)}`, "", "This evidence is not stored."]
+          : [`### ${code(id)} from ${code(record.source_tool)}`, "", ...slice(record)]),
+        "",
+      );
+    heading = "";
+  }
+  if (omitted.entries || omitted.findings || omitted.evidence || omitted.slices > 0) {
+    yield text("Parts of this run are left out because of report limits.", "");
+  }
 }

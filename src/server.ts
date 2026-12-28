@@ -185,14 +185,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         throw error;
       }
     },
-    findings_list: ({ run_id, include_hidden, ...filter }) => {
+    findings_list: ({ run_id, ...filter }) => {
       requireRun(run_id);
-      const { items, hidden } = store.listFindings(run_id, {
-        ...filter,
-        // Asking for refuted findings means all of them.
-        includeHidden: include_hidden || filter.status === "refuted",
-      });
-      return { findings: items.map(toFindingView), hidden };
+      // Refuted findings are listed like any other and counted apart.
+      const { items, hidden: closed } = store.listFindings(run_id, { ...filter, includeHidden: true });
+      return { findings: items.map(toFindingView), closed };
     },
     evidence_get: ({ run_id, evidence_id }) => {
       requireRun(run_id);
@@ -408,7 +405,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         return { content: [{ type: "text", text }], isError: run_id !== undefined };
       }
       // Findings come ordered by severity, so one extra item tells if more match.
-      const { items, hidden } = store.listFindings(run.run_id, { limit: limit + 1 });
+      const { items, hidden: closed } = store.listFindings(run.run_id, { limit: limit + 1, includeHidden: true });
       const minimum = SEVERITIES.indexOf(min_severity);
       const matching = items.filter((finding) => SEVERITIES.indexOf(finding.severity) >= minimum);
       return boundedAnswer(
@@ -417,7 +414,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           target_id: run.target_id,
           state: run.state,
           coverage: store.coverageSummary(run.run_id),
-          hidden_findings: hidden,
+          closed_findings: closed,
         },
         matching.slice(0, limit).map(toFindingView),
         matching.length > limit,

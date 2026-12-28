@@ -1,5 +1,5 @@
-// Anti-loop monitor: a provider that keeps sending the same thing, or too much
-// of anything, is stopped.
+// Anti-loop monitor: a provider that keeps sending the same thing is stopped.
+// The record limit of a run is counted by the store, with the records.
 
 /** Distinct fingerprints remembered per attempt. */
 export const MAX_TRACKED = 4_096;
@@ -32,19 +32,14 @@ export class LoopMonitor {
   private readonly seen: BoundedCounter;
 
   constructor(
-    private readonly limits: { max_records: number; max_repeats: number },
-    /** Frames of earlier attempts of the same run. */
-    public frames = 0,
+    private readonly maxRepeats: number,
     capacity = MAX_TRACKED,
   ) {
     this.seen = new BoundedCounter(capacity);
   }
 
-  /** `fingerprint` is null for frames that may repeat, such as costs. */
-  observe(fingerprint: string | null): "record_limit" | "loop_detected" | null {
-    this.frames += 1;
-    if (this.frames > this.limits.max_records) return "record_limit";
-    if (fingerprint !== null && this.seen.add(fingerprint) > this.limits.max_repeats) return "loop_detected";
-    return null;
+  /** True when one unchanged record or progress frame repeated too often. */
+  observe(fingerprint: string): boolean {
+    return this.seen.add(fingerprint) > this.maxRepeats;
   }
 }

@@ -21,6 +21,8 @@ export class ProviderNotInstalled extends Error {
 export interface ExecuteHandlers extends Omit<RunHandlers, "onRecord"> {
   /** After the handshake: the welcome carries the span of this session. */
   onOpen?(welcome: Welcome): void;
+  /** Records and progress frames the run may hold. The store enforces it. */
+  frameLimit?: number;
   /** After a record was stored, or skipped as already stored. */
   onApplied?(frame: DataFrame, applied: boolean): void;
 }
@@ -84,7 +86,7 @@ export class ProviderHost {
   ): Promise<RunResult> {
     const { descriptor } = await this.requireApproved(providerId);
     const session = await this.open(descriptor, runId, signal);
-    const { onOpen, onApplied, ...forwarded } = handlers;
+    const { onOpen, onApplied, frameLimit, ...forwarded } = handlers;
     try {
       onOpen?.(session.welcome);
       return await session.run(
@@ -92,7 +94,8 @@ export class ProviderHost {
         {
           ...forwarded,
           onRecord: (frame) => {
-            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, toRecord(frame));
+            const record = toRecord(frame);
+            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, { frameLimit });
             onApplied?.(frame, applied);
           },
         },

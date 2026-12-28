@@ -28,7 +28,14 @@ import { MIGRATIONS } from "./migrations";
 export class StoreError extends Error {
   override readonly name = "StoreError";
   constructor(
-    readonly code: "not_found" | "invalid_state" | "invalid_token" | "trust_violation" | "conflict" | "missing_evidence",
+    readonly code:
+      | "not_found"
+      | "invalid_state"
+      | "invalid_token"
+      | "trust_violation"
+      | "conflict"
+      | "missing_evidence"
+      | "record_limit",
     message: string,
   ) {
     super(message);
@@ -339,13 +346,24 @@ export class RedlineStore {
   /**
    * Applies one provider record exactly once. The record, the cursor and the
    * run ordinal commit together, so a crash can neither lose nor repeat it.
+   * With `frameLimit` the record also counts against the run, in the same
+   * transaction: a record beyond the limit is refused and leaves no trace.
    */
-  applyProviderRecord(runId: string, source: string, seq: number, record: ProviderRecord): { applied: boolean } {
+  applyProviderRecord(
+    runId: string,
+    source: string,
+    seq: number,
+    record: ProviderRecord,
+    { frameLimit }: { frameLimit?: number | undefined } = {},
+  ): { applied: boolean } {
     if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError("seq must be a positive integer");
     requireSanitized(source, "source");
     return inTransaction(this.db, () => {
       this.requireActive(runId);
       if (seq <= this.cursor(runId, source)) return { applied: false };
+      if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
+        throw new StoreError("record_limit", `Run ${runId} has used its record limit`);
+      }
       this.writeProviderRecord(runId, source, record);
       this.db
         .prepare(
@@ -607,15 +625,24 @@ export class RedlineStore {
       .run(runId, planSha256, canonicalJson(progress));
   }
 
-  getPlan(runId: string): { plan_sha256: string; progress: unknown; events_dropped: number } | null {
+  /** Counts one record or progress frame. False, and nothing counted, at the limit. */
+  countFrame(runId: string, limit: number): boolean {
+    const { changes } = this.db
+      .prepare("UPDATE run_plans SET frames = frames + 1 WHERE run_id = ? AND frames < ?")
+      .run(runId, limit);
+    return Number(changes) === 1;
+  }
+
+  getPlan(runId: string): { plan_sha256: string; progress: unknown; events_dropped: number; frames: number } | null {
     const row = this.db
-      .prepare("SELECT plan_sha256, progress, events_dropped FROM run_plans WHERE run_id = ?")
-      .get(runId) as { plan_sha256: string; progress: string; events_dropped: number } | undefined;
+      .prepare("SELECT plan_sha256, progress, events_dropped, frames FROM run_plans WHERE run_id = ?")
+      .get(runId) as { plan_sha256: string; progress: string; events_dropped: number; frames: number } | undefined;
     if (row === undefined) return null;
     return {
       plan_sha256: row.plan_sha256,
       progress: JSON.parse(row.progress) as unknown,
       events_dropped: Number(row.events_dropped),
+      frames: Number(row.frames),
     };
   }
 

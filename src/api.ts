@@ -93,7 +93,7 @@ const assessment = z.object({
   clean: z.boolean(),
   /** Null when none is recorded but the ledger cannot confirm that. */
   open_findings: count.nullable(),
-  hidden_findings: count,
+  closed_findings: count,
   statement: z.string(),
 });
 
@@ -170,13 +170,12 @@ export const panelContract = defineRpcContract({
     input: z
       .object({
         run_id: runId,
-        include_hidden: z.boolean().default(false),
         severity: z.enum(SEVERITIES).optional(),
         status: z.enum(FINDING_STATUSES).optional(),
         ...paging,
       })
       .strict(),
-    output: z.object({ findings: z.array(findingView), hidden: count }),
+    output: z.object({ findings: z.array(findingView), closed: count }),
   },
   evidence_get: {
     input: z.object({ run_id: runId, evidence_id: z.string().max(80) }).strict(),

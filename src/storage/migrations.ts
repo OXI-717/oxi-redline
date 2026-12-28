@@ -71,12 +71,14 @@ export const MIGRATIONS: string[] = [
   `CREATE TRIGGER evidence_no_update BEFORE UPDATE ON evidence
     BEGIN SELECT RAISE(ABORT, 'evidence is immutable'); END`,
   // Orchestrator state: the digest of the approved plan and the step progress.
-  // The plan itself is not stored: a resume presents it again.
+  // The plan itself is not stored: a resume presents it again. `frames` counts
+  // the records and progress frames accepted over all attempts.
   `CREATE TABLE run_plans (
     run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
     plan_sha256 TEXT NOT NULL,
     progress TEXT NOT NULL,
-    events_dropped INTEGER NOT NULL DEFAULT 0
+    events_dropped INTEGER NOT NULL DEFAULT 0,
+    frames INTEGER NOT NULL DEFAULT 0
   ) STRICT`,
   // Bounded journal of a run. A replayed event has the same key.
   `CREATE TABLE run_events (

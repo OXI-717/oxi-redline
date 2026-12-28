@@ -111,7 +111,6 @@ function Filter<Value extends string>({
 
 export function Findings({ runId }: { runId: string }) {
   const [offset, setOffset] = useState(0);
-  const [includeHidden, setIncludeHidden] = useState(false);
   const [severity, setSeverity] = useState<Severity | "">("");
   const [status, setStatus] = useState<FindingStatus | "">("");
   const state = useLoad(
@@ -119,13 +118,12 @@ export function Findings({ runId }: { runId: string }) {
       (rpc: Rpc) =>
         rpc.call("findings_list", {
           run_id: runId,
-          include_hidden: includeHidden,
           ...(severity === "" ? {} : { severity }),
           ...(status === "" ? {} : { status }),
           limit: PAGE,
           offset,
         }),
-      [runId, includeHidden, severity, status, offset],
+      [runId, severity, status, offset],
     ),
   );
   const filtered = severity !== "" || status !== "";
@@ -152,22 +150,11 @@ export function Findings({ runId }: { runId: string }) {
         />
       </div>
       <Loaded state={state}>
-        {({ findings, hidden }) => (
+        {({ findings, closed }) => (
           <>
-            {hidden === 0 || status === "refuted" ? null : (
-              <p className="mb-3 flex items-center gap-2 text-sm text-muted-foreground">
-                {hidden} refuted by a person or a deterministic check
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={includeHidden}
-                  onClick={() => {
-                    setIncludeHidden(!includeHidden);
-                    setOffset(0);
-                  }}
-                >
-                  {includeHidden ? "Hide" : "Show"}
-                </Button>
+            {closed === 0 ? null : (
+              <p className="mb-3 text-sm text-muted-foreground">
+                Closed by a person or a deterministic check: {closed}. They stay in the list.
               </p>
             )}
             {findings.length === 0 ? (

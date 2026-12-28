@@ -283,7 +283,7 @@ describe("kill switch and limits", () => {
     install("endless", `for (let step = 0; ; step += 1) { ${progress("walk", "step")} }`);
     const { run_id, receipt } = await run(approvedPlan(["endless"], { limits: { max_records: 20 } }));
     expect(receipt).toMatchObject({ state: "suspended", stop_reason: "record_limit" });
-    expect(readProgress(store, run_id)!.frames).toBe(21);
+    expect(store.getPlan(run_id)!.frames).toBe(20);
   });
 
   it("stops at the deadline", async () => {
@@ -387,13 +387,88 @@ describe("loop monitor", () => {
   });
 
   it("separates repeats from volume", () => {
-    const monitor = new LoopMonitor({ max_records: 4, max_repeats: 2 });
-    expect([monitor.observe("a"), monitor.observe(null), monitor.observe("a"), monitor.observe("a")]).toEqual([
-      null,
-      null,
-      null,
-      "loop_detected",
-    ]);
-    expect(monitor.observe("b")).toBe("record_limit");
+    const monitor = new LoopMonitor(2);
+    expect(["a", "b", "a", "a"].map((print) => monitor.observe(print))).toEqual([false, false, false, true]);
+  });
+});
+
+describe("record limit and budget edges", () => {
+  const spend = (value: number) =>
+    `await send("on_metric", { name: "spend_usd", unit: "usd", value: ${value}, window_ms: 1000, labels: {}, metrics_dropped: 0 });`;
+  const two = [
+    { ref: "route:/orders", status: "pass" },
+    { ref: "route:/users", status: "pass" },
+  ];
+  const starts = (runId: string) => events(runId).filter((type) => type === "step_started").length;
+
+  it("never stores a record beyond the limit, a refused resume included", async () => {
+    install("probe", `${sends("probe", { coverage: two })}\n${commit(0, 0, 2)}`);
+    const plan = approvedPlan(["probe"], { limits: { max_records: 1 } });
+    const { run_id, receipt } = await run(plan);
+    expect(receipt).toMatchObject({ state: "suspended", stop_reason: "record_limit" });
+    expect(store.coverageEntriesOf(run_id, "probe")).toBe(1);
+    expect(store.cursor(run_id, "probe")).toBe(1);
+
+    const token = store.getRun(run_id)!.resume_token;
+    await expect(resume(run_id, plan)).rejects.toMatchObject({ code: "record_limit" });
+    expect(store.getRun(run_id)).toMatchObject({ state: "suspended", resume_token: token });
+    expect(store.coverageEntriesOf(run_id, "probe")).toBe(1);
+    expect(store.cursor(run_id, "probe")).toBe(1);
+    expect(starts(run_id)).toBe(1);
+  });
+
+  it("starts no further step once the limit is used up", async () => {
+    install("first", passing("first"));
+    install("second", passing("second"));
+    const { run_id, receipt } = await run(approvedPlan(["first", "second"], { limits: { max_records: 1 } }));
+    expect(receipt).toMatchObject({ state: "suspended", stop_reason: "record_limit" });
+    expect(starts(run_id)).toBe(1);
+  });
+
+  it("counts a cost that arrives when the record limit is reached", async () => {
+    install("probe", `${progress("walk")}\n${spend(0.5)}\n${commit(0, 0, 0)}`);
+    const { run_id } = await run(approvedPlan(["probe"], { limits: { max_records: 1 } }));
+    expect(store.spent(run_id)).toBe(0.5);
+  });
+
+  it("names the budget when a cost exceeds it and the frame limit at once", async () => {
+    install("probe", `${spend(0.6)}\n${spend(0.6)}\nawait sleep(60_000);`);
+    const { run_id, receipt } = await run(approvedPlan(["probe"], { limits: { max_records: 1 } }));
+    expect(receipt).toMatchObject({ stop_reason: "budget_exhausted" });
+    expect(store.spent(run_id)).toBeCloseTo(1.2);
+  });
+
+  it("still stops a provider that only sends costs, and keeps them", async () => {
+    install("probe", `for (;;) { ${spend(0)} ${spend(0.001)} }`);
+    const { run_id, receipt } = await run(approvedPlan(["probe"], { limits: { max_records: 3 } }));
+    expect(receipt).toMatchObject({ stop_reason: "record_limit" });
+    expect(store.spent(run_id)).toBeCloseTo(0.002);
+  });
+
+  it("refuses a resume when the budget is used up exactly", async () => {
+    install("probe", `${spend(1)}\nexit(1);`);
+    const plan = approvedPlan(["probe"]);
+    const { run_id } = await run(plan);
+    const token = store.getRun(run_id)!.resume_token;
+    await expect(resume(run_id, plan)).rejects.toMatchObject({ code: "budget_exhausted" });
+    expect(store.getRun(run_id)).toMatchObject({ state: "crashed", resume_token: token });
+    expect(store.spent(run_id)).toBe(1);
+    expect(starts(run_id)).toBe(1);
+  });
+
+  it("starts no further step on a budget that is used up exactly", async () => {
+    install("first", `${spend(1)}\n${passing("first")}`);
+    install("second", passing("second"));
+    const { run_id, receipt } = await run(approvedPlan(["first", "second"]));
+    expect(receipt).toMatchObject({ state: "suspended", stop_reason: "budget_exhausted" });
+    expect(starts(run_id)).toBe(1);
+  });
+
+  it("lets free steps of a zero budget run and resume", async () => {
+    install("probe", `if (start.resume_token === null) exit(1);\n${passing("probe")}`);
+    const plan = approvedPlan(["probe"], { token_budget_usd: 0 });
+    const { run_id, receipt } = await run(plan);
+    expect(receipt.state).toBe("crashed");
+    expect((await resume(run_id, plan)).state).toBe("completed");
   });
 });

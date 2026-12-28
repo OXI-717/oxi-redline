@@ -33,6 +33,14 @@ const NOTIFY_INTERVAL_MS = 250;
 /** Sums of small costs must not exceed a budget by rounding alone. */
 const BUDGET_EPSILON = 1e-9;
 
+/**
+ * Nothing is left to spend. No new paid work may begin then, and whether a step
+ * costs is only known afterwards. A budget of 0 lets free steps run.
+ */
+function usedUp(spent: number, budget: number): boolean {
+  return budget > 0 ? spent >= budget - BUDGET_EPSILON : spent > 0;
+}
+
 export const STOP_REASONS = [
   "stop_requested",
   "budget_exhausted",
@@ -68,7 +76,6 @@ const progressSchema = z.object({
       failures: z.number().int().nonnegative(),
     }),
   ),
-  frames: z.number().int().nonnegative(),
   stop_reason: z.enum(STOP_REASONS).nullable(),
 });
 export type Progress = z.infer<typeof progressSchema>;
@@ -90,6 +97,7 @@ export class OrchestratorError extends Error {
       | "provider_unavailable"
       | "plan_mismatch"
       | "budget_exhausted"
+      | "record_limit"
       | "busy",
     message: string,
   ) {
@@ -184,7 +192,6 @@ export class Orchestrator {
     });
     store.createPlan(runId, planDigest(plan), {
       steps: plan.steps.map((step) => ({ provider: step.provider, state: "pending", failures: 0 })),
-      frames: 0,
       stop_reason: null,
     } satisfies Progress);
     store.startRun(runId);
@@ -261,8 +268,11 @@ export class Orchestrator {
     if (record.plan_sha256 !== planDigest(plan)) {
       throw new OrchestratorError("plan_mismatch", "The plan differs from the one the run started with");
     }
-    if (store.spent(runId) > run.token_budget_usd + BUDGET_EPSILON) {
+    if (usedUp(store.spent(runId), run.token_budget_usd)) {
       throw new OrchestratorError("budget_exhausted", "The run has used up its token budget");
+    }
+    if (record.frames >= plan.limits.max_records) {
+      throw new OrchestratorError("record_limit", "The run has used up its record limit");
     }
   }
 
@@ -336,20 +346,17 @@ export class Orchestrator {
   private async drive(active: Active, runId: string, plan: RunPlan, token: string | null): Promise<Receipt> {
     const { store } = this.options;
     const progress = readProgress(store, runId)!;
-    const monitor = new LoopMonitor(plan.limits, progress.frames);
+    const monitor = new LoopMonitor(plan.limits.max_repeats);
     const windowEnd = requireAuthorizedNow(plan, this.now());
     const deadline = Math.min(this.now().getTime() + plan.limits.max_duration_s * 1000, windowEnd);
-    const budget = plan.token_budget_usd + BUDGET_EPSILON;
-    const save = () => {
-      progress.frames = monitor.frames;
-      store.saveProgress(runId, progress);
-    };
+    const save = () => store.saveProgress(runId, progress);
 
     let reason: StopReason | null = null;
     for (const step of progress.steps) {
       if (step.state !== "pending") continue;
       if (active.controller.signal.aborted) break;
-      if (store.spent(runId) > budget) reason = "budget_exhausted";
+      if (usedUp(store.spent(runId), plan.token_budget_usd)) reason = "budget_exhausted";
+      else if (store.getPlan(runId)!.frames >= plan.limits.max_records) reason = "record_limit";
       else if (this.now().getTime() >= deadline) reason = "deadline";
       if (reason !== null) break;
       if (step.failures >= plan.limits.max_attempts) {
@@ -421,12 +428,15 @@ export class Orchestrator {
     // Counted before the start, so that a crash of the host counts as well.
     step.failures += 1;
     save();
-    const observe = (print: string | null) => {
-      const verdict = monitor.observe(print === null ? null : `${id} ${print}`);
-      if (verdict === null) return;
-      this.halt(active, verdict);
-      throw new Error(WHY[verdict]);
+    const stop = (reason: StopReason): never => {
+      this.halt(active, reason);
+      throw new Error(WHY[reason]);
     };
+    const observe = (print: string) => {
+      if (monitor.observe(`${id} ${print}`)) stop("loop_detected");
+    };
+    // Costs have their own counter: the record limit must never lose one.
+    let costs = 0;
     const failed = (message: string) => {
       this.cover(runId, id, "no_data", `the provider failed: ${message}`);
       this.event(runId, "step_failed", message, id, span);
@@ -446,6 +456,7 @@ export class Orchestrator {
           parameters,
         },
         {
+          frameLimit: plan.limits.max_records,
           onOpen: (welcome) => {
             span = welcome.span_id;
             this.event(runId, "step_started", null, id, span);
@@ -456,6 +467,7 @@ export class Orchestrator {
             this.notify();
           },
           onProgress: (frame) => {
+            if (!store.countFrame(runId, plan.limits.max_records)) stop("record_limit");
             const message = frame.message ?? "";
             observe(`progress ${frame.phase} ${frame.completed} ${frame.total} ${message}`);
             active.live = { provider: id, phase: frame.phase, completed: frame.completed, total: frame.total };
@@ -465,12 +477,14 @@ export class Orchestrator {
           },
           onMetric: (metric) => {
             if (metric.name !== SPEND_METRIC.name) return;
-            observe(null);
+            // Stored before any reason to stop is weighed.
             store.addSpend(runId, metric.value);
-            if (store.spent(runId) <= plan.token_budget_usd + BUDGET_EPSILON) return;
-            this.event(runId, "budget_exhausted", null, id, span);
-            this.halt(active, "budget_exhausted");
-            throw new Error(WHY.budget_exhausted);
+            costs += 1;
+            if (store.spent(runId) > plan.token_budget_usd + BUDGET_EPSILON) {
+              this.event(runId, "budget_exhausted", null, id, span);
+              stop("budget_exhausted");
+            }
+            if (costs > plan.limits.max_records) stop("record_limit");
           },
         },
         active.controller.signal,
@@ -488,6 +502,8 @@ export class Orchestrator {
       this.event(runId, "step_finished", null, id, span);
       return null;
     } catch (error) {
+      // The store refused a record: the run stops, the provider did not fail.
+      if (error instanceof StoreError && error.code === "record_limit") this.halt(active, "record_limit");
       if (active.reason !== undefined) {
         // Our own stop is not a failure of the provider. A loop is.
         if (active.reason !== "loop_detected") step.failures -= 1;
