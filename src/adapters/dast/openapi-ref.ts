@@ -1,0 +1,236 @@
+// Validates every `$ref` in an OpenAPI document before Schemathesis or
+// Playwright sees it. `file://` and local relative references are refused
+// outright; an external reference is allowed only on an allowlisted host.
+import { parseJson } from "../../contracts/index";
+import { hostMatchesAllowed } from "./scope";
+import { DastAdapterError } from "./types";
+
+const MAX_DOCUMENT_DEPTH = 256;
+const MAX_INLINE_DEPTH = 16;
+const MAX_EXTERNAL_DOCUMENTS = 32;
+const MAX_DOCUMENT_BYTES = 1024 * 1024;
+
+export type OpenApiRefReason =
+  | "file_ref_forbidden"
+  | "relative_ref_forbidden"
+  | "scheme_forbidden"
+  | "host_not_allowed"
+  | "invalid_ref"
+  | "parse_failed"
+  | "too_deep"
+  | "too_large"
+  | "cycle"
+  | "fetch_failed";
+
+export class OpenApiRefError extends DastAdapterError {
+  override readonly name = "OpenApiRefError";
+  constructor(
+    readonly reason: OpenApiRefReason,
+    message: string,
+  ) {
+    super("unsafe_openapi_ref", message);
+  }
+}
+
+export interface OpenApiRefOptions {
+  allowedHosts: readonly string[];
+}
+
+interface RefClassification {
+  kind: "local" | "external";
+  url: URL | null;
+}
+
+function classifyRef(ref: string, options: OpenApiRefOptions): RefClassification {
+  if (ref === "" || /[\r\n\0]/.test(ref)) {
+    throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is empty or contains control characters");
+  }
+  if (ref.startsWith("#")) return { kind: "local", url: null };
+  if (/^file:/i.test(ref)) {
+    throw new OpenApiRefError("file_ref_forbidden", "file:// references are forbidden in an OpenAPI document");
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(ref)) {
+    let url: URL;
+    try {
+      url = new URL(ref);
+    } catch {
+      throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a valid URL");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new OpenApiRefError("scheme_forbidden", "an OpenAPI $ref uses a forbidden scheme");
+    }
+    if (url.username !== "" || url.password !== "") {
+      throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref must not contain credentials");
+    }
+    if (url.hostname === "") throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref has no host");
+    if (!hostMatchesAllowed(url.hostname, options.allowedHosts)) {
+      throw new OpenApiRefError("host_not_allowed", "an OpenAPI $ref points to a host outside the allowlist");
+    }
+    return { kind: "external", url };
+  }
+  throw new OpenApiRefError(
+    "relative_ref_forbidden",
+    "relative file references are forbidden; inline the schema or use an allowlisted https URL",
+  );
+}
+
+/** Throws on the first unsafe or malformed `$ref`. Never returns a problem list. */
+export function validateOpenApiRefs(document: unknown, options: OpenApiRefOptions): void {
+  if (options.allowedHosts.length === 0) {
+    throw new OpenApiRefError("host_not_allowed", "an explicit allowed-hosts list is required for $ref validation");
+  }
+  const seen = new WeakSet<object>();
+  const stack: { value: unknown; depth: number }[] = [{ value: document, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop()!;
+    if (depth > MAX_DOCUMENT_DEPTH) {
+      throw new OpenApiRefError("too_deep", "the OpenAPI document is nested too deeply");
+    }
+    if (typeof value !== "object" || value === null) continue;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const child of value) stack.push({ value: child, depth: depth + 1 });
+      continue;
+    }
+    const record = value as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(record, "$ref")) {
+      const ref = record.$ref;
+      if (typeof ref !== "string") throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a string");
+      classifyRef(ref, options);
+    }
+    for (const child of Object.values(record)) stack.push({ value: child, depth: depth + 1 });
+  }
+}
+
+export function parseOpenApiDocument(raw: string): unknown {
+  try {
+    return parseJson(raw);
+  } catch {
+    throw new OpenApiRefError("parse_failed", "the OpenAPI document is not valid JSON");
+  }
+}
+
+function resolveJsonPointer(document: unknown, fragment: string): unknown {
+  if (fragment === "#" || fragment === "") return document;
+  if (!fragment.startsWith("#/")) {
+    throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref fragment is not a JSON pointer");
+  }
+  let current: unknown = document;
+  for (const raw of fragment.slice(2).split("/")) {
+    const key = raw.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (typeof current !== "object" || current === null || Array.isArray(current) || !(key in current)) {
+      throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref points to a missing fragment");
+    }
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+export interface ResolveOpenApiOptions extends OpenApiRefOptions {
+  /** Injected transport for tests or an offline sandbox. */
+  fetchDocument?: (url: string) => Promise<string>;
+}
+
+export interface ResolvedOpenApi {
+  document: unknown;
+  externalRefs: number;
+}
+
+async function defaultFetchDocument(url: string): Promise<string> {
+  const response = await fetch(url, { redirect: "manual", headers: { accept: "application/json" } });
+  if (response.status >= 300 && response.status < 400) {
+    throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref redirected to another location");
+  }
+  if (!response.ok) throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref could not be fetched");
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > MAX_DOCUMENT_BYTES) {
+    throw new OpenApiRefError("too_large", "an external OpenAPI document is too large");
+  }
+  return text;
+}
+
+/**
+ * Validates the document and inlines allowed external references into one
+ * local document, so the scanner receives a copy that needs no network access.
+ */
+export async function resolveOpenApiRefs(
+  document: unknown,
+  options: ResolveOpenApiOptions,
+): Promise<ResolvedOpenApi> {
+  validateOpenApiRefs(document, options);
+  const fetchDocument = options.fetchDocument ?? defaultFetchDocument;
+  const cache = new Map<string, unknown>();
+  const state = { externalRefs: 0, fetches: 0 };
+
+  const fetchAndParse = async (url: URL): Promise<unknown> => {
+    const base = new URL(url.href);
+    base.hash = "";
+    const key = base.href;
+    let parsed = cache.get(key);
+    if (parsed === undefined) {
+      state.fetches += 1;
+      if (state.fetches > MAX_EXTERNAL_DOCUMENTS) {
+        throw new OpenApiRefError("too_large", "too many external OpenAPI documents");
+      }
+      let text: string;
+      try {
+        text = await fetchDocument(key);
+      } catch (error) {
+        if (error instanceof OpenApiRefError) throw error;
+        throw new OpenApiRefError("fetch_failed", "an external OpenAPI document could not be fetched");
+      }
+      if (Buffer.byteLength(text, "utf8") > MAX_DOCUMENT_BYTES) {
+        throw new OpenApiRefError("too_large", "an external OpenAPI document is too large");
+      }
+      parsed = parseOpenApiDocument(text);
+      cache.set(key, parsed);
+    }
+    return url.hash === "" ? parsed : resolveJsonPointer(parsed, url.hash);
+  };
+
+  const walk = async (value: unknown, depth: number, stack: Set<string>): Promise<unknown> => {
+    if (depth > MAX_INLINE_DEPTH) {
+      throw new OpenApiRefError("too_deep", "OpenAPI $ref nesting is too deep");
+    }
+    if (Array.isArray(value)) return Promise.all(value.map((child) => walk(child, depth + 1, stack)));
+    if (typeof value !== "object" || value === null) return value;
+    const record = value as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(record, "$ref")) {
+      const ref = record.$ref;
+      if (typeof ref !== "string") throw new OpenApiRefError("invalid_ref", "an OpenAPI $ref is not a string");
+      const classification = classifyRef(ref, options);
+      if (classification.kind === "local") {
+        const siblings = await Promise.all(
+          Object.entries(record)
+            .filter(([key]) => key !== "$ref")
+            .map(async ([key, child]) => [key, await walk(child, depth + 1, stack)] as const),
+        );
+        return { $ref: ref, ...Object.fromEntries(siblings) };
+      }
+      const url = classification.url!;
+      if (stack.has(url.href)) {
+        throw new OpenApiRefError("cycle", "an external OpenAPI $ref forms a cycle");
+      }
+      const fetched = await fetchAndParse(url);
+      const nextStack = new Set(stack);
+      nextStack.add(url.href);
+      const resolved = await walk(fetched, depth + 1, nextStack);
+      state.externalRefs += 1;
+      const siblings = Object.fromEntries(Object.entries(record).filter(([key]) => key !== "$ref"));
+      if (Object.keys(siblings).length === 0) return resolved;
+      if (typeof resolved !== "object" || resolved === null || Array.isArray(resolved)) {
+        throw new OpenApiRefError("invalid_ref", "an external OpenAPI $ref must resolve to an object");
+      }
+      const resolvedSiblings = await walk(siblings, depth + 1, stack);
+      return { ...(resolved as Record<string, unknown>), ...(resolvedSiblings as Record<string, unknown>) };
+    }
+    const entries = await Promise.all(
+      Object.entries(record).map(async ([key, child]) => [key, await walk(child, depth + 1, stack)] as const),
+    );
+    return Object.fromEntries(entries);
+  };
+
+  const resolvedDocument = await walk(document, 0, new Set());
+  return { document: resolvedDocument, externalRefs: state.externalRefs };
+}

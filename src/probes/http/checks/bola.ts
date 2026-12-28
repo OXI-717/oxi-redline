@@ -1,0 +1,119 @@
+import { sendHttp, mergeHeaders, validateBaseUrl, validateMethod, validatePath, normalizeHeaders } from "../client";
+import type { BolaSpec, HttpExchange, ProbeOutcome } from "../types";
+import { ProbeError } from "../types";
+import { isSuccess, requireNonEmptyHeaders, validateResourceId } from "./shared";
+
+function matchesOwner(exchange: HttpExchange, marker: string): boolean {
+  return (
+    exchange.response !== null &&
+    isSuccess(exchange.response.status) &&
+    exchange.response.body.includes(marker)
+  );
+}
+
+/**
+ * Access-control matrix across two authorized test sessions (A and B). The
+ * criterion is deterministic: a cross-session response must be 2xx and carry
+ * the owner's marker, and both owner baselines must succeed first.
+ */
+export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
+  validateBaseUrl(spec.baseUrl, spec.allowedHosts);
+  const method = validateMethod(spec.method ?? "GET");
+  if (!spec.pathTemplate.includes("{id}")) {
+    throw new ProbeError("invalid_config", "pathTemplate must contain {id}");
+  }
+  const idA = validateResourceId(spec.resources.a.id);
+  const idB = validateResourceId(spec.resources.b.id);
+  validatePath(spec.pathTemplate.replaceAll("{id}", idA), "pathTemplate");
+  validatePath(spec.pathTemplate.replaceAll("{id}", idB), "pathTemplate");
+  if (spec.resources.a.marker === "" || spec.resources.b.marker === "") {
+    throw new ProbeError("invalid_config", "both resources need a non-empty marker");
+  }
+  const headersA = normalizeHeaders(spec.sessions.a.headers, "session A headers");
+  const headersB = normalizeHeaders(spec.sessions.b.headers, "session B headers");
+  requireNonEmptyHeaders(headersA, "session A");
+  requireNonEmptyHeaders(headersB, "session B");
+  const extraHeaders = normalizeHeaders(spec.headers);
+  const exchanges: HttpExchange[] = [];
+
+  const request = async (actor: "a" | "b", owner: "a" | "b"): Promise<HttpExchange> => {
+    const resource = spec.resources[owner];
+    const path = spec.pathTemplate.replaceAll("{id}", resource.id);
+    const headers = mergeHeaders(extraHeaders, actor === "a" ? headersA : headersB);
+    const exchange = await sendHttp({
+      baseUrl: spec.baseUrl,
+      allowedHosts: spec.allowedHosts,
+      method,
+      path,
+      headers,
+      timeoutMs: spec.timeoutMs,
+    });
+    exchanges.push(exchange);
+    return exchange;
+  };
+
+  const baselineA = await request("a", "a");
+  const baselineB = await request("b", "b");
+  if (baselineA.error !== null || baselineB.error !== null) {
+    return {
+      kind: "bola",
+      verdict: "blocked",
+      reason: "network error during the owner baseline request",
+      exchanges,
+      details: { baselineA: baselineA.response?.status ?? null, baselineB: baselineB.response?.status ?? null },
+    };
+  }
+  if (!matchesOwner(baselineA, spec.resources.a.marker) || !matchesOwner(baselineB, spec.resources.b.marker)) {
+    return {
+      kind: "bola",
+      verdict: "blocked",
+      reason: "an owner baseline request did not return the expected resource marker",
+      exchanges,
+      details: { baselineA: baselineA.response?.status ?? null, baselineB: baselineB.response?.status ?? null },
+    };
+  }
+
+  const crossBA = await request("b", "a");
+  const crossAB = await request("a", "b");
+  if (crossBA.error !== null || crossAB.error !== null) {
+    return {
+      kind: "bola",
+      verdict: "blocked",
+      reason: "network error during a cross-session request",
+      exchanges,
+      details: {
+        baselineA: baselineA.response?.status ?? null,
+        baselineB: baselineB.response?.status ?? null,
+        crossBA: crossBA.response?.status ?? null,
+        crossAB: crossAB.response?.status ?? null,
+      },
+    };
+  }
+
+  const vulnerablePairs: string[] = [];
+  if (matchesOwner(crossBA, spec.resources.a.marker)) vulnerablePairs.push("b-to-a");
+  if (matchesOwner(crossAB, spec.resources.b.marker)) vulnerablePairs.push("a-to-b");
+  const details = {
+    baselineA: baselineA.response?.status ?? null,
+    baselineB: baselineB.response?.status ?? null,
+    crossBA: crossBA.response?.status ?? null,
+    crossAB: crossAB.response?.status ?? null,
+    vulnerablePairs,
+  };
+  if (vulnerablePairs.length > 0) {
+    return {
+      kind: "bola",
+      verdict: "reproduced",
+      reason: `cross-session access returned another owner's resource for ${vulnerablePairs.length} of 2 pairs`,
+      exchanges,
+      details,
+    };
+  }
+  return {
+    kind: "bola",
+    verdict: "refuted",
+    reason: "cross-session access did not return another owner's resource",
+    exchanges,
+    details,
+  };
+}
