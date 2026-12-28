@@ -19,6 +19,19 @@ function locate(name: string): string | undefined {
   return directories.map((directory) => join(directory, `${name}${suffix}`)).find((path) => existsSync(path));
 }
 
+// What each binary does today. A capability that changes state changes this list.
+const AVAILABLE: Record<string, readonly string[]> = {
+  "redline-engine": [
+    "handshake",
+    "proxy-dast-passthrough",
+    "proxy-dast-mitm",
+    "proxy-load",
+    "tls-probe",
+    "watchdog",
+  ],
+  "outpost-agent": ["handshake"],
+};
+
 const IDENTITY = {
   run_id: "run_0000000000live",
   span_id: "00f067aa0ba902b7",
@@ -55,11 +68,14 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
         provider: { name, version: VERSION },
         accepted_schema_version: SCHEMA_VERSION,
       });
-      const available = session.welcome.capabilities.filter((entry) => entry.state === "available");
-      const expectedBitmap = available.reduce((bits, entry) => {
-        const index = (BUILT_IN_CAPABILITIES as readonly string[]).indexOf(entry.name);
-        return index === -1 ? bits : bits | (1 << index);
-      }, 0);
+      const available = session.welcome.capabilities
+        .filter((entry) => entry.state === "available")
+        .map((entry) => entry.name);
+      expect(available).toEqual(AVAILABLE[name]);
+      const expectedBitmap = available.reduce(
+        (bits, entry) => bits | (1 << (BUILT_IN_CAPABILITIES as readonly string[]).indexOf(entry)),
+        0,
+      );
       expect(session.welcome.capability_bitmap).toBe(expectedBitmap);
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
       expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
@@ -69,7 +85,7 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
   });
 
   it.runIf(path !== undefined)("refuses a capability it does not have yet", async () => {
-    const missing = name === "redline-engine" ? "proxy-load" : "outpost-check";
+    const missing = name === "redline-engine" ? "load-http2" : "outpost-check";
     await expect(ProviderSession.open(descriptor([missing]), IDENTITY)).rejects.toMatchObject({
       name: "ProviderFailure",
       code: "missing-capability",

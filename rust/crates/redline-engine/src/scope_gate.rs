@@ -4,7 +4,7 @@
 //! gate first. The gate is intentionally synchronous for ownership checks: it
 //! runs before a listening socket exists and can be re-run periodically.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -62,11 +62,13 @@ pub enum GateError {
     PortNotAllowed(u16),
     MethodNotAllowed(String),
     PathExcluded(String),
+    PathNotCanonical(String),
     SharedHostingBlocked(String),
     InvalidAuthority(String),
     Ownership(String),
     Dns(String),
     Network(String),
+    Window(String),
 }
 
 impl fmt::Display for GateError {
@@ -80,6 +82,10 @@ impl fmt::Display for GateError {
                 write!(f, "method {method} is not listed in the manifest")
             }
             Self::PathExcluded(path) => write!(f, "path {path} is excluded by the manifest"),
+            Self::PathNotCanonical(path) => write!(
+                f,
+                "path {path} is not in canonical origin-form and is refused"
+            ),
             Self::SharedHostingBlocked(host) => {
                 write!(f, "host {host} is shared hosting without a pinned-IP proof")
             }
@@ -89,6 +95,7 @@ impl fmt::Display for GateError {
             Self::Ownership(reason) => write!(f, "ownership proof: {reason}"),
             Self::Dns(reason) => write!(f, "dns: {reason}"),
             Self::Network(reason) => write!(f, "network: {reason}"),
+            Self::Window(reason) => write!(f, "run window: {reason}"),
         }
     }
 }
@@ -189,6 +196,13 @@ impl HttpsReply {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    pub fn header_count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .count()
+    }
 }
 
 /// Network operations of the ownership check. Tests provide a deterministic
@@ -210,6 +224,8 @@ pub trait OwnershipVerifier {
 pub struct TargetGate {
     manifest: TargetManifest,
     policy: ScopePolicy,
+    /// `excluded_paths` in the canonical form requests are compared in (B6).
+    excluded: Vec<String>,
     #[cfg(test)]
     test_allow_loopback: bool,
 }
@@ -220,7 +236,14 @@ impl TargetGate {
             .validate()
             .map_err(|error| GateError::Contract(error.to_string()))?;
         let policy = manifest.scope_policy()?;
-        let policy = policy.deny_runner_addresses(runner_addresses());
+        // B7: without the list of its own addresses the runner cannot protect
+        // itself, so a failed enumeration refuses the run.
+        let policy = policy.deny_runner_addresses(runner_addresses().map_err(GateError::Network)?);
+        let excluded = manifest
+            .excluded_paths
+            .iter()
+            .map(|entry| canonical_excluded(entry))
+            .collect::<Result<Vec<_>, _>>()?;
         let active = manifest.max_level >= Level::L2
             || manifest.network_profile == NetworkProfile::Load
             || matches!(
@@ -235,6 +258,7 @@ impl TargetGate {
         Ok(Self {
             manifest,
             policy,
+            excluded,
             #[cfg(test)]
             test_allow_loopback: false,
         })
@@ -247,6 +271,42 @@ impl TargetGate {
 
     pub fn manifest(&self) -> &TargetManifest {
         &self.manifest
+    }
+
+    /// Refuses to run before `window_utc.start` and after `window_utc.end`
+    /// (B4): an expired window is a hard stop, not a hint.
+    pub fn check_window(&self, now: UtcInstant) -> Result<(), GateError> {
+        let start = parse_utc(&self.manifest.window_utc.start)
+            .ok_or_else(|| GateError::Contract("invalid window_utc.start".to_owned()))?;
+        let end = parse_utc(&self.manifest.window_utc.end)
+            .ok_or_else(|| GateError::Contract("invalid window_utc.end".to_owned()))?;
+        if now < start {
+            return Err(GateError::Window(
+                "the run window has not started yet".to_owned(),
+            ));
+        }
+        if now >= end {
+            return Err(GateError::Window("the run window has ended".to_owned()));
+        }
+        Ok(())
+    }
+
+    /// UTC second and reason of the next hard stop inside a running proxy:
+    /// the end of the run window or the expiry of the earliest ownership
+    /// proof, whichever comes first (B4).
+    pub fn stop_deadline(&self) -> Option<(i64, &'static str)> {
+        let end = parse_utc(&self.manifest.window_utc.end).map(|instant| instant.seconds)?;
+        let earliest_expiry = self
+            .manifest
+            .ownership_proof
+            .checks
+            .iter()
+            .filter_map(|check| parse_utc(&check.expires_at).map(|instant| instant.seconds))
+            .min();
+        Some(match earliest_expiry {
+            Some(expiry) if expiry < end => (expiry, "ownership proof expired"),
+            _ => (end, "run window ended"),
+        })
     }
 
     pub fn policy(&self) -> &ScopePolicy {
@@ -309,7 +369,48 @@ impl TargetGate {
         if !self.manifest.allowed_ports.contains(&port) {
             return Err(GateError::PortNotAllowed(port));
         }
+        // B1: on an external contour the host that is dialed needs a proof of
+        // its own, also when a wildcard entry of the manifest matches it.
+        if self.is_external() && !self.ownership_covers(&host) {
+            return Err(self.missing_proof(&host));
+        }
         Ok(())
+    }
+
+    /// Contours that reach systems over public addresses.
+    pub fn is_external(&self) -> bool {
+        matches!(
+            self.manifest.contour,
+            Contour::ExternalOwned | Contour::StagingCopy
+        )
+    }
+
+    /// Active checks and load need a pinned-IP proof per host.
+    fn needs_pinned_proof(&self) -> bool {
+        self.manifest.max_level >= Level::L2
+            || self.manifest.network_profile == NetworkProfile::Load
+    }
+
+    fn ownership_covers(&self, host: &str) -> bool {
+        let pinned_only = self.needs_pinned_proof();
+        self.manifest.ownership_proof.checks.iter().any(|check| {
+            check.subject.eq_ignore_ascii_case(host)
+                && match check.method {
+                    OwnershipMethod::WellKnownPinnedIp => true,
+                    OwnershipMethod::DnsTxt => !pinned_only,
+                    OwnershipMethod::LabAttestation => false,
+                }
+        })
+    }
+
+    fn missing_proof(&self, host: &str) -> GateError {
+        if self.needs_pinned_proof() {
+            GateError::Ownership(format!(
+                "active checks need a pinned-IP ownership check of its own for {host}"
+            ))
+        } else {
+            GateError::Ownership(format!("host {host} has no ownership check of its own"))
+        }
     }
 
     pub fn check_method(&self, method: &str) -> Result<(), GateError> {
@@ -326,17 +427,14 @@ impl TargetGate {
     }
 
     pub fn check_path(&self, path: &str) -> Result<(), GateError> {
-        if !path.starts_with('/') {
-            return Err(GateError::PathExcluded(path.to_owned()));
-        }
-        let clean = path.split('?').next().unwrap_or(path);
-        for excluded in &self.manifest.excluded_paths {
-            let matches = clean == excluded
-                || (clean.starts_with(excluded.as_str())
-                    && (excluded.ends_with('/')
-                        || clean.as_bytes().get(excluded.len()) == Some(&b'/')));
+        let clean = canonical_path(path).map_err(GateError::PathNotCanonical)?;
+        let lower = clean.to_lowercase();
+        for excluded in &self.excluded {
+            let matches = lower == *excluded
+                || (lower.starts_with(excluded.as_str())
+                    && (excluded == "/" || lower.as_bytes().get(excluded.len()) == Some(&b'/')));
             if matches {
-                return Err(GateError::PathExcluded(clean.to_owned()));
+                return Err(GateError::PathExcluded(clean));
             }
         }
         Ok(())
@@ -360,10 +458,17 @@ impl TargetGate {
         verifier: &mut dyn OwnershipVerifier,
         now: UtcInstant,
     ) -> Result<(), GateError> {
-        let contour = self.manifest.contour;
-        let external = matches!(contour, Contour::ExternalOwned | Contour::StagingCopy);
-        let active = self.manifest.max_level >= Level::L2
-            || self.manifest.network_profile == NetworkProfile::Load;
+        self.verify_ownership_pinned(verifier, now).map(|_| ())
+    }
+
+    /// Checks the ownership proof and returns the addresses connections are
+    /// pinned to (B1, B2, B3).
+    pub fn verify_ownership_pinned(
+        &self,
+        verifier: &mut dyn OwnershipVerifier,
+        now: UtcInstant,
+    ) -> Result<VerifiedOwnership, GateError> {
+        let external = self.is_external();
         let checks = &self.manifest.ownership_proof.checks;
 
         if external && checks.is_empty() {
@@ -371,20 +476,25 @@ impl TargetGate {
                 "an external contour needs at least one ownership check".to_owned(),
             ));
         }
-        if external && active {
-            let pinned = checks
-                .iter()
-                .any(|check| check.method == OwnershipMethod::WellKnownPinnedIp);
-            if !pinned {
-                return Err(GateError::Ownership(
-                    "active checks need a pinned-IP ownership check".to_owned(),
-                ));
+        if external {
+            // B1: one proof never opens another host of the manifest. A
+            // wildcard entry names no host; the concrete names it covers are
+            // checked one by one before every connection.
+            for host in &self.manifest.allowed_hosts {
+                if !host.starts_with("*.") && !self.ownership_covers(host) {
+                    return Err(self.missing_proof(host));
+                }
             }
         }
+        let mut pins = Pins::default();
         for check in checks {
-            self.verify_check(check, verifier, now, external)?;
+            self.verify_check(check, verifier, now, external, &mut pins)?;
         }
-        Ok(())
+        // The address that served a verification file is stricter than the DNS
+        // answer of a TXT-proven host, so it wins.
+        let mut pinned = pins.from_dns;
+        pinned.extend(pins.from_file);
+        Ok(VerifiedOwnership { pinned })
     }
 
     fn verify_check(
@@ -393,8 +503,14 @@ impl TargetGate {
         verifier: &mut dyn OwnershipVerifier,
         now: UtcInstant,
         external: bool,
+        pins: &mut Pins,
     ) -> Result<(), GateError> {
         let subject = check.subject.to_ascii_lowercase();
+        if subject.contains('*') {
+            return Err(GateError::Ownership(format!(
+                "check subject {subject} must name one host"
+            )));
+        }
         if !self.host_allowed(&subject) {
             return Err(GateError::Ownership(format!(
                 "check subject {subject} is not an allowed host"
@@ -428,13 +544,18 @@ impl TargetGate {
                 }
                 let name = format!("_oxi-redline-verify.{subject}");
                 let records = verifier.lookup_txt(&name).map_err(GateError::Dns)?;
-                if token_matches(&records, &check.nonce_sha256) {
-                    Ok(())
-                } else {
-                    Err(GateError::Ownership(format!(
+                if !token_matches(&records, &check.nonce_sha256) {
+                    return Err(GateError::Ownership(format!(
                         "no TXT record of {name} matches nonce_sha256"
-                    )))
+                    )));
                 }
+                // B3: a later A record must not move the run to another server.
+                if external {
+                    let addresses = verifier.resolve(&subject).map_err(GateError::Dns)?;
+                    self.check_resolved(&addresses)?;
+                    pins.from_dns.insert(subject, addresses);
+                }
+                Ok(())
             }
             OwnershipMethod::WellKnownPinnedIp => {
                 if parse_ip(&subject).is_ok() {
@@ -446,15 +567,16 @@ impl TargetGate {
                 if !self.manifest.allowed_ports.contains(&port) {
                     return Err(GateError::PortNotAllowed(port));
                 }
-                let mut host = subject.clone();
                 let mut path = "/.well-known/oxi-redline-verify.txt".to_owned();
                 let mut port = port;
+                // One resolution for every hop: redirects cannot leave the
+                // host, so the address that is pinned served all of them.
+                let addresses = verifier.resolve(&subject).map_err(GateError::Dns)?;
+                self.check_resolved(&addresses)?;
+                let ip = addresses[0];
                 for _ in 0..=MAX_REDIRECTS {
-                    let addresses = verifier.resolve(&host).map_err(GateError::Dns)?;
-                    self.check_resolved(&addresses)?;
-                    let ip = addresses[0];
                     let reply = verifier
-                        .fetch_https(&host, ip, port, &path)
+                        .fetch_https(&subject, ip, port, &path)
                         .map_err(GateError::Network)?;
                     if reply.body.len() > MAX_PROOF_BODY_BYTES {
                         return Err(GateError::Ownership(
@@ -465,9 +587,8 @@ impl TargetGate {
                         let location = reply.header("location").ok_or_else(|| {
                             GateError::Ownership("redirect without location".to_owned())
                         })?;
-                        let (next_host, next_port, next_path) =
-                            self.redirect_target(&host, port, location)?;
-                        host = next_host;
+                        let (next_port, next_path) =
+                            self.redirect_target(&subject, port, location)?;
                         port = next_port;
                         path = next_path;
                         continue;
@@ -478,16 +599,40 @@ impl TargetGate {
                             reply.status
                         )));
                     }
+                    // B2: a strict 200 with one text/plain content type. A
+                    // soft-404 page (HTML on an unknown path) never passes.
+                    if reply.header_count("content-type") != 1 {
+                        return Err(GateError::Ownership(
+                            "the verification file needs exactly one content-type".to_owned(),
+                        ));
+                    }
+                    let media_type = reply
+                        .header("content-type")
+                        .unwrap_or_default()
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    if media_type != "text/plain" {
+                        return Err(GateError::Ownership(
+                            "the verification file must be served as text/plain".to_owned(),
+                        ));
+                    }
                     let body = String::from_utf8_lossy(&reply.body);
-                    let records: Vec<String> =
+                    let lines: Vec<String> =
                         body.lines().map(|line| line.trim().to_owned()).collect();
-                    return if token_matches(&records, &check.nonce_sha256) {
-                        Ok(())
-                    } else {
-                        Err(GateError::Ownership(
+                    if !token_matches(&lines, &check.nonce_sha256) {
+                        return Err(GateError::Ownership(
                             "the verification file does not match nonce_sha256".to_owned(),
-                        ))
-                    };
+                        ));
+                    }
+                    // B3: pin the address the proof was verified against.
+                    let entry = pins.from_file.entry(subject.clone()).or_default();
+                    if !entry.contains(&ip) {
+                        entry.push(ip);
+                    }
+                    return Ok(());
                 }
                 Err(GateError::Ownership("too many redirects".to_owned()))
             }
@@ -504,10 +649,10 @@ impl TargetGate {
 
     fn redirect_target(
         &self,
-        current_host: &str,
+        subject: &str,
         current_port: u16,
         location: &str,
-    ) -> Result<(String, u16, String), GateError> {
+    ) -> Result<(u16, String), GateError> {
         let location = location.trim();
         let (host, port, path) = if let Some(rest) = location.strip_prefix("https://") {
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -525,21 +670,23 @@ impl TargetGate {
             };
             (host, port, format!("/{path}"))
         } else if location.starts_with('/') {
-            (
-                current_host.to_ascii_lowercase(),
-                current_port,
-                location.to_owned(),
-            )
+            (subject.to_owned(), current_port, location.to_owned())
         } else {
             return Err(GateError::Ownership(
                 "a redirect must stay on https".to_owned(),
             ));
         };
+        // B2: a redirect never proves another host. An open redirect on an
+        // allowed host must not make an attacker's file verify the subject.
+        if host != subject {
+            return Err(GateError::Ownership(
+                "a redirect must stay on the verification host".to_owned(),
+            ));
+        }
         if !self.manifest.allowed_ports.contains(&port) {
             return Err(GateError::PortNotAllowed(port));
         }
-        self.check_host_port(&host, port)?;
-        Ok((host, port, path))
+        Ok((port, path))
     }
 }
 
@@ -558,51 +705,246 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Checks whether a TXT record or verification file carries the nonce whose
-/// hash is `nonce_sha256`.
-pub fn token_matches(records: &[String], nonce_sha256: &str) -> bool {
-    for record in records {
-        let trimmed = record.trim();
-        let mut candidates: Vec<&str> = Vec::new();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed);
-        }
-        for token in trimmed.split_whitespace() {
-            candidates.push(token);
-            if let Some((_, value)) = token.split_once('=') {
-                candidates.push(value);
+/// Decodes a request path (path and optional query of an origin-form or
+/// absolute-form target) into its canonical origin form. Fail-closed (B6):
+/// every spelling that some server, somewhere, could decode back into an
+/// excluded path is rejected instead of compared: fragments, dot segments,
+/// empty segments, matrix-parameter separators, backslashes, percent-encoded
+/// separators and percent-encoded unreserved characters.
+pub fn canonical_path(path: &str) -> Result<String, String> {
+    if !path.starts_with('/') {
+        return Err("the path must start with /".to_owned());
+    }
+    if path.contains('#') {
+        return Err("a fragment is not part of a request target".to_owned());
+    }
+    let raw = path.split('?').next().unwrap_or_default();
+    if raw.len() > 2048 {
+        return Err("the path is too long".to_owned());
+    }
+    if !raw.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err("control or non-ASCII bytes in the path".to_owned());
+    }
+    if raw.contains('\\') {
+        return Err("a backslash is not allowed in a path".to_owned());
+    }
+    let mut decoded = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = raw
+                .get(index + 1..index + 3)
+                .ok_or_else(|| "a percent-escape is truncated".to_owned())?;
+            let value = u8::from_str_radix(hex, 16)
+                .map_err(|_| "a percent-escape is not hexadecimal".to_owned())?;
+            if value.is_ascii_alphanumeric() || matches!(value, b'-' | b'.' | b'_' | b'~') {
+                return Err("percent-encoded unreserved characters are not canonical".to_owned());
             }
-        }
-        for candidate in candidates {
-            if !candidate.is_empty() && sha256_hex(candidate.as_bytes()) == nonce_sha256 {
-                return true;
+            if matches!(value, b'/' | b'?' | b'#' | b'%' | b'\\') {
+                return Err("percent-encoded separators are not canonical".to_owned());
             }
+            decoded.push(value);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
         }
     }
-    false
+    let decoded = String::from_utf8(decoded)
+        .map_err(|_| "the percent-escaped path is not valid UTF-8".to_owned())?;
+    if decoded
+        .bytes()
+        .any(|byte| byte < 0x21 && byte.is_ascii() || byte == 0x7f)
+    {
+        return Err("the decoded path contains a space or control byte".to_owned());
+    }
+    if decoded.contains("//") {
+        return Err("empty path segments are not canonical".to_owned());
+    }
+    for segment in decoded.split('/').skip(1) {
+        if segment == "." || segment == ".." {
+            return Err("dot segments are not canonical".to_owned());
+        }
+        if segment.contains(';') {
+            return Err("matrix parameters are not canonical".to_owned());
+        }
+    }
+    Ok(decoded)
 }
 
-/// Interface addresses of the runner. A lab CIDR that covers the runner's own
-/// network must not reach the runner.
-pub fn runner_addresses() -> Vec<IpAddr> {
+/// The canonical, lowercase form of one `excluded_paths` entry. A query is
+/// dropped and a trailing slash removed, so the entry excludes at least what it
+/// names. An entry that has no canonical form refuses the whole manifest: it
+/// could never match and would silently exclude nothing.
+fn canonical_excluded(entry: &str) -> Result<String, GateError> {
+    let path = entry.split(['?', '#']).next().unwrap_or_default();
+    let decoded = canonical_path(path).map_err(|reason| {
+        GateError::Contract(format!("excluded path {entry} is not canonical: {reason}"))
+    })?;
+    let trimmed = decoded.trim_end_matches('/');
+    Ok(if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_lowercase()
+    })
+}
+
+#[derive(Default)]
+struct Pins {
+    from_file: BTreeMap<String, Vec<IpAddr>>,
+    from_dns: BTreeMap<String, Vec<IpAddr>>,
+}
+
+/// Verifier of the periodic re-check: a pinned host is asked at the address the
+/// run already uses, not at whatever DNS answers now.
+pub struct PinnedVerifier<'a> {
+    pub inner: &'a mut dyn OwnershipVerifier,
+    pub pins: &'a VerifiedOwnership,
+}
+
+impl OwnershipVerifier for PinnedVerifier<'_> {
+    fn resolve(&mut self, host: &str) -> Result<Vec<IpAddr>, String> {
+        match self.pins.pinned_addresses(host) {
+            Some(addresses) => Ok(addresses.to_vec()),
+            None => self.inner.resolve(host),
+        }
+    }
+
+    fn lookup_txt(&mut self, name: &str) -> Result<Vec<String>, String> {
+        self.inner.lookup_txt(name)
+    }
+
+    fn fetch_https(
+        &mut self,
+        host: &str,
+        ip: IpAddr,
+        port: u16,
+        path: &str,
+    ) -> Result<HttpsReply, String> {
+        self.inner.fetch_https(host, ip, port, path)
+    }
+}
+
+/// Result of a successful ownership verification (B3): the addresses every
+/// proven host was verified at. Connections use exactly these addresses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifiedOwnership {
+    pinned: BTreeMap<String, Vec<IpAddr>>,
+}
+
+impl VerifiedOwnership {
+    /// Verified addresses of `host`. `None` on a lab contour without a
+    /// verification file: the CIDR allowlist limits the resolver there.
+    pub fn pinned_addresses(&self, host: &str) -> Option<&[IpAddr]> {
+        self.pinned
+            .get(&host.to_ascii_lowercase())
+            .map(Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pinned.is_empty()
+    }
+
+    pub fn into_map(self) -> BTreeMap<String, Vec<IpAddr>> {
+        self.pinned
+    }
+}
+
+/// Prefix of a verification line: `oxi-redline-verify=<nonce>`.
+const TOKEN_PREFIX: &str = "oxi-redline-verify=";
+/// Accepted nonce length: long enough to be unguessable, bounded so the check
+/// stays cheap (B2).
+const NONCE_MIN: usize = 16;
+const NONCE_MAX: usize = 256;
+
+/// A strict `oxi-redline-verify=<nonce>` line. Whitespace around the whole
+/// line is tolerated; nothing inside it is. The nonce must be long enough to
+/// be unguessable and use a plain alphabet, so an HTML page, a padding line or
+/// a made-up token never matches (B2).
+fn nonce_of_line(line: &str) -> Option<&str> {
+    let nonce = line.strip_prefix(TOKEN_PREFIX)?;
+    let shaped = (NONCE_MIN..=NONCE_MAX).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    shaped.then_some(nonce)
+}
+
+/// Checks verification lines against `nonce_sha256`. Every non-empty line must
+/// be a strict token line; any other content makes the whole answer fail.
+pub fn token_matches(records: &[String], nonce_sha256: &str) -> bool {
+    let mut matched = false;
+    for record in records {
+        let trimmed = record.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let nonce = match nonce_of_line(trimmed) {
+            Some(nonce) => nonce,
+            None => return false,
+        };
+        if sha256_hex(nonce.as_bytes()) == nonce_sha256 {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Normalizes an interface address: an IPv4-mapped IPv6 address is reported as
+/// the IPv4 address it embeds (B7).
+pub fn normalize_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Interface addresses of the runner (B7): every address of every interface,
+/// both families, normalized, plus the default-route probes. A lab CIDR that
+/// covers the runner's own network — including secondary interfaces such as
+/// `docker0` — must never reach the runner itself.
+pub fn runner_addresses() -> Result<Vec<IpAddr>, String> {
     let mut addresses = BTreeSet::new();
     for probe in ["192.0.2.1:9", "2001:db8::1:9"] {
-        if let Ok(socket) = UdpSocket::bind(unspecified_for(probe))
+        if let Ok(target) = probe.parse::<SocketAddr>()
+            && let Ok(socket) = UdpSocket::bind(unspecified_for(target))
             && socket.connect(probe).is_ok()
             && let Ok(local) = socket.local_addr()
             && !local.ip().is_unspecified()
         {
-            addresses.insert(local.ip());
+            addresses.insert(normalize_ip(local.ip()));
         }
     }
-    addresses.into_iter().collect()
+    #[cfg(unix)]
+    {
+        let interfaces = nix::ifaddrs::getifaddrs()
+            .map_err(|error| format!("cannot list the runner's interfaces: {error}"))?;
+        for interface in interfaces {
+            let Some(address) = interface.address.as_ref() else {
+                continue;
+            };
+            let ip = if let Some(v4) = address.as_sockaddr_in() {
+                IpAddr::V4(v4.ip())
+            } else if let Some(v6) = address.as_sockaddr_in6() {
+                normalize_ip(IpAddr::V6(v6.ip()))
+            } else {
+                continue;
+            };
+            addresses.insert(ip);
+        }
+    }
+    Ok(addresses.into_iter().collect())
 }
 
-fn unspecified_for(probe: &str) -> &'static str {
-    if probe.contains(':') {
-        "[::]:0"
-    } else {
+fn unspecified_for(target: SocketAddr) -> &'static str {
+    if target.is_ipv4() {
         "0.0.0.0:0"
+    } else {
+        "[::]:0"
     }
 }
 
@@ -954,7 +1296,7 @@ fn parse_http_reply(raw: &[u8], max_body: usize) -> Result<HttpsReply, String> {
     })
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     let mut offset = 0;
     loop {
@@ -1232,7 +1574,11 @@ mod tests {
             gate.check_host_port("site.cloudfront.net", 443),
             Err(GateError::SharedHostingBlocked(_))
         ));
-        let proof = check_json("well-known-pinned-ip", "site.cloudfront.net", "nonce-1");
+        let proof = check_json(
+            "well-known-pinned-ip",
+            "site.cloudfront.net",
+            "nonce-one-0123456789",
+        );
         let manifest = make_manifest(
             "external-owned",
             "L2",
@@ -1248,7 +1594,7 @@ mod tests {
 
     #[test]
     fn dns_txt_ownership_matches_the_nonce_and_ttl() {
-        let proof = check_json("dns-txt", "shop.example.com", "nonce-abc");
+        let proof = check_json("dns-txt", "shop.example.com", "nonce-abc-0123456789");
         let manifest = make_manifest(
             "external-owned",
             "L1",
@@ -1262,9 +1608,17 @@ mod tests {
         let mut verifier = FakeVerifier::default();
         verifier.txt.insert(
             "_oxi-redline-verify.shop.example.com".to_owned(),
-            vec!["oxi-redline-verify=nonce-abc".to_owned()],
+            vec!["oxi-redline-verify=nonce-abc-0123456789".to_owned()],
         );
-        assert!(gate.verify_ownership(&mut verifier, NOW).is_ok());
+        verifier
+            .resolve
+            .insert("shop.example.com".to_owned(), vec![global_ip(5)]);
+        let verdict = gate.verify_ownership_pinned(&mut verifier, NOW).unwrap();
+        // B3: a TXT proof pins the addresses seen at verification time.
+        assert_eq!(
+            verdict.pinned_addresses("shop.example.com"),
+            Some(&[global_ip(5)][..])
+        );
 
         let mut wrong = FakeVerifier::default();
         wrong.txt.insert(
@@ -1288,7 +1642,11 @@ mod tests {
 
     #[test]
     fn well_known_proof_is_fetched_from_a_pinned_allowed_ip() {
-        let proof = check_json("well-known-pinned-ip", "shop.example.com", "nonce-xyz");
+        let proof = check_json(
+            "well-known-pinned-ip",
+            "shop.example.com",
+            "nonce-xyz-0123456789",
+        );
         let manifest = make_manifest(
             "external-owned",
             "L2",
@@ -1310,8 +1668,8 @@ mod tests {
             ),
             HttpsReply {
                 status: 200,
-                headers: Vec::new(),
-                body: b"oxi-redline-verify=nonce-xyz\n".to_vec(),
+                headers: text_plain(),
+                body: b"oxi-redline-verify=nonce-xyz-0123456789\n".to_vec(),
             },
         );
         assert!(gate.verify_ownership(&mut verifier, NOW).is_ok());
@@ -1329,8 +1687,8 @@ mod tests {
             ),
             HttpsReply {
                 status: 200,
-                headers: Vec::new(),
-                body: b"oxi-redline-verify=nonce-xyz".to_vec(),
+                headers: text_plain(),
+                body: b"oxi-redline-verify=nonce-xyz-0123456789".to_vec(),
             },
         );
         assert!(gate.verify_ownership(&mut rebinding, NOW).is_err());
@@ -1338,7 +1696,11 @@ mod tests {
 
     #[test]
     fn redirects_are_checked_again_against_the_manifest() {
-        let proof = check_json("well-known-pinned-ip", "shop.example.com", "nonce-xyz");
+        let proof = check_json(
+            "well-known-pinned-ip",
+            "shop.example.com",
+            "nonce-xyz-0123456789",
+        );
         let manifest = make_manifest(
             "external-owned",
             "L2",
@@ -1385,8 +1747,8 @@ mod tests {
             ("shop.example.com".to_owned(), "/final.txt".to_owned()),
             HttpsReply {
                 status: 200,
-                headers: Vec::new(),
-                body: b"oxi-redline-verify=nonce-xyz".to_vec(),
+                headers: text_plain(),
+                body: b"oxi-redline-verify=nonce-xyz-0123456789".to_vec(),
             },
         );
         assert!(gate.verify_ownership(&mut verifier, NOW).is_ok());
@@ -1394,7 +1756,7 @@ mod tests {
 
     #[test]
     fn active_external_checks_need_a_pinned_ip_proof() {
-        let proof = check_json("dns-txt", "shop.example.com", "nonce-abc");
+        let proof = check_json("dns-txt", "shop.example.com", "nonce-abc-0123456789");
         let manifest = make_manifest(
             "external-owned",
             "L2",
@@ -1408,7 +1770,7 @@ mod tests {
         let mut verifier = FakeVerifier::default();
         verifier.txt.insert(
             "_oxi-redline-verify.shop.example.com".to_owned(),
-            vec!["oxi-redline-verify=nonce-abc".to_owned()],
+            vec!["oxi-redline-verify=nonce-abc-0123456789".to_owned()],
         );
         assert!(gate.verify_ownership(&mut verifier, NOW).is_err());
     }
@@ -1439,16 +1801,314 @@ mod tests {
         assert!(parse_txt_response(&answer, 0x9999).is_err());
     }
 
+    fn text_plain() -> Vec<(String, String)> {
+        vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        )]
+    }
+
+    fn page(status: u16, headers: Vec<(String, String)>, body: &str) -> HttpsReply {
+        HttpsReply {
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    const WELL_KNOWN: &str = "/.well-known/oxi-redline-verify.txt";
+
+    /// A verifier that serves `reply` for every listed host at one address.
+    fn serving(replies: &[(&str, HttpsReply)]) -> FakeVerifier {
+        let mut verifier = FakeVerifier::default();
+        for (host, reply) in replies {
+            verifier
+                .resolve
+                .insert((*host).to_owned(), vec![global_ip(5)]);
+            verifier
+                .https
+                .insert(((*host).to_owned(), WELL_KNOWN.to_owned()), reply.clone());
+        }
+        verifier
+    }
+
+    fn external_l2(hosts: &str, checks: &str) -> TargetGate {
+        TargetGate::new(make_manifest(
+            "external-owned",
+            "L2",
+            "dast-mitm",
+            hosts,
+            &format!(r#"["{}"]"#, global_cidr()),
+            "[443]",
+            checks,
+        ))
+        .unwrap()
+    }
+
+    const NONCE: &str = "nonce-one-0123456789";
+
+    fn token_line() -> String {
+        format!("oxi-redline-verify={NONCE}\n")
+    }
+
+    /// B1: a proof for one host opens no other host of the manifest.
     #[test]
-    fn nonce_tokens_accept_the_documented_form() {
-        let hash = sha256_hex(b"nonce-1");
-        assert!(token_matches(
-            &["oxi-redline-verify=nonce-1".to_string()],
-            &hash
+    fn every_external_host_needs_a_proof_of_its_own() {
+        let proof = check_json("well-known-pinned-ip", "mine.example.com", NONCE);
+        let gate = external_l2(r#"["mine.example.com","victim.example.net"]"#, &proof);
+        let mut verifier = serving(&[("mine.example.com", page(200, text_plain(), &token_line()))]);
+        let error = gate.verify_ownership(&mut verifier, NOW).unwrap_err();
+        assert!(error.to_string().contains("victim.example.net"), "{error}");
+        assert!(gate.check_host_port("mine.example.com", 443).is_ok());
+        assert!(matches!(
+            gate.check_host_port("victim.example.net", 443),
+            Err(GateError::Ownership(_))
         ));
-        assert!(token_matches(&["nonce-1".to_owned()], &hash));
-        assert!(token_matches(&["prefix nonce-1 suffix".to_string()], &hash));
-        assert!(!token_matches(&["nonce-2".to_owned()], &hash));
+    }
+
+    /// B1: a wildcard entry matches a name, it does not prove it.
+    #[test]
+    fn a_wildcard_entry_opens_only_proven_names() {
+        let proof = check_json("well-known-pinned-ip", "v1.api.example.com", NONCE);
+        let gate = external_l2(r#"["*.api.example.com"]"#, &proof);
+        assert!(gate.check_host_port("v1.api.example.com", 443).is_ok());
+        assert!(matches!(
+            gate.check_host_port("v2.api.example.com", 443),
+            Err(GateError::Ownership(_))
+        ));
+        let wildcard = check_json("well-known-pinned-ip", "*.api.example.com", NONCE);
+        let gate = external_l2(r#"["*.api.example.com"]"#, &wildcard);
+        assert!(
+            gate.verify_ownership(&mut FakeVerifier::default(), NOW)
+                .is_err()
+        );
+    }
+
+    /// B2: a soft-404 page, another status, type or content never proves.
+    #[test]
+    fn only_an_exact_plain_text_file_proves_ownership() {
+        let host = "victim.example.com";
+        let gate = external_l2(
+            r#"["victim.example.com"]"#,
+            &check_json("well-known-pinned-ip", host, NONCE),
+        );
+        let verify = |reply: HttpsReply| gate.verify_ownership(&mut serving(&[(host, reply)]), NOW);
+        verify(page(200, text_plain(), &token_line())).unwrap();
+        let html = vec![("content-type".to_owned(), "text/html".to_owned())];
+        let twice = [text_plain(), html.clone()].concat();
+        for (name, reply) in [
+            ("html type", page(200, html, &token_line())),
+            ("no type", page(200, Vec::new(), &token_line())),
+            ("two types", page(200, twice, &token_line())),
+            ("404", page(404, text_plain(), &token_line())),
+            ("201", page(201, text_plain(), &token_line())),
+            (
+                "token inside a page",
+                page(
+                    200,
+                    text_plain(),
+                    &format!("<html>\n{}</html>", token_line()),
+                ),
+            ),
+            ("bare nonce", page(200, text_plain(), NONCE)),
+            (
+                "padded line",
+                page(200, text_plain(), &format!("x {}", token_line())),
+            ),
+        ] {
+            assert!(verify(reply).is_err(), "{name}");
+        }
+        // The reviewed bypass: the hash of a word that every HTML page has.
+        let gate = external_l2(
+            r#"["victim.example.com"]"#,
+            &check_json("well-known-pinned-ip", host, "<html>"),
+        );
+        let soft = page(200, text_plain(), "<!doctype html>\n<html>\n</html>\n");
+        assert!(
+            gate.verify_ownership(&mut serving(&[(host, soft)]), NOW)
+                .is_err()
+        );
+    }
+
+    /// B2: an open redirect on the subject must not let another host prove it.
+    #[test]
+    fn a_redirect_to_another_allowed_host_proves_nothing() {
+        let checks = format!(
+            "[{},{}]",
+            check_json("well-known-pinned-ip", "victim.example.net", NONCE)
+                .trim_matches(['[', ']']),
+            check_json("well-known-pinned-ip", "mine.example.com", NONCE).trim_matches(['[', ']'])
+        );
+        let gate = external_l2(r#"["victim.example.net","mine.example.com"]"#, &checks);
+        let redirect = page(
+            302,
+            vec![(
+                "location".to_owned(),
+                format!("https://mine.example.com{WELL_KNOWN}"),
+            )],
+            "",
+        );
+        let mut verifier = serving(&[
+            ("victim.example.net", redirect),
+            ("mine.example.com", page(200, text_plain(), &token_line())),
+        ]);
+        let error = gate.verify_ownership(&mut verifier, NOW).unwrap_err();
+        assert!(error.to_string().contains("redirect"), "{error}");
+    }
+
+    /// B3: the periodic re-check asks the pinned address, not a new DNS answer.
+    #[test]
+    fn the_recheck_uses_the_pinned_address() {
+        let host = "shop.example.com";
+        let gate = external_l2(
+            r#"["shop.example.com"]"#,
+            &check_json("well-known-pinned-ip", host, NONCE),
+        );
+        let reply = page(200, text_plain(), &token_line());
+        let pins = gate
+            .verify_ownership_pinned(&mut serving(&[(host, reply.clone())]), NOW)
+            .unwrap();
+        let mut moved = serving(&[(host, reply)]);
+        moved.resolve.insert(host.to_owned(), vec![global_ip(99)]);
+        let mut verifier = PinnedVerifier {
+            inner: &mut moved,
+            pins: &pins,
+        };
+        assert_eq!(verifier.resolve(host).unwrap(), vec![global_ip(5)]);
+    }
+
+    /// B4: nothing runs before the window or from its end on.
+    #[test]
+    fn the_run_window_is_enforced() {
+        let gate = external_l2(r#"["shop.example.com"]"#, "[]");
+        let at = |text: &str| parse_utc(text).unwrap();
+        assert!(gate.check_window(at("2026-01-15T09:59:59Z")).is_err());
+        assert!(gate.check_window(at("2026-01-15T10:00:00Z")).is_ok());
+        assert!(gate.check_window(at("2026-01-15T11:59:59Z")).is_ok());
+        assert!(gate.check_window(at("2026-01-15T12:00:00Z")).is_err());
+        assert_eq!(
+            gate.stop_deadline(),
+            Some((at("2026-01-15T12:00:00Z").seconds, "run window ended"))
+        );
+    }
+
+    fn lab_gate(excluded: &[&str]) -> Result<TargetGate, GateError> {
+        let mut manifest = make_manifest(
+            "local-lab",
+            "L1",
+            "dast-passthrough",
+            r#"["lab-web"]"#,
+            r#"["10.20.0.0/24"]"#,
+            "[8080]",
+            "[]",
+        );
+        manifest.excluded_paths = excluded.iter().map(|path| (*path).to_owned()).collect();
+        TargetGate::new(manifest)
+    }
+
+    /// B6: no spelling of an excluded path gets through.
+    #[test]
+    fn excluded_paths_cannot_be_respelled() {
+        let gate = lab_gate(&["/admin/delete"]).unwrap();
+        for path in [
+            "/admin/delete",
+            "/admin/delete/",
+            "/ADMIN/Delete",
+            "/admin/delete?x=1",
+            "/admin/%64elete",
+            "/admin/%44elete",
+            "/admin%2Fdelete",
+            "/admin%2fdelete",
+            "/admin%5Cdelete",
+            "/admin\\delete",
+            "/admin%252Fdelete",
+            "//admin/delete",
+            "/admin//delete",
+            "/admin/./delete",
+            "/admin/%2e/delete",
+            "/x/../admin/delete",
+            "/x/%2E%2E/admin/delete",
+            "/admin/delete#x",
+            "/admin/delete;x",
+            "/admin/delete%3Bx",
+            "/admin;v=1/delete",
+            "/admin/delete%00",
+            "/admin/delete%20",
+            "/admin/delete%",
+            "/admin/delete%zz",
+        ] {
+            assert!(gate.check_path(path).is_err(), "{path}");
+        }
+        for path in [
+            "/",
+            "/admin",
+            "/admin/delete-other",
+            "/items?next=%2Fadmin%2Fdelete",
+            "/caf%C3%A9",
+        ] {
+            assert!(gate.check_path(path).is_ok(), "{path}");
+        }
+        let long_query = format!("/search?q={}", "a".repeat(8_000));
+        assert!(gate.check_path(&long_query).is_ok());
+    }
+
+    /// B6: the manifest entries are normalized the same way as requests.
+    #[test]
+    fn excluded_entries_are_normalized() {
+        for (entry, blocked) in [
+            ("/admin/delete/", "/admin/delete"),
+            ("/admin/delete?confirm=1", "/admin/delete"),
+            ("/caf%C3%A9", "/caf%c3%a9"),
+            ("/", "/anything"),
+        ] {
+            let gate = lab_gate(&[entry]).unwrap();
+            assert!(gate.check_path(blocked).is_err(), "{entry} {blocked}");
+        }
+        for entry in ["/admin//delete", "/a/../b", "/admin%2Fdelete"] {
+            assert!(
+                matches!(lab_gate(&[entry]), Err(GateError::Contract(_))),
+                "{entry}"
+            );
+        }
+    }
+
+    /// B7: every interface address of the runner is denied, in IPv4 form too.
+    #[test]
+    fn every_runner_address_is_denied() {
+        let denied = runner_addresses().unwrap();
+        assert!(denied.contains(&parse_ip("127.0.0.1").unwrap()));
+        assert!(
+            !denied
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()))
+        );
+        for interface in nix::ifaddrs::getifaddrs().unwrap() {
+            let Some(v4) = interface
+                .address
+                .as_ref()
+                .and_then(|address| address.as_sockaddr_in())
+            else {
+                continue;
+            };
+            let own = IpAddr::V4(v4.ip());
+            assert!(denied.contains(&own), "{own}");
+            // A lab allowlist that covers the address still does not open it.
+            let cidrs = format!(r#"["{own}/32"]"#);
+            let manifest = make_manifest(
+                "local-lab",
+                "L1",
+                "dast-passthrough",
+                r#"["lab-web"]"#,
+                r#"["10.20.0.0/24"]"#,
+                "[8080]",
+                "[]",
+            );
+            let mut manifest = manifest;
+            manifest.allowed_ip_cidrs = serde_json::from_str(&cidrs).unwrap();
+            if let Ok(gate) = TargetGate::new(manifest) {
+                assert!(gate.check_ip(own).is_err(), "{own}");
+            }
+        }
     }
 
     #[test]

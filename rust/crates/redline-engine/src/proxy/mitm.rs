@@ -24,7 +24,7 @@ use crate::proxy::{
     CONNECT_TIMEOUT, Head, ProxyState, TLS_HANDSHAKE_TIMEOUT, connect_pinned,
     filter_request_headers, validate_request_headers, wait_shutdown,
 };
-use crate::scope_gate::parse_host_header;
+use crate::scope_gate::{now_instant, parse_host_header};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxBody = CombinatorsBoxBody<Bytes, BoxError>;
@@ -250,6 +250,9 @@ async fn forward_request(
     if method == Method::CONNECT {
         return Err(RequestError::new(403, "CONNECT inside a tunnel is refused"));
     }
+    if let Err(error) = state.gate.check_window(now_instant()) {
+        return Err(RequestError::new(403, error.to_string()));
+    }
     check_request_authority(&request, tunnel, is_h2, &path)?;
     if let Err(error) = state.gate.check_method(method.as_str()) {
         return Err(RequestError::new(403, error.to_string()));
@@ -380,6 +383,13 @@ async fn forward_request(
         }
     });
 
+    // HTTP/2 carries the scheme and authority in pseudo-headers. An HTTP/1.1
+    // origin server expects the origin form; many answer 404 to the absolute one.
+    if !upstream_h2 {
+        *upstream_request.uri_mut() = path
+            .parse()
+            .map_err(|_| RequestError::new(400, "invalid request target"))?;
+    }
     let response = tokio::time::timeout(Duration::from_secs(60), sender.send(upstream_request))
         .await
         .map_err(|_| RequestError::new(502, "upstream request timed out"))?

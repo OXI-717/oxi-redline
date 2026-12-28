@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::control::send_kill;
 use super::{HostResolver, ProxyConfig, ServerOptions, StaticResolver, start_proxy};
+use crate::scope_gate::{HttpsReply, OwnershipVerifier};
+use crate::test_support::utc;
 use redline_core::contracts::{Contract, TargetManifest};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -82,9 +84,11 @@ fn manifest_ports(
             "approved_at": "2026-01-15T09:00:00Z",
             "checks": []
           }},
-          "window_utc": {{ "start": "2026-01-15T10:00:00Z", "end": "2026-01-15T12:00:00Z" }},
+          "window_utc": {{ "start": "{start}", "end": "{end}" }},
           "emergency_contact": {{ "role": "on-call", "channel": "email", "address": "oncall@example.com" }}
-        }}"#
+        }}"#,
+        start = utc(-60),
+        end = utc(3_600),
     );
     TargetManifest::from_json(&text).unwrap()
 }
@@ -103,6 +107,7 @@ fn options(
         upstream_roots: roots,
         skip_ownership_verification: true,
         skip_periodic_recheck: true,
+        verifier: None,
     }
 }
 
@@ -222,6 +227,10 @@ fn new_root() -> (CertificateParams, KeyPair, CertificateDer<'static>) {
 }
 
 async fn tls_http_stand(host: &str) -> TlsStand {
+    tls_http_stand_alpn(host, &[b"h2", b"http/1.1"]).await
+}
+
+async fn tls_http_stand_alpn(host: &str, alpn: &[&[u8]]) -> TlsStand {
     let (root_params, root_key, root) = new_root();
     let (leaf_der, leaf_key) = issue_leaf(host, &root_params, &root_key);
     let mut server_config = ServerConfig::builder_with_provider(crate::tls::provider())
@@ -230,7 +239,7 @@ async fn tls_http_stand(host: &str) -> TlsStand {
         .with_no_client_auth()
         .with_single_cert(vec![leaf_der, root.clone()], leaf_key)
         .unwrap();
-    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    server_config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -257,7 +266,13 @@ async fn tls_http_stand(host: &str) -> TlsStand {
                         .and_then(|value| value.to_str().ok())
                         .unwrap_or("")
                         .to_owned();
-                    let body = format!("path={} host={} run={}", request.uri().path(), host, run);
+                    let body = format!(
+                        "path={} host={} run={} target={};",
+                        request.uri().path(),
+                        host,
+                        run,
+                        request.uri()
+                    );
                     Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(body))))
                 });
                 let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -571,6 +586,7 @@ async fn dast_mitm_intercepts_http1_and_h2_with_strict_checks() {
     let response = read_response(&mut stream).await;
     assert!(response.contains("200 OK"), "{response}");
     assert!(response.contains("run=run_00000006"), "{response}");
+
     assert!(
         response.contains(&format!("host=lab-web:{}", stand.address.port())),
         "{response}"
@@ -1012,4 +1028,459 @@ fn smuggling_and_upgrade_headers_are_refused() {
             "{headers:?} h2={h2}"
         );
     }
+}
+
+/// An upstream that records every byte and answers each request head with
+/// `reply`.
+async fn recording_stand(reply: &'static [u8]) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    recording_stand_at("127.0.0.1:0", reply).await
+}
+
+async fn recording_stand_at(
+    address: &str,
+    reply: &'static [u8],
+) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind(address).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let mut answered = false;
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&buffer[..read]);
+                    received.extend_from_slice(&buffer[..read]);
+                    let chunked = String::from_utf8_lossy(&received)
+                        .to_ascii_lowercase()
+                        .contains("transfer-encoding: chunked");
+                    let complete = if chunked {
+                        received.ends_with(b"0\r\n\r\n")
+                    } else {
+                        received.windows(4).any(|window| window == b"\r\n\r\n")
+                    };
+                    if complete && !answered {
+                        answered = true;
+                        let _ = stream.write_all(reply).await;
+                        // Ends a response that has no declared length.
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+    (address, seen)
+}
+
+fn text(bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned()
+}
+
+async fn read_all(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .expect("the proxy must close the connection")
+        .unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+async fn lab_proxy(port: u16, methods: &[&str]) -> super::RunningProxy {
+    start_proxy(
+        config(
+            manifest("dast-passthrough", "lab-web", port, 100, methods),
+            "run_00000020",
+            None,
+        ),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            Vec::new(),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+/// Sends raw bytes and returns the whole answer.
+async fn exchange(proxy: SocketAddr, request: &str) -> String {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    read_all(&mut client).await
+}
+
+const OK_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+/// B5: a second request on the same connection never reaches the upstream.
+#[tokio::test]
+async fn a_second_request_on_the_connection_is_never_forwarded() {
+    let (upstream, seen) = recording_stand(OK_REPLY).await;
+    let port = upstream.port();
+    let proxy = lab_proxy(port, &["GET", "POST"]).await;
+    let first = format!("GET http://lab-web:{port}/ok HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n");
+    let second = "DELETE /admin/delete HTTP/1.1\r\nHost: other.example.org\r\n\r\n";
+
+    // Pipelined in the same packet.
+    let answer = exchange(proxy.listen, &format!("{first}{second}")).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("ok"), "{answer}");
+    assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{answer}");
+
+    // Sent after the first answer.
+    let mut client = TcpStream::connect(proxy.listen).await.unwrap();
+    client.write_all(first.as_bytes()).await.unwrap();
+    let mut head = [0u8; 512];
+    assert!(client.read(&mut head).await.unwrap() > 0);
+    let _ = client.write_all(second.as_bytes()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Behind a request body.
+    let posted = format!(
+        "POST http://lab-web:{port}/in HTTP/1.1\r\nHost: lab-web:{port}\r\nContent-Length: 3\r\n\r\nabc{second}"
+    );
+    let answer = exchange(proxy.listen, &posted).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    let upstream = text(&seen);
+    assert!(upstream.contains("GET /ok HTTP/1.1"), "{upstream}");
+    assert!(upstream.contains("abc"), "{upstream}");
+    assert!(!upstream.contains("DELETE"), "{upstream}");
+    assert!(!upstream.contains("other.example.org"), "{upstream}");
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+#[tokio::test]
+async fn chunked_bodies_and_unsized_responses_arrive_whole() {
+    let (upstream, seen) = recording_stand(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+    )
+    .await;
+    let port = upstream.port();
+    let proxy = lab_proxy(port, &["GET", "POST"]).await;
+    let request = format!(
+        "POST http://lab-web:{port}/in HTTP/1.1\r\nHost: lab-web:{port}\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    );
+    let answer = exchange(proxy.listen, &request).await;
+    assert!(answer.contains("hello"), "{answer}");
+    assert!(answer.contains(" world"), "{answer}");
+    assert!(answer.ends_with("0\r\n\r\n"), "{answer}");
+    assert!(
+        text(&seen).contains("3\r\nabc\r\n0\r\n\r\n"),
+        "{}",
+        text(&seen)
+    );
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+
+    let (upstream, _) = recording_stand(b"HTTP/1.0 200 OK\r\n\r\nuntil the close").await;
+    let port = upstream.port();
+    let proxy = lab_proxy(port, &["GET"]).await;
+    let request = format!("GET http://lab-web:{port}/ HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n");
+    let answer = exchange(proxy.listen, &request).await;
+    assert!(answer.contains("until the close"), "{answer}");
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+/// B6 through the proxy: a respelled excluded path never leaves it.
+#[tokio::test]
+async fn respelled_excluded_paths_are_stopped_at_the_proxy() {
+    let (upstream, seen) = recording_stand(OK_REPLY).await;
+    let port = upstream.port();
+    let proxy = lab_proxy(port, &["GET"]).await;
+    for path in [
+        "/admin/%64elete",
+        "/admin%2Fdelete",
+        "//admin/delete",
+        "/x/../admin/delete",
+        "/admin/delete#x",
+        "/admin/delete;x",
+        "/Admin/Delete?x=1",
+    ] {
+        let request =
+            format!("GET http://lab-web:{port}{path} HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n");
+        let answer = exchange(proxy.listen, &request).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{path}: {answer}");
+    }
+    assert_eq!(text(&seen), "");
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+/// B5 on an intercepted keep-alive connection: each request meets the gate.
+#[tokio::test]
+async fn every_request_of_an_intercepted_connection_meets_the_gate() {
+    let stand = tls_http_stand("lab-web").await;
+    let port = stand.address.port();
+    let proxy = start_proxy(
+        config(
+            manifest("dast-mitm", "lab-web", port, 100, &["GET"]),
+            "run_00000021",
+            None,
+        ),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        ),
+    )
+    .await
+    .unwrap();
+    let ca = proxy.ca_cert_der.clone().unwrap();
+    let mut stream = connect_proxy_tls(proxy.listen, "lab-web", port, ca, b"http/1.1")
+        .await
+        .unwrap();
+    for (line, host, expected) in [
+        ("GET /index", "lab-web", "200 OK"),
+        ("GET /admin/delete", "lab-web", "403"),
+        ("DELETE /index", "lab-web", "403"),
+        ("GET /index", "other.example.org", "403"),
+        ("GET /index", "lab-web", "200 OK"),
+    ] {
+        stream
+            .write_all(format!("{line} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.contains(expected), "{line} {host}: {response}");
+    }
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+/// B4: no start outside the window.
+#[tokio::test]
+async fn the_proxy_does_not_start_outside_the_window() {
+    for (start, end, reason) in [(60, 3_600, "not started"), (-3_600, -1, "ended")] {
+        let mut manifest = manifest("dast-passthrough", "lab-web", 8080, 100, &["GET"]);
+        manifest.window_utc.start = utc(start);
+        manifest.window_utc.end = utc(end);
+        let error = start_proxy(
+            config(manifest, "run_00000022", None),
+            options("lab-web", Vec::new(), true, Vec::new()),
+        )
+        .await
+        .err()
+        .expect("must not start");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// Opens a tunnel to a silent upstream and waits until the proxy cuts it.
+async fn tunnel_until_cut(proxy: super::RunningProxy, host: &str, port: u16, reason: &str) {
+    let mut client = TcpStream::connect(proxy.listen).await.unwrap();
+    client
+        .write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = [0u8; 256];
+    let read = client.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..read]).starts_with("HTTP/1.1 200"));
+    let read = tokio::time::timeout(Duration::from_secs(6), client.read(&mut head))
+        .await
+        .expect("the tunnel must be cut");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    let outcome = proxy.wait().await;
+    assert!(outcome.aborted);
+    assert_eq!(outcome.reason, reason);
+}
+
+/// B4: the end of the window cuts open tunnels.
+#[tokio::test]
+async fn the_end_of_the_window_cuts_open_tunnels() {
+    let hold = hold_stand().await;
+    let mut manifest = manifest("dast-passthrough", "lab-web", hold.port(), 100, &["GET"]);
+    manifest.window_utc.end = utc(3);
+    let proxy = start_proxy(
+        config(manifest, "run_00000023", None),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    tunnel_until_cut(proxy, "lab-web", hold.port(), "run window ended").await;
+}
+
+/// Serves the verification file for every name from one address.
+struct FileVerifier {
+    address: IpAddr,
+}
+
+const NONCE: &str = "nonce-proxy-0123456789";
+
+impl OwnershipVerifier for FileVerifier {
+    fn resolve(&mut self, _host: &str) -> Result<Vec<IpAddr>, String> {
+        Ok(vec![self.address])
+    }
+
+    fn lookup_txt(&mut self, _name: &str) -> Result<Vec<String>, String> {
+        Ok(vec![format!("oxi-redline-verify={NONCE}")])
+    }
+
+    fn fetch_https(
+        &mut self,
+        _host: &str,
+        _ip: IpAddr,
+        _port: u16,
+        _path: &str,
+    ) -> Result<HttpsReply, String> {
+        Ok(HttpsReply {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            body: format!("oxi-redline-verify={NONCE}").into_bytes(),
+        })
+    }
+}
+
+fn external_manifest(port: u16, method: &str, proof_ends_in: i64) -> TargetManifest {
+    let mut manifest = manifest("dast-passthrough", "shop.example.com", port, 100, &["GET"]);
+    let text = format!(
+        r#"[{{"method":"{method}","subject":"shop.example.com","nonce_sha256":"{}",
+        "installation_key_id":"install-demo","verified_at":"{}","expires_at":"{}"}}]"#,
+        redline_core::sha256_hex(NONCE.as_bytes()),
+        utc(-60),
+        utc(proof_ends_in),
+    );
+    manifest.contour = redline_core::contracts::Contour::ExternalOwned;
+    manifest.max_level = redline_core::contracts::Level::L1;
+    manifest.allowed_ip_cidrs = Vec::new();
+    manifest.allowed_ports = vec![443, port];
+    manifest.ownership_proof.checks = serde_json::from_str(&text).unwrap();
+    manifest
+}
+
+/// Ownership is proven at `proof_address`; DNS then answers `dns_address`.
+fn proven(proof_address: [u8; 4], dns_address: [u8; 4]) -> ServerOptions {
+    let mut options = options(
+        "shop.example.com",
+        vec![IpAddr::from(dns_address)],
+        true,
+        Vec::new(),
+    );
+    options.skip_ownership_verification = false;
+    options.verifier = Some(Box::new(FileVerifier {
+        address: IpAddr::from(proof_address),
+    }));
+    options
+}
+
+/// B3: after the proof a changed A record moves nothing.
+#[tokio::test]
+async fn connections_go_to_the_proven_address_only() {
+    for method in ["well-known-pinned-ip", "dns-txt"] {
+        let (proven_stand, at_proven) = recording_stand(OK_REPLY).await;
+        let port = proven_stand.port();
+        let (_, at_swapped) = recording_stand_at(&format!("127.0.0.2:{port}"), OK_REPLY).await;
+        let proxy = start_proxy(
+            config(external_manifest(port, method, 3_600), "run_00000024", None),
+            proven([127, 0, 0, 1], [127, 0, 0, 2]),
+        )
+        .await
+        .unwrap();
+        let request = format!(
+            "GET http://shop.example.com:{port}/ HTTP/1.1\r\nHost: shop.example.com:{port}\r\n\r\n"
+        );
+        let answer = exchange(proxy.listen, &request).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{method}: {answer}");
+        assert!(text(&at_proven).contains("GET / HTTP/1.1"), "{method}");
+        assert_eq!(text(&at_swapped), "", "{method}");
+        proxy.stop("test");
+        let _ = proxy.wait().await;
+    }
+}
+
+/// B4: an ownership proof that runs out cuts the run.
+#[tokio::test]
+async fn an_expiring_proof_cuts_open_tunnels() {
+    let hold = hold_stand().await;
+    let proxy = start_proxy(
+        config(
+            external_manifest(hold.port(), "well-known-pinned-ip", 3),
+            "run_00000025",
+            None,
+        ),
+        proven([127, 0, 0, 1], [127, 0, 0, 1]),
+    )
+    .await
+    .unwrap();
+    tunnel_until_cut(
+        proxy,
+        "shop.example.com",
+        hold.port(),
+        "ownership proof expired",
+    )
+    .await;
+}
+
+/// N1: an HTTP/1.1 origin receives the origin form, not the absolute one.
+#[tokio::test]
+async fn an_http1_origin_receives_the_origin_form() {
+    let stand = tls_http_stand_alpn("lab-web", &[b"http/1.1"]).await;
+    let port = stand.address.port();
+    let proxy = start_proxy(
+        config(
+            manifest("dast-mitm", "lab-web", port, 100, &["GET"]),
+            "run_00000026",
+            None,
+        ),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        ),
+    )
+    .await
+    .unwrap();
+    let ca = proxy.ca_cert_der.clone().unwrap();
+    for alpn in [b"http/1.1".as_slice(), b"h2"] {
+        let stream = connect_proxy_tls(proxy.listen, "lab-web", port, ca.clone(), alpn)
+            .await
+            .unwrap();
+        let body = if alpn == b"h2" {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let request = Request::builder()
+                .uri(format!("https://lab-web:{port}/p?q=1"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            let body = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            let mut stream = stream;
+            stream
+                .write_all(
+                    format!("GET /p?q=1 HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            read_response(&mut stream).await
+        };
+        assert!(body.contains("target=/p?q=1;"), "{body}");
+    }
+    proxy.stop("test");
+    let _ = proxy.wait().await;
 }

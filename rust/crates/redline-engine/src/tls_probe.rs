@@ -22,8 +22,10 @@ use rustls::{
 use serde::Serialize;
 use x509_parser::parse_x509_certificate;
 
-use crate::proxy::{HostResolver, SystemResolver, connect_pinned};
-use crate::scope_gate::{GateError, TargetGate, parse_authority};
+use crate::proxy::{HostResolver, PinnedResolver, SystemResolver, connect_pinned};
+use crate::scope_gate::{
+    GateError, NetworkVerifier, OwnershipVerifier, TargetGate, now_instant, parse_authority,
+};
 
 /// Hard upper bound of TCP connections one probe may open.
 pub const CONNECTION_LIMIT: u32 = 4;
@@ -146,12 +148,16 @@ impl ServerCertVerifier for AcceptAnyVerifier {
     }
 }
 
-fn inspect_config() -> Result<ClientConfig, String> {
+/// Accepts any chain: which versions a server speaks does not depend on whether
+/// its certificate is trusted.
+fn inspect_config(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<ClientConfig, String> {
     let verifier = Arc::new(AcceptAnyVerifier {
         provider: crate::tls::provider(),
     });
     let builder = ClientConfig::builder_with_provider(crate::tls::provider())
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(versions)
         .map_err(|error| error.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
@@ -162,6 +168,7 @@ fn verifying_config(
     roots: RootCertStore,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Result<ClientConfig, String> {
+    // The chain verdict, unlike the version probes, does use the trust store.
     ClientConfig::builder_with_provider(crate::tls::provider())
         .with_protocol_versions(versions)
         .map_err(|error| error.to_string())
@@ -169,7 +176,6 @@ fn verifying_config(
 }
 
 struct HandshakeOutput {
-    protocol: Option<String>,
     cipher_suite: Option<String>,
     certificates: Vec<CertificateDer<'static>>,
 }
@@ -188,9 +194,6 @@ async fn handshake(
         .map_err(|_| "TLS handshake timed out".to_owned())?
         .map_err(|error| sanitize_before_hash(&error.to_string()))?;
     let (_, connection) = stream.get_ref();
-    let protocol = connection
-        .protocol_version()
-        .map(|version| format!("{version:?}").replace('_', "."));
     let cipher_suite = connection
         .negotiated_cipher_suite()
         .map(|suite| format!("{:?}", suite.suite()));
@@ -199,7 +202,6 @@ async fn handshake(
         .map(<[CertificateDer<'static>]>::to_vec)
         .unwrap_or_default();
     Ok(HandshakeOutput {
-        protocol,
         cipher_suite,
         certificates,
     })
@@ -218,14 +220,14 @@ fn parse_certificate(der: &CertificateDer<'_>, now_seconds: i64) -> Option<Certi
                 .value
                 .general_names
                 .iter()
-                .map(|name| format!("{name:?}"))
+                .map(|name| sanitize_before_hash(&format!("{name:?}")))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     Some(CertificateInfo {
-        subject: parsed.subject().to_string(),
-        issuer: parsed.issuer().to_string(),
-        serial: parsed.raw_serial_as_string(),
+        subject: sanitize_before_hash(&parsed.subject().to_string()),
+        issuer: sanitize_before_hash(&parsed.issuer().to_string()),
+        serial: sanitize_before_hash(&parsed.raw_serial_as_string()),
         not_before: format_utc(not_before),
         not_after: format_utc(not_after),
         expired: now_seconds > not_after,
@@ -291,7 +293,8 @@ pub async fn probe_tls(
         ip,
         &host,
         port,
-        inspect_config().map_err(GateError::Network)?,
+        inspect_config(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(GateError::Network)?,
     )
     .await
     {
@@ -351,7 +354,7 @@ pub async fn probe_tls(
             ip,
             &host,
             port,
-            verifying_config(options.roots.clone(), versions).map_err(GateError::Network)?,
+            inspect_config(versions).map_err(GateError::Network)?,
         )
         .await
         {
@@ -359,15 +362,7 @@ pub async fn probe_tls(
                 attempt.supported = true;
                 attempt.cipher_suite = output.cipher_suite;
             }
-            Err(error) => {
-                // A rejected chain still proves the protocol version answered.
-                attempt.error = Some(error.clone());
-                if inspect.protocol.as_deref() == Some(name) {
-                    attempt.supported = true;
-                    attempt.cipher_suite = inspect.cipher_suite.clone();
-                    attempt.error = None;
-                }
-            }
+            Err(error) => attempt.error = Some(error),
         }
         report.protocols.push(attempt);
     }
@@ -393,12 +388,37 @@ pub async fn run_cli(
         return Err("port is not listed in the manifest".to_owned());
     }
     let gate = TargetGate::new(manifest).map_err(|error| error.to_string())?;
-    let mut verifier = crate::scope_gate::NetworkVerifier::new();
-    gate.verify_ownership(&mut verifier, crate::scope_gate::now_instant())
+    let mut verifier = NetworkVerifier::new();
+    probe_verified(&gate, &mut verifier, host, port, ProbeOptions::production()).await
+}
+
+/// Probes only inside the run window and with a verified owner, at the
+/// addresses the proof was verified at, and stops when the window or the proof
+/// ends.
+async fn probe_verified(
+    gate: &TargetGate,
+    verifier: &mut dyn OwnershipVerifier,
+    host: &str,
+    port: u16,
+    mut options: ProbeOptions,
+) -> Result<TlsProbeReport, String> {
+    let now = now_instant();
+    gate.check_window(now).map_err(|error| error.to_string())?;
+    let pins = gate
+        .verify_ownership_pinned(verifier, now)
         .map_err(|error| error.to_string())?;
-    probe_tls(&gate, host, port, ProbeOptions::production())
-        .await
-        .map_err(|error| error.to_string())
+    options.resolver = Arc::new(PinnedResolver::for_gate(gate, pins, options.resolver));
+    let (deadline, reason) = gate
+        .stop_deadline()
+        .ok_or_else(|| "invalid window_utc".to_owned())?;
+    let left = u64::try_from(deadline - now_instant().seconds).unwrap_or(0);
+    tokio::time::timeout(
+        Duration::from_secs(left),
+        probe_tls(gate, host, port, options),
+    )
+    .await
+    .map_err(|_| reason.to_owned())?
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -406,6 +426,7 @@ mod tests {
     use super::*;
     use crate::proxy::StaticResolver;
     use crate::scope_gate::TargetGate;
+    use crate::test_support::utc;
     use rcgen::{CertificateParams, KeyPair};
     use std::collections::HashMap;
     use std::net::SocketAddr;
@@ -571,12 +592,125 @@ mod tests {
         assert!(certificate.days_remaining < 0);
         assert!(!report.chain_valid);
         assert!(report.verification_error.is_some());
-        assert!(
-            report
-                .protocols
-                .iter()
-                .any(|attempt| attempt.version == "TLSv1.3" && attempt.supported)
+        // Which versions answer does not depend on trust in the certificate.
+        for version in ["TLSv1.3", "TLSv1.2"] {
+            assert!(
+                report
+                    .protocols
+                    .iter()
+                    .any(|attempt| attempt.version == version && attempt.supported),
+                "{version}: {:?}",
+                report.protocols
+            );
+        }
+    }
+
+    /// B11: names from a foreign certificate are sanitized before they leave.
+    #[test]
+    fn certificate_names_are_sanitized() {
+        let token = ["ghp_", &"a1B2".repeat(9)].concat();
+        let userinfo = ["https://user:", "pa55word", "@example.com/"].concat();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, token.clone());
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "owner@example.com");
+        params.subject_alt_names = vec![rcgen::SanType::URI(userinfo.try_into().unwrap())];
+        let der = params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .clone();
+        let info = parse_certificate(&der, 0).unwrap();
+        let printed = serde_json::to_string(&info).unwrap();
+        for secret in [token.as_str(), "pa55word", "owner@example.com"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(printed.contains("[REDACTED:"), "{printed}");
+    }
+
+    struct TxtVerifier {
+        address: IpAddr,
+    }
+
+    impl OwnershipVerifier for TxtVerifier {
+        fn resolve(&mut self, _host: &str) -> Result<Vec<IpAddr>, String> {
+            Ok(vec![self.address])
+        }
+
+        fn lookup_txt(&mut self, _name: &str) -> Result<Vec<String>, String> {
+            Ok(vec!["oxi-redline-verify=nonce-probe-0123456789".to_owned()])
+        }
+
+        fn fetch_https(
+            &mut self,
+            _host: &str,
+            _ip: IpAddr,
+            _port: u16,
+            _path: &str,
+        ) -> Result<crate::scope_gate::HttpsReply, String> {
+            Err("no file".to_owned())
+        }
+    }
+
+    fn external_gate(port: u16, window_end: i64) -> TargetGate {
+        let mut manifest = local_manifest(port, "shop.example.com");
+        manifest.contour = redline_core::contracts::Contour::ExternalOwned;
+        manifest.max_level = redline_core::contracts::Level::L1;
+        manifest.allowed_ip_cidrs = Vec::new();
+        manifest.window_utc.start = utc(-60);
+        manifest.window_utc.end = utc(window_end);
+        let checks = format!(
+            r#"[{{"method":"dns-txt","subject":"shop.example.com","nonce_sha256":"{}",
+            "installation_key_id":"install-demo","verified_at":"{}","expires_at":"{}"}}]"#,
+            sha256_hex(b"nonce-probe-0123456789"),
+            utc(-60),
+            utc(3_600),
         );
+        manifest.ownership_proof.checks = serde_json::from_str(&checks).unwrap();
+        let mut gate = TargetGate::new(manifest).unwrap();
+        gate.allow_loopback_for_tests();
+        gate
+    }
+
+    /// B3 and B4 of the probe: only inside the window, only the proven address.
+    #[tokio::test]
+    async fn the_probe_keeps_to_the_window_and_the_proven_address() {
+        let (address, root) = spawn_tls_stand("shop.example.com", false).await;
+        let mut verifier = TxtVerifier {
+            address: address.ip(),
+        };
+        let mut swapped = options(address, "shop.example.com", root.clone());
+        let mut answers = HashMap::new();
+        answers.insert(
+            "shop.example.com".to_owned(),
+            vec![IpAddr::from([127, 0, 0, 2])],
+        );
+        swapped.resolver = Arc::new(StaticResolver::new(answers));
+        let report = probe_verified(
+            &external_gate(address.port(), 3_600),
+            &mut verifier,
+            "shop.example.com",
+            address.port(),
+            swapped,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.resolved_ip, "127.0.0.1");
+        assert!(report.reachable);
+
+        let error = probe_verified(
+            &external_gate(address.port(), -1),
+            &mut verifier,
+            "shop.example.com",
+            address.port(),
+            options(address, "shop.example.com", root),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("window"), "{error}");
     }
 
     #[tokio::test]

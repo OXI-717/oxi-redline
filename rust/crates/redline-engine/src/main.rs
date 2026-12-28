@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use redline_core::Contract;
@@ -12,8 +14,9 @@ use redline_core::contracts::{NetworkProfile, TargetManifest, capability};
 use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
 use redline_engine::proxy::{ProxyConfig, ServerOptions, start_proxy};
+use redline_engine::scope_gate::{TargetGate, now_instant};
 use redline_engine::tls_probe::run_cli as run_tls_probe;
-use redline_engine::watchdog::{WatchdogConfig, run_watchdog};
+use redline_engine::watchdog::{WatchdogConfig, run_watchdog_until};
 use serde::Serialize;
 
 const NAME: &str = "redline-engine";
@@ -217,6 +220,9 @@ fn rejected(command: &'static str, reason: String) -> ExitCode {
 
 fn load(args: &LoadArgs) -> Result<LoadAccepted, String> {
     let manifest = load_manifest(&args.manifest)?;
+    let gate = TargetGate::new(manifest.clone()).map_err(|error| error.to_string())?;
+    gate.check_window(now_instant())
+        .map_err(|error| error.to_string())?;
     require(
         manifest.network_profile == NetworkProfile::Load,
         "the manifest does not allow the load profile",
@@ -347,6 +353,36 @@ fn tls_probe_command(args: &TlsProbeArgs) -> ExitCode {
     }
 }
 
+/// A flag that SIGTERM, SIGINT and SIGHUP set, so the watchdog can stop what it
+/// supervises before it exits. The handlers are installed before it returns.
+fn termination_flag() -> Result<Arc<AtomicBool>, String> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("runtime: {error}"))?;
+    let guard = runtime.enter();
+    let install = |kind| signal(kind).map_err(|error| format!("signal handler: {error}"));
+    let mut terminate = install(SignalKind::terminate())?;
+    let mut interrupt = install(SignalKind::interrupt())?;
+    let mut hangup = install(SignalKind::hangup())?;
+    drop(guard);
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&flag);
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+                _ = hangup.recv() => {}
+            }
+        });
+        seen.store(true, Ordering::SeqCst);
+    });
+    Ok(flag)
+}
+
 fn watchdog_command(args: &WatchdogArgs) -> ExitCode {
     let manifest = match load_manifest(&args.manifest) {
         Ok(manifest) => manifest,
@@ -367,7 +403,11 @@ fn watchdog_command(args: &WatchdogArgs) -> ExitCode {
         health_interval_ms: args.health_interval_ms,
         send_kill: args.send_kill,
     };
-    match run_watchdog(&config) {
+    let terminate = match termination_flag() {
+        Ok(flag) => flag,
+        Err(reason) => return rejected("watchdog", reason),
+    };
+    match run_watchdog_until(&config, &terminate) {
         Ok(outcome) => {
             if let Err(error) = write_line(&outcome) {
                 eprintln!("{NAME}: {error}");

@@ -13,24 +13,35 @@ pub mod ca;
 pub mod control;
 pub mod mitm;
 
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body, Incoming};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use redline_core::contracts::patterns::Pattern;
 use redline_core::contracts::{NetworkProfile, TargetManifest};
 use redline_core::net::parse_ip;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -38,7 +49,8 @@ use tokio::task::JoinSet;
 use crate::proxy::ca::EphemeralCa;
 use crate::proxy::control::ControlState;
 use crate::scope_gate::{
-    NetworkVerifier, TargetGate, now_instant, parse_authority, parse_host_header,
+    NetworkVerifier, OwnershipVerifier, PinnedVerifier, TargetGate, VerifiedOwnership, now_instant,
+    parse_authority, parse_host_header,
 };
 
 /// Exit code of a proxy stopped by the kill-switch or the watchdog.
@@ -51,6 +63,12 @@ const TUNNEL_LIFETIME_LOAD: Duration = Duration::from_secs(600);
 const TUNNEL_BYTES_DAST: u64 = 64 * 1024 * 1024;
 const TUNNEL_BYTES_LOAD: u64 = 512 * 1024 * 1024;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound of one plain-HTTP request body.
+const MAX_PLAIN_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long unread client bytes are drained before the socket is closed.
+const LINGER_TIME: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 256 * 1024;
 
 /// Configuration of one proxy run.
 #[derive(Clone, Debug)]
@@ -121,6 +139,10 @@ pub struct ServerOptions {
     pub skip_ownership_verification: bool,
     #[cfg(test)]
     pub skip_periodic_recheck: bool,
+    /// Replaces the network verifier, so a test can prove ownership of a
+    /// name that does not exist.
+    #[cfg(test)]
+    pub verifier: Option<Box<dyn OwnershipVerifier + Send>>,
 }
 
 impl ServerOptions {
@@ -135,7 +157,54 @@ impl ServerOptions {
             skip_ownership_verification: false,
             #[cfg(test)]
             skip_periodic_recheck: false,
+            #[cfg(test)]
+            verifier: None,
         }
+    }
+}
+
+/// Resolver that answers from the addresses the ownership proof was verified
+/// at (B3): a proven host is never resolved again, so a swapped A record cannot
+/// move the connection to another server.
+pub struct PinnedResolver {
+    pinned: BTreeMap<String, Vec<IpAddr>>,
+    /// Absent on an external contour: what was not proven is not resolved.
+    fallback: Option<Arc<dyn HostResolver>>,
+}
+
+impl PinnedResolver {
+    pub fn new(pins: VerifiedOwnership, fallback: Option<Arc<dyn HostResolver>>) -> Self {
+        Self {
+            pinned: pins.into_map(),
+            fallback,
+        }
+    }
+
+    /// The resolver of one run: strict on an external contour.
+    pub fn for_gate(
+        gate: &TargetGate,
+        pins: VerifiedOwnership,
+        resolver: Arc<dyn HostResolver>,
+    ) -> Self {
+        Self::new(pins, (!gate.is_external()).then_some(resolver))
+    }
+}
+
+impl HostResolver for PinnedResolver {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(addresses) = self.pinned.get(&host.to_ascii_lowercase()) {
+                return Ok(addresses.clone());
+            }
+            match &self.fallback {
+                Some(fallback) => fallback.resolve(host, port).await,
+                None => Err(format!("no verified address for {host}")),
+            }
+        })
     }
 }
 
@@ -307,7 +376,7 @@ impl RunningProxy {
 /// Starts the proxy. The returned handle is ready to accept connections.
 pub async fn start_proxy(
     config: ProxyConfig,
-    options: ServerOptions,
+    #[allow(unused_mut)] mut options: ServerOptions,
 ) -> Result<RunningProxy, String> {
     config.validate()?;
     let manifest = config.manifest.clone();
@@ -319,15 +388,36 @@ pub async fn start_proxy(
         gate.allow_loopback_for_tests();
     }
 
+    // B4: a run outside its window never starts, not even with a valid proof.
+    gate.check_window(now_instant())
+        .map_err(|error| error.to_string())?;
+    // B4: when the running proxy must stop on its own.
+    let stop_deadline = gate.stop_deadline();
+
     #[cfg(test)]
     let skip_verification = options.skip_ownership_verification;
     #[cfg(not(test))]
     let skip_verification = false;
+    let mut pins = VerifiedOwnership::default();
     if !skip_verification {
-        let mut verifier = NetworkVerifier::new();
-        gate.verify_ownership(&mut verifier, now_instant())
+        let mut network = NetworkVerifier::new();
+        #[cfg(test)]
+        let verifier: &mut dyn OwnershipVerifier = match options.verifier.as_mut() {
+            Some(injected) => injected.as_mut(),
+            None => &mut network,
+        };
+        #[cfg(not(test))]
+        let verifier: &mut dyn OwnershipVerifier = &mut network;
+        pins = gate
+            .verify_ownership_pinned(verifier, now_instant())
             .map_err(|error| error.to_string())?;
     }
+    // B3: verified addresses are the only ones the proxy will dial.
+    let resolver: Arc<dyn HostResolver> = Arc::new(PinnedResolver::for_gate(
+        &gate,
+        pins.clone(),
+        options.resolver,
+    ));
 
     let connection_quota = Quota::per_second(
         std::num::NonZeroU32::new(manifest.global_rps_cap)
@@ -391,7 +481,7 @@ pub async fn start_proxy(
         profile,
         gate,
         run_id: config.run_id.clone(),
-        resolver: options.resolver,
+        resolver,
         connections: Arc::new(Semaphore::new(manifest.max_concurrency as usize)),
         connection_limiter,
         request_limiter,
@@ -406,6 +496,19 @@ pub async fn start_proxy(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let control = ControlState::new(shutdown_tx);
+
+    // B4: the end of the window and the expiry of the earliest proof stop the
+    // proxy at once, without waiting for the next re-check. Short steps against
+    // the wall clock: a suspended or stepped clock cannot stretch the window.
+    let window_task = stop_deadline.map(|(deadline, reason)| {
+        let control = Arc::clone(&control);
+        tokio::spawn(async move {
+            while now_instant().seconds < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            control.kill(reason);
+        })
+    });
 
     let control_task = if let Some(path) = &config.control_socket {
         let listener = control::bind_control(path)?;
@@ -436,8 +539,13 @@ pub async fn start_proxy(
                     _ = shutdown.changed() => break,
                     _ = interval.tick() => {
                         let manifest = manifest.clone();
+                        let pins = pins.clone();
                         let result = tokio::task::spawn_blocking(move || {
-                            let mut verifier = NetworkVerifier::new();
+                            let mut network = NetworkVerifier::new();
+                            let mut verifier = PinnedVerifier {
+                                inner: &mut network,
+                                pins: &pins,
+                            };
                             let gate = TargetGate::new(manifest)?;
                             gate.verify_ownership(&mut verifier, now_instant())
                         })
@@ -472,6 +580,9 @@ pub async fn start_proxy(
             task.abort();
         }
         if let Some(task) = recheck_task {
+            task.abort();
+        }
+        if let Some(task) = window_task {
             task.abort();
         }
         outcome
@@ -580,10 +691,11 @@ impl Head {
     }
 }
 
+/// Returns the parsed head, every byte read so far and the length of the head.
 async fn read_head(
     stream: &mut TcpStream,
     timeout: Duration,
-) -> Result<(Head, Vec<u8>), ProxyError> {
+) -> Result<(Head, Vec<u8>, usize), ProxyError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -606,7 +718,6 @@ async fn read_head(
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
-    let leftover = buffer[header_end..].to_vec();
     let text = std::str::from_utf8(&buffer[..header_end])
         .map_err(|_| ProxyError::before(400, "request head is not UTF-8"))?;
     let mut lines = text.split("\r\n");
@@ -658,7 +769,8 @@ async fn read_head(
             target: target.to_owned(),
             headers,
         },
-        leftover,
+        buffer,
+        header_end,
     ))
 }
 
@@ -701,17 +813,23 @@ async fn handle_connection(
         }
     };
     let mut stream = stream;
-    let (head, leftover) = match read_head(&mut stream, MAX_HEAD_TIME).await {
+    let (head, raw, header_end) = match read_head(&mut stream, MAX_HEAD_TIME).await {
         Ok(parsed) => parsed,
         Err(error) => {
             send_error(&mut stream, error.status, &error.reason).await;
             return Ok(());
         }
     };
+    // B4: the timer stops the proxy; nothing new starts in the meantime.
+    if let Err(error) = state.gate.check_window(now_instant()) {
+        send_error(&mut stream, 403, &error.to_string()).await;
+        return Ok(());
+    }
     if head.method == "CONNECT" {
+        let leftover = raw[header_end..].to_vec();
         handle_connect(stream, head, leftover, state, shutdown, permit).await
     } else {
-        handle_plain(stream, head, leftover, state, shutdown, permit).await
+        handle_plain(stream, head, raw, state, shutdown, permit).await
     }
 }
 
@@ -798,13 +916,30 @@ async fn handle_connect(
     Ok(())
 }
 
+type PlainBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The one request of a plain-HTTP client connection, after every check.
+struct PlainRequest {
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    addresses: Vec<IpAddr>,
+    port: u16,
+    response_limit: u64,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// Forwards exactly one request per client connection (B5). hyper frames the
+/// body and the response; keep-alive is off, so bytes a client sends after the
+/// first request are never parsed or forwarded and every forwarded request has
+/// passed the gate.
 async fn handle_plain(
     mut stream: TcpStream,
     head: Head,
-    leftover: Vec<u8>,
+    raw: Vec<u8>,
     state: Arc<ProxyState>,
-    shutdown: watch::Receiver<bool>,
-    permit: OwnedSemaphorePermit,
+    mut shutdown: watch::Receiver<bool>,
+    _permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
     let (host, port, path) = match proxy_target(&head) {
         Ok(parsed) => parsed,
@@ -825,6 +960,22 @@ async fn handle_plain(
         send_error(&mut stream, 400, &reason).await;
         return Ok(());
     }
+    let authority = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let headers = match plain_headers(&head, &authority, state.trace_header().as_deref()) {
+        Ok(headers) => headers,
+        Err(error) => {
+            send_error(&mut stream, error.status, &error.reason).await;
+            return Ok(());
+        }
+    };
+    let Ok(method) = Method::from_bytes(head.method.as_bytes()) else {
+        send_error(&mut stream, 400, "invalid method").await;
+        return Ok(());
+    };
     let addresses = match state.resolver.resolve(&host, port).await {
         Ok(addresses) => addresses,
         Err(error) => {
@@ -836,62 +987,235 @@ async fn handle_plain(
         send_error(&mut stream, 403, &error.to_string()).await;
         return Ok(());
     }
-    let mut upstream = match connect_pinned(&addresses, port, CONNECT_TIMEOUT).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            send_error(
-                &mut stream,
-                502,
-                &format!("upstream connect failed: {error}"),
-            )
-            .await;
-            return Ok(());
+
+    let request = Arc::new(PlainRequest {
+        method,
+        path,
+        headers,
+        addresses,
+        port,
+        response_limit: state.tunnel_bytes(),
+        shutdown: shutdown.clone(),
+    });
+    let service = service_fn(move |incoming: Request<Incoming>| {
+        let request = Arc::clone(&request);
+        async move { Ok::<_, Infallible>(forward_plain(incoming, &request).await) }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .half_close(true)
+        .serve_connection(TokioIo::new(Rewind::new(raw, stream)), service);
+    tokio::select! {
+        parts = connection.without_shutdown() => {
+            if let Ok(parts) = parts {
+                lingering_close(parts.io.into_inner().inner).await;
+            }
         }
-    };
-    let _ = upstream.set_nodelay(true);
-    let mut out = format!("{} {} HTTP/1.1\r\n", head.method, path);
-    let authority = if port == 80 {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
-    out.push_str(&format!("Host: {authority}\r\n"));
-    for (name, value) in &head.headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "upgrade"
-                | "x-oxi-redline-run"
-        ) {
+        _ = wait_shutdown(&mut shutdown) => {}
+        _ = tokio::time::sleep(state.tunnel_lifetime()) => {}
+    }
+    Ok(())
+}
+
+/// Headers of the upstream request, built from the head that was validated.
+fn plain_headers(
+    head: &Head,
+    authority: &str,
+    run_id: Option<&str>,
+) -> Result<HeaderMap, ProxyError> {
+    let invalid = |_| ProxyError::before(400, "invalid header value");
+    let mut headers = HeaderMap::new();
+    for (name, value) in filter_request_headers(head, run_id) {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("expect") {
             continue;
         }
-        out.push_str(&format!("{name}: {value}\r\n"));
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ProxyError::before(400, "invalid header name"))?;
+        headers.append(
+            name,
+            HeaderValue::from_bytes(value.as_bytes()).map_err(invalid)?,
+        );
     }
-    if let Some(run_id) = state.trace_header() {
-        out.push_str(&format!("X-Oxi-Redline-Run: {run_id}\r\n"));
+    headers.insert(
+        hyper::header::HOST,
+        HeaderValue::from_str(authority).map_err(invalid)?,
+    );
+    // One framing header goes upstream, whatever the client repeated.
+    if let Some(value) = head.header("content-length") {
+        let length = value
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| ProxyError::before(400, "invalid content-length"))?;
+        if length > MAX_PLAIN_BODY_BYTES {
+            return Err(ProxyError::before(413, "request body is too large"));
+        }
+        headers.insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(length));
+    } else if head.header("transfer-encoding").is_some() {
+        headers.insert(
+            hyper::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
     }
-    out.push_str("Connection: close\r\n\r\n");
-    if upstream.write_all(out.as_bytes()).await.is_err() {
-        send_error(&mut stream, 502, "cannot write to upstream").await;
-        return Ok(());
+    headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    Ok(headers)
+}
+
+fn plain_error(status: u16, reason: &str) -> Response<PlainBody> {
+    let body = Full::new(Bytes::from(format!(
+        "{status} {}\n",
+        reason.replace(['\r', '\n'], " ")
+    )))
+    .map_err(|never| match never {})
+    .boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+async fn forward_plain(incoming: Request<Incoming>, request: &PlainRequest) -> Response<PlainBody> {
+    send_plain(incoming, request)
+        .await
+        .unwrap_or_else(|error| plain_error(error.status, &error.reason))
+}
+
+async fn send_plain(
+    incoming: Request<Incoming>,
+    request: &PlainRequest,
+) -> Result<Response<PlainBody>, ProxyError> {
+    let limit = usize::try_from(MAX_PLAIN_BODY_BYTES).unwrap_or(usize::MAX);
+    let body: PlainBody = Limited::new(incoming.into_body(), limit).boxed();
+    let mut upstream_request = Request::new(body);
+    *upstream_request.method_mut() = request.method.clone();
+    *upstream_request.uri_mut() = request
+        .path
+        .parse()
+        .map_err(|_| ProxyError::before(400, "invalid request target"))?;
+    *upstream_request.headers_mut() = request.headers.clone();
+
+    let tcp = connect_pinned(&request.addresses, request.port, CONNECT_TIMEOUT)
+        .await
+        .map_err(|error| ProxyError::before(502, format!("upstream connect failed: {error}")))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .map_err(|error| ProxyError::before(502, error.to_string()))?;
+    let mut shutdown = request.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = connection => {}
+            _ = wait_shutdown(&mut shutdown) => {}
+        }
+    });
+    let response = tokio::time::timeout(
+        UPSTREAM_RESPONSE_TIMEOUT,
+        sender.send_request(upstream_request),
+    )
+    .await
+    .map_err(|_| ProxyError::before(502, "upstream request timed out"))?
+    .map_err(|error| ProxyError::before(502, format!("upstream request failed: {error}")))?;
+
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(ProxyError::before(502, "upstream tried to upgrade"));
     }
-    if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
-        send_error(&mut stream, 502, "cannot write body to upstream").await;
-        return Ok(());
+    if response.body().size_hint().lower() > request.response_limit {
+        return Err(ProxyError::before(502, "upstream response is too large"));
     }
-    let _ = permit;
-    let limit = state.tunnel_bytes();
-    let lifetime = state.tunnel_lifetime();
-    let _ = relay(stream, upstream, limit, lifetime, shutdown).await;
-    Ok(())
+    let (mut parts, body) = response.into_parts();
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        parts.headers.remove(name);
+    }
+    let limit = usize::try_from(request.response_limit).unwrap_or(usize::MAX);
+    Ok(Response::from_parts(
+        parts,
+        Limited::new(body, limit).boxed(),
+    ))
+}
+
+/// Closes a connection that may still hold unread bytes: an immediate close
+/// would reset it and lose the response on the way.
+async fn lingering_close(mut stream: TcpStream) {
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(LINGER_TIME, async {
+        let mut sink = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < LINGER_BYTES {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+    })
+    .await;
+}
+
+/// A stream that first hands out the bytes already read from it.
+struct Rewind {
+    prefix: Bytes,
+    inner: TcpStream,
+}
+
+impl Rewind {
+    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+        Self {
+            prefix: Bytes::from(prefix),
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for Rewind {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buffer.remaining());
+            let head = self.prefix.split_to(take);
+            buffer.put_slice(&head);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for Rewind {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, data)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
 }
 
 fn proxy_target(head: &Head) -> Result<(String, u16, String), ProxyError> {
@@ -1077,6 +1401,7 @@ pub(crate) async fn send_error(stream: &mut TcpStream, status: u16, reason: &str
         400 => "Bad Request",
         403 => "Forbidden",
         408 => "Request Timeout",
+        413 => "Content Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",

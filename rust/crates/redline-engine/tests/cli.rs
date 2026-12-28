@@ -16,6 +16,26 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The lab fixture with a run window around now, in a file of its own.
+fn lab_manifest(label: &str, start: i64, end: i64) -> PathBuf {
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let text =
+        std::fs::read_to_string(fixture("target-manifest.valid.local-lab-load.json")).unwrap();
+    let mut manifest: Value = serde_json::from_str(&text).unwrap();
+    manifest["window_utc"]["start"] = redline_core::time::format_utc(now + start).into();
+    manifest["window_utc"]["end"] = redline_core::time::format_utc(now + end).into();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("lab-{label}-{}.json", std::process::id()));
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    path
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_redline-engine"))
         .args(args)
@@ -113,7 +133,7 @@ fn stdio_hello_correlates_and_refuses() {
 
 #[test]
 fn load_still_reports_contract_only() {
-    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab_manifest("load", -60, 3_600);
     let lab = lab.to_str().unwrap();
     let args = vec![
         "load",
@@ -137,7 +157,7 @@ fn load_still_reports_contract_only() {
 
 #[test]
 fn proxy_starts_answers_control_and_stops_on_kill_switch() {
-    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab_manifest("proxy", -60, 3_600);
     let lab = lab.to_str().unwrap();
     let base = if Path::new("/tmp").is_dir() {
         PathBuf::from("/tmp")
@@ -208,7 +228,7 @@ fn proxy_starts_answers_control_and_stops_on_kill_switch() {
 
 #[test]
 fn tls_probe_reports_a_completed_audit() {
-    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab_manifest("probe", -60, 3_600);
     let lab = lab.to_str().unwrap();
     let output = run(&[
         "tls-probe",
@@ -247,7 +267,7 @@ fn watchdog_without_a_control_socket_is_rejected() {
 
 #[test]
 fn out_of_scope_calls_are_rejected() {
-    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab_manifest("scope", -60, 3_600);
     let lab = lab.to_str().unwrap();
     // Documentation addresses are not global unicast, so this one never runs.
     let external = fixture("target-manifest.valid.external-l1.json");
@@ -342,4 +362,98 @@ fn out_of_scope_calls_are_rejected() {
         Some(2)
     );
     assert_eq!(run(&["unknown"]).status.code(), Some(2));
+}
+
+/// B4: every command that reaches a target refuses an expired window.
+#[test]
+fn an_expired_window_is_refused_by_every_command() {
+    let lab = lab_manifest("expired", -7_200, -3_600);
+    let lab = lab.to_str().unwrap();
+    for args in [
+        vec!["proxy", "--manifest", lab, "--profile", "load"],
+        vec![
+            "tls-probe",
+            "--manifest",
+            lab,
+            "--host",
+            "lab-web",
+            "--port",
+            "8443",
+        ],
+        vec![
+            "load",
+            "--manifest",
+            lab,
+            "--scenario",
+            lab,
+            "--proxy",
+            "127.0.0.1:1",
+            "--virtual-users",
+            "1",
+        ],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let status = json(&output);
+        assert!(
+            status["reason"].as_str().unwrap().contains("window"),
+            "{status}"
+        );
+    }
+}
+
+/// B8: a signal to the watchdog takes the whole supervised tree with it.
+#[test]
+fn a_terminated_watchdog_leaves_no_process_behind() {
+    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let pid_file = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("grandchild-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
+    let watchdog = Command::new(env!("CARGO_BIN_EXE_redline-engine"))
+        .args(["watchdog", "--manifest", lab.to_str().unwrap()])
+        .args(["--control-socket", "/tmp/rl-cli-no-such.sock"])
+        .args(["--supervise-program", "/bin/sh"])
+        .args(["--supervise-arg", "-c", "--supervise-arg", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let grandchild: u32 = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "no grandchild");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let sent = Command::new("kill")
+        .args(["-TERM", &watchdog.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let output = watchdog.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let status = json(&output);
+    assert!(
+        status["reason"].as_str().unwrap().contains("terminate"),
+        "{status}"
+    );
+    assert_eq!(status["processes_stopped"], true);
+    let state = std::fs::read_to_string(format!("/proc/{grandchild}/stat")).unwrap_or_default();
+    assert!(
+        state.is_empty()
+            || state
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .trim_start()
+                .starts_with('Z'),
+        "grandchild survived: {state}"
+    );
+    let _ = std::fs::remove_file(&pid_file);
 }

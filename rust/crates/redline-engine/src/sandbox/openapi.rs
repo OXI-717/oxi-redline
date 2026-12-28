@@ -1,8 +1,12 @@
-//! Prevalidation of OpenAPI `$ref` values before an adapter starts.
+//! Prevalidation of OpenAPI references before an adapter starts.
 //!
-//! Only local references inside the copy of the document and explicitly
-//! allowlisted HTTPS hosts are accepted. `file://` is refused unconditionally,
-//! and every local target is canonicalized and checked against the copy root.
+//! Every field a consumer may load is checked: `$ref`, `$dynamicRef`,
+//! `$recursiveRef`, `operationRef`, `externalValue`, `discriminator` mappings
+//! and schema dialects. Only local references inside the copy of the document
+//! and explicitly allowlisted HTTPS hosts are accepted. `file://` is refused
+//! unconditionally, `$id` is refused because it moves the base of every
+//! relative reference, and every local target is canonicalized and checked
+//! against the copy root.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +14,22 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 const MAX_DEPTH: usize = 16;
+const REFERENCE_FIELDS: &[&str] = &[
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+    "operationRef",
+    "externalValue",
+];
+const DIALECT_FIELDS: &[&str] = &["$schema", "jsonSchemaDialect"];
+/// Dialect identifiers that validators carry themselves and never fetch.
+const KNOWN_DIALECTS: &[&str] = &[
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema#",
+    "http://json-schema.org/draft-04/schema#",
+    "https://spec.openapis.org/oas/3.1/dialect/base",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenApiError {
@@ -77,10 +97,9 @@ pub fn validate_openapi_refs(
         remote: Vec::new(),
         visited: BTreeSet::new(),
     };
-    // Resolve and inline local file references so the scanner never sees a
-    // path outside the copy. Internal references stay as they are.
-    let stack = vec![(PathBuf::new(), 0usize)];
-    validate_value(&mut document_value, &stack, &mut state)?;
+    // Referenced files are walked, not inlined: the document stays as it is.
+    let current = Document::new(PathBuf::new(), 0, &document_value);
+    validate_value(&mut document_value, &current, &mut state)?;
     Ok(ValidatedOpenApi {
         root: document_value,
         referenced_files: state.referenced.into_iter().collect(),
@@ -96,38 +115,111 @@ struct WalkState<'a> {
     visited: BTreeSet<String>,
 }
 
-fn parse_document(document: &str) -> Result<Value, OpenApiError> {
-    if let Ok(value) = serde_json::from_str::<Value>(document) {
-        return Ok(value);
+/// One file of the copy while it is walked.
+struct Document {
+    file: PathBuf,
+    depth: usize,
+    /// Names a `discriminator` mapping may use instead of a reference.
+    components: BTreeSet<String>,
+}
+
+impl Document {
+    fn new(file: PathBuf, depth: usize, value: &Value) -> Self {
+        let components = value
+            .pointer("/components/schemas")
+            .and_then(Value::as_object)
+            .map(|schemas| schemas.keys().cloned().collect())
+            .unwrap_or_default();
+        Self {
+            file,
+            depth,
+            components,
+        }
     }
-    serde_yaml_ng::from_str::<Value>(document)
-        .map_err(|error| OpenApiError::Parse(error.to_string()))
+}
+
+/// Parses JSON or YAML. Duplicate keys are refused: consumers disagree on which
+/// value wins, so one of them could load what was never checked.
+fn parse_document(document: &str) -> Result<Value, OpenApiError> {
+    let parsed = serde_json::from_str::<serde_yaml_ng::Value>(document)
+        .or_else(|_| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(document))
+        .map_err(|error| OpenApiError::Parse(error.to_string()))?;
+    to_json(parsed)
+}
+
+fn to_json(value: serde_yaml_ng::Value) -> Result<Value, OpenApiError> {
+    use serde_yaml_ng::Value as Yaml;
+
+    let unsupported = || OpenApiError::Parse("unsupported YAML value".to_owned());
+    Ok(match value {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(flag) => Value::Bool(flag),
+        Yaml::Number(number) => serde_json::to_value(number).map_err(|_| unsupported())?,
+        Yaml::String(text) => Value::String(text),
+        Yaml::Sequence(items) => {
+            Value::Array(items.into_iter().map(to_json).collect::<Result<_, _>>()?)
+        }
+        Yaml::Mapping(mapping) => {
+            let mut object = serde_json::Map::new();
+            for (key, item) in mapping {
+                let key = match key {
+                    Yaml::String(text) => text,
+                    Yaml::Number(number) => number.to_string(),
+                    Yaml::Bool(flag) => flag.to_string(),
+                    _ => return Err(unsupported()),
+                };
+                if object.insert(key, to_json(item)?).is_some() {
+                    return Err(OpenApiError::Parse("duplicate key".to_owned()));
+                }
+            }
+            Value::Object(object)
+        }
+        Yaml::Tagged(_) => return Err(unsupported()),
+    })
 }
 
 fn validate_value(
     value: &mut Value,
-    base_stack: &[(PathBuf, usize)],
+    current: &Document,
     state: &mut WalkState<'_>,
 ) -> Result<(), OpenApiError> {
     match value {
         Value::Object(map) => {
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for key in keys {
-                if key == "$ref"
-                    && let Some(reference) =
-                        map.get("$ref").and_then(Value::as_str).map(str::to_owned)
+            if let Some(id) = map.get("$id").and_then(Value::as_str) {
+                return Err(OpenApiError::ForbiddenReference(format!("$id {id}")));
+            }
+            for (key, child) in map.iter() {
+                let Some(text) = child.as_str() else {
+                    continue;
+                };
+                if REFERENCE_FIELDS.contains(&key.as_str())
+                    || (DIALECT_FIELDS.contains(&key.as_str()) && !KNOWN_DIALECTS.contains(&text))
                 {
-                    resolve_reference(&reference, base_stack, state)?;
+                    resolve_reference(text, current, state)?;
                 }
-                if let Some(child) = map.get_mut(&key) {
-                    validate_value(child, base_stack, state)?;
+            }
+            if let Some(discriminator) = map.get("discriminator").and_then(Value::as_object) {
+                let mapped = discriminator
+                    .get("mapping")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|mapping| mapping.values())
+                    .chain(discriminator.get("defaultMapping"))
+                    .filter_map(Value::as_str);
+                for target in mapped {
+                    if !current.components.contains(target) {
+                        resolve_reference(target, current, state)?;
+                    }
                 }
+            }
+            for child in map.values_mut() {
+                validate_value(child, current, state)?;
             }
             Ok(())
         }
         Value::Array(items) => {
             for item in items {
-                validate_value(item, base_stack, state)?;
+                validate_value(item, current, state)?;
             }
             Ok(())
         }
@@ -137,22 +229,21 @@ fn validate_value(
 
 fn resolve_reference(
     reference: &str,
-    base_stack: &[(PathBuf, usize)],
+    current: &Document,
     state: &mut WalkState<'_>,
 ) -> Result<(), OpenApiError> {
-    let trimmed = reference.trim();
-    if trimmed.is_empty() {
+    // URL parsers drop tabs and newlines and read a backslash as a slash, so
+    // such a reference means something else to the consumer than to us.
+    if reference.is_empty()
+        || reference
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return Err(OpenApiError::ForbiddenReference(reference.to_owned()));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file:") {
-        return Err(OpenApiError::ForbiddenScheme(reference.to_owned()));
-    }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if lower.starts_with("http://") {
-            return Err(OpenApiError::ForbiddenScheme(reference.to_owned()));
-        }
-        let host = remote_host(trimmed)
+    let lower = reference.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        let host = remote_host(reference)
             .ok_or_else(|| OpenApiError::ForbiddenReference(reference.to_owned()))?;
         if !state
             .policy
@@ -162,38 +253,27 @@ fn resolve_reference(
         {
             return Err(OpenApiError::ForbiddenReference(reference.to_owned()));
         }
-        state.remote.push(trimmed.to_owned());
+        state.remote.push(reference.to_owned());
         return Ok(());
     }
-    if let Some(scheme_end) = trimmed.find(':') {
-        let scheme = &trimmed[..scheme_end];
-        if scheme
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-        {
-            return Err(OpenApiError::ForbiddenScheme(reference.to_owned()));
-        }
+    // A colon before the first slash, query or fragment is a scheme.
+    let first = reference.split(['/', '?', '#']).next().unwrap_or_default();
+    if first.contains(':') {
+        return Err(OpenApiError::ForbiddenScheme(reference.to_owned()));
     }
-    let (file_part, _fragment) = match trimmed.split_once('#') {
-        Some((file, fragment)) => (file, Some(fragment)),
-        None => (trimmed, None),
-    };
+    let file_part = reference.split('#').next().unwrap_or_default();
     if file_part.is_empty() {
         // Internal reference inside the current document.
         return Ok(());
     }
-    if file_part.starts_with('/') || file_part.contains('\\') || file_part.contains('%') {
+    if file_part.starts_with('/') || file_part.contains(['%', '?']) {
         return Err(OpenApiError::OutsideCopy(reference.to_owned()));
     }
-    let current_file = base_stack
-        .last()
-        .map(|(file, _)| file.clone())
-        .unwrap_or_default();
-    let depth = base_stack.last().map_or(0, |(_, depth)| *depth);
-    if depth >= MAX_DEPTH {
+    if current.depth >= MAX_DEPTH {
         return Err(OpenApiError::TooDeep);
     }
-    let current_dir = current_file
+    let current_dir = current
+        .file
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
@@ -212,6 +292,9 @@ fn resolve_reference(
     if !canonical.starts_with(&state.root_dir) {
         return Err(OpenApiError::OutsideCopy(reference.to_owned()));
     }
+    if !canonical.is_file() {
+        return Err(OpenApiError::MissingFile(canonical.display().to_string()));
+    }
     let key = canonical.display().to_string();
     if state.visited.contains(&key) {
         return Ok(());
@@ -225,19 +308,14 @@ fn resolve_reference(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| relative.clone());
     state.referenced.insert(relative_target.clone());
-    let nested_stack = vec![(relative_target, depth + 1)];
-    validate_value(&mut target, &nested_stack, state)?;
+    let nested = Document::new(relative_target, current.depth + 1, &target);
+    validate_value(&mut target, &nested, state)?;
     Ok(())
 }
 
+/// Host of a reference that already starts with `https://` in any case.
 fn remote_host(reference: &str) -> Option<String> {
-    let rest = reference
-        .strip_prefix("https://")
-        .or_else(|| reference.strip_prefix("HTTPS://"))
-        .or_else(|| {
-            let lower = reference.to_ascii_lowercase();
-            lower.starts_with("https://").then(|| &reference[8..])
-        })?;
+    let rest = reference.get("https://".len()..)?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.contains('@') {
         return None;
@@ -362,6 +440,70 @@ mod tests {
         let validated = validate_openapi_refs(document, &policy(&root)).unwrap();
         assert!(validated.referenced_files.is_empty());
         assert_eq!(validated.root["openapi"], "3.1.0");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// B10: every reference-bearing field and every base change is checked.
+    #[test]
+    fn no_field_smuggles_a_reference_past_the_check() {
+        let root = root();
+        std::fs::write(root.join("passwd"), "{}").unwrap();
+        std::fs::write(
+            root.join("nested.yaml"),
+            "discriminator:\n  propertyName: t\n  mapping:\n    a: 'file:///etc/passwd'\n",
+        )
+        .unwrap();
+        for document in [
+            r#"{"components":{"schemas":{"A":{"$id":"file:///etc/x","$ref":"passwd"}}}}"#,
+            r#"{"components":{"schemas":{"A":{"$id":"https://evil.example.com/x","$ref":"passwd"}}}}"#,
+            r#"{"components":{"schemas":{"A":{"$id":"../../","$ref":"passwd"}}}}"#,
+            r#"{"discriminator":{"propertyName":"t","mapping":{"a":"file:///etc/passwd"}}}"#,
+            r#"{"discriminator":{"propertyName":"t","mapping":{"a":"../secret"}}}"#,
+            r#"{"discriminator":{"propertyName":"t","defaultMapping":"https://evil.example.com/s"}}"#,
+            r#"{"examples":{"a":{"externalValue":"file:///etc/passwd"}}}"#,
+            r#"{"examples":{"a":{"externalValue":"https://evil.example.com/x"}}}"#,
+            r##"{"links":{"a":{"operationRef":"file:///etc/passwd#/x"}}}"##,
+            r#"{"$dynamicRef":"file:///etc/passwd"}"#,
+            r#"{"$recursiveRef":"file:///etc/passwd"}"#,
+            r#"{"jsonSchemaDialect":"file:///etc/passwd"}"#,
+            r#"{"$schema":"https://evil.example.com/meta"}"#,
+            r#"{"$ref":"fi\nle:///etc/passwd"}"#,
+            r#"{"$ref":" file:///etc/passwd"}"#,
+            r#"{"$ref":"..\\outside.json"}"#,
+            r#"{"$ref":"//evil.example.com/x"}"#,
+            r#"{"$ref":"https://schemas.example.com\\@evil.example.com/x"}"#,
+            r#"{"$ref":"nested.yaml"}"#,
+            r##"{"$ref":"file:///etc/passwd","$ref":"#/x"}"##,
+            "a: &ref\n  $ref: 'file:///etc/passwd'\nb: *ref\n",
+            "a:\n  <<: {$ref: 'file:///etc/passwd'}\n",
+        ] {
+            assert!(
+                validate_openapi_refs(document, &policy(&root)).is_err(),
+                "{document}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn component_names_and_known_dialects_stay_valid() {
+        let root = root();
+        let document = r##"{
+            "openapi": "3.1.0",
+            "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
+            "components": {"schemas": {
+                "Pet": {"discriminator": {"propertyName": "t",
+                    "mapping": {"dog": "pet.Dog", "cat": "#/components/schemas/pet.Dog"}}},
+                "pet.Dog": {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+            }},
+            "paths": {"/a": {"get": {"responses": {"200": {}}}}}
+        }"##;
+        validate_openapi_refs(document, &policy(&root)).unwrap();
+        validate_openapi_refs(
+            "paths:\n  /a:\n    responses:\n      200: {}\n",
+            &policy(&root),
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

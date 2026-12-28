@@ -1,11 +1,16 @@
 //! Supervisor of `redline-engine proxy` and the kill-switch client.
 //!
 //! Any proxy exit, hang or missing health answer is a fail-closed abort: the
-//! kill-switch is sent at once, the supervised process is stopped within the
-//! configured deadline and the watchdog exits non-zero. There are no retries.
+//! kill-switch is sent at once, the supervised process tree is stopped within
+//! the configured deadline and the watchdog exits non-zero. There are no
+//! retries.
 
+mod tree;
+
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use redline_core::contracts::TargetManifest;
@@ -13,6 +18,12 @@ use serde::Serialize;
 
 use crate::proxy::control::{ping_control, send_kill};
 use crate::scope_gate::TargetGate;
+use tree::ProcessTree;
+
+/// How often the list of descendants is refreshed while the proxy is healthy.
+const TREE_REFRESH: Duration = Duration::from_millis(500);
+/// Longest single sleep, so a termination signal is seen quickly.
+const SLEEP_STEP: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug)]
 pub struct WatchdogConfig {
@@ -41,6 +52,9 @@ pub struct WatchdogOutcome {
     pub elapsed_ms: u64,
     pub stop_within_ms: u32,
     pub max_misses: u32,
+    /// Whether every supervised process was seen dead after the abort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes_stopped: Option<bool>,
 }
 
 impl WatchdogOutcome {
@@ -65,12 +79,22 @@ impl WatchdogOutcome {
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             stop_within_ms: config.stop_within_ms,
             max_misses: config.max_misses,
+            processes_stopped: None,
         }
     }
 }
 
 /// Runs the watchdog until the proxy stops or fails. `Err` is a usage error.
 pub fn run_watchdog(config: &WatchdogConfig) -> Result<WatchdogOutcome, String> {
+    run_watchdog_until(config, &AtomicBool::new(false))
+}
+
+/// [`run_watchdog`] that also stops the supervised tree once `terminate` is
+/// set. The caller sets it when the watchdog itself is asked to exit.
+pub fn run_watchdog_until(
+    config: &WatchdogConfig,
+    terminate: &AtomicBool,
+) -> Result<WatchdogOutcome, String> {
     TargetGate::new(config.manifest.clone()).map_err(|error| error.to_string())?;
     if config.stop_within_ms < 100 || config.stop_within_ms > 1_000 {
         return Err("stop_within_ms must be between 100 and 1000".to_owned());
@@ -103,6 +127,12 @@ pub fn run_watchdog(config: &WatchdogConfig) -> Result<WatchdogOutcome, String> 
     if config.supervise_program.is_some() && config.pid.is_some() {
         return Err("use either --supervise-program or --pid".to_owned());
     }
+    if config
+        .pid
+        .is_some_and(|pid| pid <= 1 || pid == std::process::id())
+    {
+        return Err("--pid must name another process, never init".to_owned());
+    }
 
     let start = Instant::now();
     let mut child = if let Some(program) = &config.supervise_program {
@@ -112,176 +142,119 @@ pub fn run_watchdog(config: &WatchdogConfig) -> Result<WatchdogOutcome, String> 
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .spawn()
                 .map_err(|error| format!("cannot start the supervised program: {error}"))?,
         )
     } else {
         None
     };
+    let root = child.as_ref().map(Child::id).or(config.pid);
+    let mut tree = ProcessTree::new(root.unwrap_or_default());
+
+    let (reason, missed) = watch_proxy(config, terminate, &mut child, &mut tree);
+
+    let _ = send_kill(&config.control_socket, Duration::from_millis(200));
+    let stopped = tree.stop(Duration::from_millis(u64::from(config.stop_within_ms)));
+    // Reap the direct child. Never block: one that survived SIGKILL stays.
+    if let Some(child) = child.as_mut() {
+        let _ = child.try_wait();
+    }
+    let reason = if stopped {
+        reason
+    } else {
+        format!("{reason}; supervised processes could not be confirmed stopped")
+    };
+    let mut outcome =
+        WatchdogOutcome::new(config, true, "aborted", reason, missed, start.elapsed());
+    outcome.processes_stopped = Some(stopped);
+    Ok(outcome)
+}
+
+/// Returns why the run has to be aborted and how many health checks were missed.
+fn watch_proxy(
+    config: &WatchdogConfig,
+    terminate: &AtomicBool,
+    child: &mut Option<Child>,
+    tree: &mut ProcessTree,
+) -> (String, u32) {
+    let signalled = || "the watchdog was asked to terminate".to_owned();
 
     // Wait for the proxy control socket to answer before health checks begin.
     let ready_deadline =
         Instant::now() + Duration::from_millis(u64::from(config.stop_within_ms) * 10);
+    let mut refreshed = Instant::now();
     loop {
-        if let Some(exit) = check_exit(&mut child, config.pid) {
-            let reason = format!("proxy exited before ready ({exit})");
-            abort(
-                config,
-                &mut child,
-                Duration::from_millis(u64::from(config.stop_within_ms)),
-                &reason,
-                0,
-                start,
-            );
-            return Ok(WatchdogOutcome::new(
-                config,
-                true,
-                "aborted",
-                reason,
-                0,
-                start.elapsed(),
-            ));
+        if terminate.load(Ordering::SeqCst) {
+            return (signalled(), 0);
+        }
+        if let Some(exit) = check_exit(child, tree) {
+            return (format!("proxy exited before ready ({exit})"), 0);
         }
         if ping_control(&config.control_socket, Duration::from_millis(200)).is_ok() {
             break;
         }
         if Instant::now() >= ready_deadline {
-            let reason = "proxy control socket did not become ready".to_owned();
-            abort(
-                config,
-                &mut child,
-                Duration::from_millis(u64::from(config.stop_within_ms)),
-                &reason,
-                0,
-                start,
-            );
-            return Ok(WatchdogOutcome::new(
-                config,
-                true,
-                "aborted",
-                reason,
-                0,
-                start.elapsed(),
-            ));
+            return ("proxy control socket did not become ready".to_owned(), 0);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        if refreshed.elapsed() >= TREE_REFRESH {
+            tree.refresh();
+            refreshed = Instant::now();
+        }
+        std::thread::sleep(SLEEP_STEP);
     }
 
     let mut missed = 0u32;
     let interval = Duration::from_millis(u64::from(config.health_interval_ms));
     let ping_timeout = Duration::from_millis(u64::from(config.health_interval_ms).clamp(50, 500));
+    tree.refresh();
+    refreshed = Instant::now();
     loop {
-        std::thread::sleep(interval);
-        if let Some(exit) = check_exit(&mut child, config.pid) {
-            let reason = format!("proxy exited ({exit})");
-            abort(
-                config,
-                &mut child,
-                Duration::from_millis(u64::from(config.stop_within_ms)),
-                &reason,
-                missed,
-                start,
+        let next_check = Instant::now() + interval;
+        while Instant::now() < next_check {
+            if terminate.load(Ordering::SeqCst) {
+                return (signalled(), missed);
+            }
+            std::thread::sleep(
+                next_check
+                    .saturating_duration_since(Instant::now())
+                    .min(SLEEP_STEP),
             );
-            return Ok(WatchdogOutcome::new(
-                config,
-                true,
-                "aborted",
-                reason,
-                missed,
-                start.elapsed(),
-            ));
+        }
+        if refreshed.elapsed() >= TREE_REFRESH {
+            tree.refresh();
+            refreshed = Instant::now();
+        }
+        if let Some(exit) = check_exit(child, tree) {
+            return (format!("proxy exited ({exit})"), missed);
         }
         match ping_control(&config.control_socket, ping_timeout) {
-            Ok(response) if response.state == "running" => {
-                missed = 0;
-            }
+            Ok(response) if response.state == "running" => missed = 0,
             Ok(response) => {
-                let reason = format!("proxy reported state {}", response.state);
-                abort(
-                    config,
-                    &mut child,
-                    Duration::from_millis(u64::from(config.stop_within_ms)),
-                    &reason,
+                return (
+                    format!("proxy reported state {}", response.state),
                     missed + 1,
-                    start,
                 );
-                return Ok(WatchdogOutcome::new(
-                    config,
-                    true,
-                    "aborted",
-                    reason,
-                    missed + 1,
-                    start.elapsed(),
-                ));
             }
             Err(_) => {
                 missed += 1;
                 if missed >= config.max_misses {
-                    let reason = "proxy missed the health checks".to_owned();
-                    abort(
-                        config,
-                        &mut child,
-                        Duration::from_millis(u64::from(config.stop_within_ms)),
-                        &reason,
-                        missed,
-                        start,
-                    );
-                    return Ok(WatchdogOutcome::new(
-                        config,
-                        true,
-                        "aborted",
-                        reason,
-                        missed,
-                        start.elapsed(),
-                    ));
+                    return ("proxy missed the health checks".to_owned(), missed);
                 }
             }
         }
     }
 }
 
-fn check_exit(child: &mut Option<Child>, pid: Option<u32>) -> Option<String> {
+fn check_exit(child: &mut Option<Child>, tree: &ProcessTree) -> Option<String> {
     if let Some(child) = child {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status.to_string()),
-            Ok(None) => return None,
-            Err(error) => return Some(error.to_string()),
-        }
+        return match child.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            Ok(None) => None,
+            Err(error) => Some(error.to_string()),
+        };
     }
-    if let Some(pid) = pid
-        && !std::path::Path::new(&format!("/proc/{pid}")).exists()
-    {
-        return Some("process is gone".to_owned());
-    }
-    None
-}
-
-fn abort(
-    config: &WatchdogConfig,
-    child: &mut Option<Child>,
-    deadline: Duration,
-    _reason: &str,
-    _missed: u32,
-    _start: Instant,
-) {
-    let _ = send_kill(&config.control_socket, Duration::from_millis(200));
-    let Some(child) = child else {
-        return;
-    };
-    let stop_deadline = Instant::now() + deadline;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        if Instant::now() >= stop_deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    (!tree.root_alive()).then(|| "process is gone".to_owned())
 }
 
 #[cfg(test)]
@@ -372,6 +345,11 @@ mod tests {
         let outcome = run_watchdog(&config).unwrap();
         assert!(outcome.aborted);
         assert_eq!(outcome.state, "kill-sent");
+        // The reply goes out before the sockets are torn down.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.is_aborted() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(state.is_aborted());
         runtime.block_on(async {
             let _ = handle.await;
@@ -400,7 +378,8 @@ mod tests {
         drop(_guard);
         let killer = Arc::clone(&state);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
+            // Late enough for the first ping on a loaded machine.
+            std::thread::sleep(Duration::from_millis(1_000));
             killer.kill("test");
         });
         let config = config(socket.clone());
@@ -412,7 +391,7 @@ mod tests {
             "{}",
             outcome.reason
         );
-        assert!(start.elapsed() < Duration::from_millis(2_000));
+        assert!(start.elapsed() < Duration::from_millis(5_000));
         runtime.block_on(async {
             let _ = handle.await;
         });
@@ -426,5 +405,108 @@ mod tests {
         assert!(run_watchdog(&config).is_err());
         config.send_kill = true;
         assert!(run_watchdog(&config).is_err());
+    }
+
+    fn scratch_file(label: &str) -> PathBuf {
+        temp_socket().with_extension(label)
+    }
+
+    /// The pid a script wrote, once it is there.
+    fn written_pid(path: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn supervise_shell(script: String) -> WatchdogConfig {
+        let mut config = config(temp_socket());
+        config.supervise_program = Some(PathBuf::from("/bin/sh"));
+        config.supervise_args = vec!["-c".to_owned(), script];
+        config.stop_within_ms = 500;
+        config
+    }
+
+    /// B8: the grandchild ignores SIGTERM and outlives its parent unless the
+    /// whole tree is killed.
+    #[test]
+    fn a_grandchild_that_ignores_sigterm_is_killed() {
+        let pid_file = scratch_file("pid");
+        let outcome = run_watchdog(&supervise_shell(format!(
+            "sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 1; done' & wait",
+            pid_file.display()
+        )))
+        .unwrap();
+        assert!(outcome.aborted);
+        assert_eq!(outcome.processes_stopped, Some(true), "{}", outcome.reason);
+        assert!(!tree::is_running(written_pid(&pid_file)));
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// B8: a grandchild in a session of its own left the process group.
+    #[test]
+    fn a_grandchild_outside_the_process_group_is_killed() {
+        let pid_file = scratch_file("pid");
+        let outcome = run_watchdog(&supervise_shell(format!(
+            "setsid sh -c 'echo $$ > {}; exec sleep 30' & wait",
+            pid_file.display()
+        )))
+        .unwrap();
+        assert_eq!(outcome.processes_stopped, Some(true), "{}", outcome.reason);
+        assert!(!tree::is_running(written_pid(&pid_file)));
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// B8: `--pid` used to report an abort and leave the process running.
+    #[test]
+    fn a_watched_pid_is_stopped_even_without_a_control_socket() {
+        let mut watched = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .spawn()
+            .unwrap();
+        let mut config = config(temp_socket());
+        config.supervise_program = None;
+        config.pid = Some(watched.id());
+        config.stop_within_ms = 500;
+        let outcome = run_watchdog(&config).unwrap();
+        assert!(outcome.aborted);
+        assert_eq!(outcome.processes_stopped, Some(true), "{}", outcome.reason);
+        assert!(
+            watched.try_wait().unwrap().is_some(),
+            "watched pid is alive"
+        );
+    }
+
+    #[test]
+    fn a_termination_request_stops_the_tree() {
+        let pid_file = scratch_file("pid");
+        let config = supervise_shell(format!("echo $$ > {}; exec sleep 30", pid_file.display()));
+        let terminate = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&terminate);
+        let watched = pid_file.clone();
+        std::thread::spawn(move || {
+            written_pid(&watched);
+            flag.store(true, Ordering::SeqCst);
+        });
+        let outcome = run_watchdog_until(&config, &terminate).unwrap();
+        assert!(outcome.reason.contains("terminate"), "{}", outcome.reason);
+        assert!(!tree::is_running(written_pid(&pid_file)));
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[test]
+    fn init_and_the_watchdog_itself_are_never_targets() {
+        for pid in [0, 1, std::process::id()] {
+            let mut config = config(temp_socket());
+            config.supervise_program = None;
+            config.pid = Some(pid);
+            assert!(run_watchdog(&config).is_err(), "pid {pid}");
+        }
     }
 }

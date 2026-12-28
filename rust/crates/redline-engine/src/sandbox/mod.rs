@@ -1,5 +1,7 @@
 //! Full Linux sandbox for adapters: `net`, `mount`, `pid` and `user`
 //! namespaces, an empty root, no host `$HOME`, `/run`, D-Bus or `docker.sock`.
+//! The only host data inside are copies below the dedicated directory of one
+//! run.
 //!
 //! The builder produces an argument list for `bwrap`; nothing is passed
 //! through a shell.
@@ -16,6 +18,17 @@ pub const CA_ENV_NAMES: &[&str] = &["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE
 /// Inside the sandbox the ephemeral CA is mounted here.
 pub const CA_CONTAINER_PATH: &str = "/etc/oxi-redline/ca.pem";
 /// Clean environment variables an adapter may receive.
+/// Directories of `$HOME` that hold credentials; no run lives inside them.
+const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config", ".docker", ".kube"];
+/// System trees a run directory never belongs to.
+const SYSTEM_TREES: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys",
+    "/usr", "/var/run",
+];
+/// Shared directories: a run directory may be created inside them, never be one.
+const SHARED_DIRS: &[&str] = &["/", "/home", "/tmp", "/var", "/var/tmp"];
+/// Upper bound of entries in the trees that are mounted.
+const MAX_MOUNT_ENTRIES: usize = 100_000;
 const ENV_ALLOWLIST: &[&str] = &[
     "LANG",
     "LC_ALL",
@@ -54,6 +67,8 @@ impl std::error::Error for SandboxError {}
 pub struct SandboxSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Directory created for this run. Every mounted path lies inside it.
+    pub run_root: PathBuf,
     /// Copy of the inputs, mounted read-only at `/work/input`.
     pub input_dir: PathBuf,
     /// Writable copy of the work directory, mounted at `/work`.
@@ -89,15 +104,35 @@ impl SandboxSpec {
                 return Err(SandboxError::ForbiddenEnv(name.clone()));
             }
         }
-        check_mount_source(&self.input_dir)?;
-        check_mount_source(&self.work_dir)?;
-        if let Some(ca) = &self.ca_file {
-            check_mount_source(ca)?;
-        }
+        self.mounts()?;
         if self.proxy_url.contains(['\r', '\n', '\0']) {
             return Err(SandboxError::ForbiddenEnv("proxy_url".to_owned()));
         }
         Ok(())
+    }
+
+    /// The canonical host paths that are mounted; `bwrap` gets these, not the
+    /// spelling of the caller.
+    fn mounts(&self) -> Result<Mounts, SandboxError> {
+        let root = check_run_root(&self.run_root)?;
+        let input = check_mount_source(&self.input_dir, &root)?;
+        let work = check_mount_source(&self.work_dir, &root)?;
+        let ca = self
+            .ca_file
+            .as_ref()
+            .map(|ca| check_mount_source(ca, &root))
+            .transpose()?;
+        // The work copy is writable: nothing read-only may be reachable there.
+        let overlap = input.starts_with(&work)
+            || work.starts_with(&input)
+            || ca.as_ref().is_some_and(|ca| ca.starts_with(&work));
+        if overlap {
+            return Err(forbidden(&work));
+        }
+        let mut budget = MAX_MOUNT_ENTRIES;
+        check_tree(&input, &mut budget)?;
+        check_tree(&work, &mut budget)?;
+        Ok(Mounts { input, work, ca })
     }
 
     /// Environment of the adapter, without any host variable.
@@ -129,6 +164,7 @@ impl SandboxSpec {
     /// mounted.
     pub fn bwrap_args(&self) -> Result<Vec<String>, SandboxError> {
         self.validate()?;
+        let mounts = self.mounts()?;
         let mut args = vec![
             "--unshare-all".to_owned(),
             "--die-with-parent".to_owned(),
@@ -150,7 +186,9 @@ impl SandboxSpec {
             "/lib64",
             "/etc/ld.so.cache",
             "/etc/alternatives",
-            "/etc/ssl",
+            // Public certificates only, never /etc/ssl/private.
+            "/etc/ssl/certs",
+            "/etc/ssl/openssl.cnf",
         ] {
             let path = Path::new(runtime);
             if path.exists() {
@@ -159,14 +197,15 @@ impl SandboxSpec {
                 args.push(runtime.to_owned());
             }
         }
-        // Inputs are read-only; the work copy is the only writable mount.
-        args.push("--ro-bind".to_owned());
-        args.push(self.input_dir.display().to_string());
-        args.push("/work/input".to_owned());
+        // The work copy is the only writable mount. It comes first: a later
+        // mount on /work would hide the read-only inputs below it.
         args.push("--bind".to_owned());
-        args.push(self.work_dir.display().to_string());
+        args.push(mounts.work.display().to_string());
         args.push("/work".to_owned());
-        if let Some(ca) = &self.ca_file {
+        args.push("--ro-bind".to_owned());
+        args.push(mounts.input.display().to_string());
+        args.push("/work/input".to_owned());
+        if let Some(ca) = &mounts.ca {
             args.push("--ro-bind".to_owned());
             args.push(ca.display().to_string());
             args.push(CA_CONTAINER_PATH.to_owned());
@@ -194,53 +233,81 @@ impl SandboxSpec {
     }
 }
 
-fn check_mount_source(path: &Path) -> Result<(), SandboxError> {
+struct Mounts {
+    input: PathBuf,
+    work: PathBuf,
+    ca: Option<PathBuf>,
+}
+
+fn forbidden(path: &Path) -> SandboxError {
+    SandboxError::ForbiddenMount(path.display().to_string())
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, SandboxError> {
     let text = path.to_string_lossy();
-    if text.is_empty() || !path.is_absolute() {
-        return Err(SandboxError::ForbiddenMount(text.into_owned()));
+    if !path.is_absolute()
+        || text.contains('\0')
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(forbidden(path));
     }
-    if text.contains('\0') || text.contains("..") {
-        return Err(SandboxError::ForbiddenMount(text.into_owned()));
-    }
-    let canonical =
-        std::fs::canonicalize(path).map_err(|_| SandboxError::MissingPath(text.into_owned()))?;
-    let canonical_text = canonical.to_string_lossy();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let forbidden_exact = [
-        "/",
-        "/run",
-        "/var/run",
-        "/proc",
-        "/sys",
-        "/root",
-        "/etc",
-        "/var/run/docker.sock",
-        "/run/docker.sock",
-    ];
-    if forbidden_exact
+    std::fs::canonicalize(path).map_err(|_| SandboxError::MissingPath(text.into_owned()))
+}
+
+/// The run directory must be a directory of its own: not the home directory or
+/// one of its parents, not a system tree, not a shared temporary directory.
+fn check_run_root(path: &Path) -> Result<PathBuf, SandboxError> {
+    let root = canonical(path)?;
+    // Without HOME it cannot be told apart from the run directory.
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| forbidden(&root))?;
+    let home = canonical(Path::new(&home))?;
+    let shared = SHARED_DIRS.iter().any(|dir| root == Path::new(dir));
+    let system = SYSTEM_TREES.iter().any(|tree| root.starts_with(tree));
+    let credentials = CREDENTIAL_DIRS
         .iter()
-        .any(|candidate| canonical == Path::new(candidate))
-    {
-        return Err(SandboxError::ForbiddenMount(canonical_text.into_owned()));
+        .any(|dir| root.starts_with(home.join(dir)));
+    if shared || system || credentials || home.starts_with(&root) || !root.is_dir() {
+        return Err(forbidden(&root));
     }
-    let forbidden_prefixes = ["/run/", "/var/run/", "/proc/", "/sys/", "/root/", "/etc/"];
-    if forbidden_prefixes
-        .iter()
-        .any(|prefix| canonical_text.starts_with(prefix))
-    {
-        return Err(SandboxError::ForbiddenMount(canonical_text.into_owned()));
+    Ok(root)
+}
+
+/// A mounted path lies strictly inside the run directory, after every symlink.
+fn check_mount_source(path: &Path, root: &Path) -> Result<PathBuf, SandboxError> {
+    let source = canonical(path)?;
+    if source == root || !source.starts_with(root) {
+        return Err(forbidden(&source));
     }
-    if canonical_text.ends_with("docker.sock")
-        || canonical_text.contains("/nscd/socket")
-        || canonical_text.contains("/dbus/")
-        || canonical_text.contains("/systemd/resolve")
-    {
-        return Err(SandboxError::ForbiddenMount(canonical_text.into_owned()));
+    let kind = std::fs::metadata(&source)
+        .map_err(|_| forbidden(&source))?
+        .file_type();
+    if !kind.is_dir() && !kind.is_file() {
+        return Err(forbidden(&source));
     }
-    if let Some(home) = home
-        && canonical == home
-    {
-        return Err(SandboxError::ForbiddenMount(canonical_text.into_owned()));
+    Ok(source)
+}
+
+/// Refuses sockets, devices and pipes anywhere in a mounted tree: a socket is a
+/// way out of the sandbox whatever its name is. Symlinks are not followed, they
+/// resolve inside the sandbox.
+fn check_tree(path: &Path, budget: &mut usize) -> Result<(), SandboxError> {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        *budget = budget.checked_sub(1).ok_or_else(|| forbidden(path))?;
+        let kind = std::fs::symlink_metadata(&current)
+            .map_err(|_| forbidden(&current))?
+            .file_type();
+        if kind.is_dir() {
+            for entry in std::fs::read_dir(&current).map_err(|_| forbidden(&current))? {
+                pending.push(entry.map_err(|_| forbidden(&current))?.path());
+            }
+        } else if !kind.is_file() && !kind.is_symlink() {
+            return Err(forbidden(&current));
+        }
     }
     Ok(())
 }
@@ -282,8 +349,14 @@ mod tests {
     use super::*;
 
     fn spec() -> SandboxSpec {
-        let root = std::env::temp_dir().join(format!(
-            "oxi-redline-sandbox-{}-{}",
+        // Short enough for a Unix socket path inside.
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!(
+            "rl-sb-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -296,6 +369,7 @@ mod tests {
         SandboxSpec {
             program: PathBuf::from("/usr/bin/python3"),
             args: vec!["-c".to_owned(), "print(1)".to_owned()],
+            run_root: root.clone(),
             input_dir: root.join("input"),
             work_dir: root.join("work"),
             proxy_url: "http://proxy.invalid:18080".to_owned(),
@@ -374,6 +448,110 @@ mod tests {
             spec.validate(),
             Err(SandboxError::ForbiddenMount(_))
         ));
+    }
+
+    fn refused(spec: &SandboxSpec) -> bool {
+        matches!(spec.validate(), Err(SandboxError::ForbiddenMount(_)))
+    }
+
+    /// B9: a parent of `$HOME`, the shared temporary directories and anything
+    /// outside the run directory are never mounted.
+    #[test]
+    fn mounts_stay_inside_the_dedicated_run_directory() {
+        let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let parent = home.parent().unwrap().to_path_buf();
+        let outside = spec();
+        for dir in [
+            parent.clone(),
+            home.clone(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/"),
+            outside.input_dir.clone(),
+        ] {
+            let mut as_input = spec();
+            as_input.input_dir = dir.clone();
+            assert!(refused(&as_input), "input {}", dir.display());
+            let mut as_work = spec();
+            as_work.work_dir = dir.clone();
+            assert!(refused(&as_work), "work {}", dir.display());
+        }
+        for root in [parent, home, PathBuf::from("/tmp"), PathBuf::from("/var")] {
+            let mut as_root = spec();
+            as_root.run_root = root.clone();
+            assert!(refused(&as_root), "run root {}", root.display());
+        }
+
+        // A symlink inside the run directory does not lead out of it.
+        let mut linked = spec();
+        let link = linked.run_root.join("link");
+        std::os::unix::fs::symlink(&outside.input_dir, &link).unwrap();
+        linked.input_dir = link;
+        assert!(refused(&linked));
+    }
+
+    #[test]
+    fn sockets_inside_a_mounted_tree_are_refused() {
+        let spec = spec();
+        let socket = spec.input_dir.join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(refused(&spec));
+    }
+
+    #[test]
+    fn writable_and_read_only_mounts_never_overlap() {
+        let mut nested = spec();
+        nested.work_dir = nested.run_root.clone().join("input");
+        assert!(refused(&nested));
+        let mut ca_in_work = spec();
+        let ca = ca_in_work.work_dir.join("ca.pem");
+        std::fs::write(&ca, "cert").unwrap();
+        ca_in_work.ca_file = Some(ca);
+        assert!(refused(&ca_in_work));
+    }
+
+    fn bwrap_works() -> bool {
+        std::process::Command::new("bwrap")
+            .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// Runs the real sandbox where the machine allows unprivileged namespaces.
+    #[test]
+    fn a_real_sandbox_has_no_network_and_read_only_inputs() {
+        if !bwrap_works() {
+            eprintln!("skipped: bwrap cannot create namespaces here");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut spec = spec();
+        spec.ca_file = None;
+        std::fs::write(spec.input_dir.join("data.txt"), "input").unwrap();
+        let host_canary = spec.run_root.join("canary.txt");
+        std::fs::write(&host_canary, "canary").unwrap();
+        spec.program = PathBuf::from("/bin/sh");
+        spec.args = vec![
+            "-c".to_owned(),
+            format!(
+                "test \"$(cat /work/input/data.txt)\" = input || exit 10; \
+                 if echo x > /work/input/data.txt 2>/dev/null; then exit 11; fi; \
+                 echo ok > /work/result || exit 12; \
+                 if test -e {canary}; then exit 13; fi; \
+                 if /usr/bin/python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 1)' 2>/dev/null; then exit 14; fi; \
+                 test \"$(tail -n +3 /proc/net/dev | grep -vc 'lo:')\" = 0 || exit 15",
+                canary = host_canary.display()
+            ),
+        ];
+        let status = spec.command().unwrap().status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(spec.work_dir.join("result").is_file());
+        assert_eq!(
+            std::fs::read_to_string(spec.input_dir.join("data.txt")).unwrap(),
+            "input"
+        );
     }
 
     #[test]
