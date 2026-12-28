@@ -181,7 +181,11 @@ pub async fn request(
         request = request.body(body.expose_secret().to_owned());
     }
     let mut response = request.send().await.map_err(classify)?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        return Err(Failure::TransientTarget);
+    }
+    if !status.is_success() {
         return Err(Target);
     }
     let h2 = response.version() == Version::HTTP_2;

@@ -129,6 +129,8 @@ impl User<'_> {
         };
         let mut seed = u64::from(self.id) + 1;
         let mut iteration = 0;
+        let min_pause = Duration::from_millis(100);
+        let mut pause = min_pause;
         loop {
             let path = render(&jwt.path, &variables(self.id, iteration), true)?;
             let lead = jwt.ahead_ms + draw(&mut seed) % (jwt.jitter_ms + 1);
@@ -155,7 +157,15 @@ impl User<'_> {
             self.run
                 .metrics
                 .sample(request, result.as_ref().map(|v| v.0).map_err(|e| *e));
+            // Retry only transient target failures through the normal budget.
+            // A rejected tunnel or unusable token must still cancel the run.
+            if matches!(result, Err(Failure::Timeout | Failure::TransientTarget)) {
+                sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(2));
+                continue;
+            }
             let (_, value, deadline) = result?;
+            pause = min_pause;
             token.send_replace(Some(SecretString::new(format!(
                 "Bearer {}",
                 value.expose_secret()

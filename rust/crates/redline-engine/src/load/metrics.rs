@@ -23,6 +23,7 @@ use super::Check;
 pub enum Failure {
     Proxy,
     Target,
+    TransientTarget,
     Timeout,
 }
 
@@ -63,31 +64,47 @@ impl Flight {
     }
 }
 
-/// While a VU is busy, account for expired slots at each window boundary
-/// and once more on return. Advancing the same cursor prevents double counts.
+/// Schedule of the next slot assigned to a VU.
 pub struct Arrival {
     pub next: Instant,
     pub period: Duration,
     pub iteration: u64,
 }
 
-impl Arrival {
-    fn advance(&mut self, w: &mut Window, start: Instant, now: Instant) {
-        let late = now.saturating_duration_since(self.next).as_nanos();
-        if late == 0 {
-            return;
-        }
-        let n = late.div_ceil(self.period.as_nanos()) as u64;
-        w.missed(start, now, self.next, self.period, n);
-        self.next += Duration::from_nanos((self.period.as_nanos() * u128::from(n)) as u64);
-        self.iteration += n;
+/// Keep the first missed slot fixed until this iteration ends. Each
+/// window observes the current age of all outstanding slots, but only
+/// newly missed slots increment the counter.
+struct Busy {
+    schedule: Arrival,
+    reported: u64,
+}
+
+impl Busy {
+    fn observe(&mut self, w: &mut Window, start: Instant, now: Instant) -> u64 {
+        let first = self.schedule.next;
+        let period = self.schedule.period;
+        let late = now.saturating_duration_since(first).as_nanos();
+        let slots = late.div_ceil(period.as_nanos()) as u64;
+        let measured = w.record_waits(start, now, first, period, slots);
+        w.counts.missed += measured.saturating_sub(self.reported);
+        self.reported = measured;
+        slots
+    }
+
+    fn finish(mut self, w: &mut Window, start: Instant, now: Instant) -> Arrival {
+        let slots = self.observe(w, start, now);
+        let mut schedule = self.schedule;
+        schedule.next +=
+            Duration::from_nanos((schedule.period.as_nanos() * u128::from(slots)) as u64);
+        schedule.iteration += slots;
+        schedule
     }
 }
 
 #[derive(Default)]
 struct Activity {
     pending: HashMap<Request, Flight>,
-    arrivals: HashMap<u32, Arrival>,
+    arrivals: HashMap<u32, Busy>,
 }
 
 struct Window {
@@ -135,14 +152,19 @@ impl Metrics {
             .expect("metrics")
             .activity
             .arrivals
-            .insert(id, next);
+            .insert(
+                id,
+                Busy {
+                    schedule: next,
+                    reported: 0,
+                },
+            );
     }
 
     pub fn finish_iteration(&self, id: u32) -> Arrival {
         let mut state = self.state.lock().expect("metrics");
-        let mut schedule = state.activity.arrivals.remove(&id).expect("active arrival");
-        schedule.advance(&mut state.window, self.start, Instant::now());
-        schedule
+        let busy = state.activity.arrivals.remove(&id).expect("active arrival");
+        busy.finish(&mut state.window, self.start, Instant::now())
     }
 
     pub fn begin(&self, request: Request, due: Option<Instant>, expected: Option<Duration>) {
@@ -172,7 +194,9 @@ impl Metrics {
         if flight.sent < self.start {
             match result {
                 Err(Failure::Proxy) => w.counts.proxy_errors += 1,
-                Err(_) if matches!(request, Request::Refresh(_)) => w.counts.errors += 1,
+                Err(Failure::Target) if matches!(request, Request::Refresh(_)) => {
+                    w.counts.errors += 1
+                }
                 _ => {}
             }
             return;
@@ -191,7 +215,7 @@ impl Metrics {
                 c.h2 += u64::from(h2);
             }
             Err(Failure::Proxy) => c.proxy_errors += 1,
-            Err(Failure::Target) => c.errors += 1,
+            Err(Failure::Target | Failure::TransientTarget) => c.errors += 1,
             Err(Failure::Timeout) => {
                 c.timeouts += 1;
                 c.errors += 1;
@@ -201,13 +225,8 @@ impl Metrics {
 
     #[cfg(test)]
     pub fn missed(&self, first: Instant, period: Duration, n: u64) {
-        self.state.lock().expect("metrics").window.missed(
-            self.start,
-            Instant::now(),
-            first,
-            period,
-            n,
-        );
+        let w = &mut self.state.lock().expect("metrics").window;
+        w.counts.missed += w.record_waits(self.start, Instant::now(), first, period, n);
     }
 
     pub fn proxy_failed(&self) {
@@ -249,8 +268,8 @@ impl Metrics {
         } = &mut *state;
         let terminal = stopped_at.is_some();
         let now = stopped_at.unwrap_or_else(Instant::now);
-        for cursor in activity.arrivals.values_mut() {
-            cursor.advance(w, self.start, now);
+        for busy in activity.arrivals.values_mut() {
+            busy.observe(w, self.start, now);
         }
         let mut in_flight = 0;
         let mut max_age = 0;
@@ -333,16 +352,16 @@ impl Metrics {
 impl Window {
     /// Reconstruct the waits for arrival slots that expired while this VU
     /// was busy. Use weighted midpoints for long gaps to bound work per stall.
-    fn missed(
+    fn record_waits(
         &mut self,
         start: Instant,
         now: Instant,
         first: Instant,
         period: Duration,
         mut n: u64,
-    ) {
+    ) -> u64 {
         if first >= now || now < start || n == 0 {
-            return;
+            return 0;
         }
         let step = period.as_nanos();
         let skipped = start
@@ -351,13 +370,12 @@ impl Window {
             .div_ceil(step);
         n = n.saturating_sub(skipped as u64);
         if n == 0 {
-            return;
+            return 0;
         }
         let oldest = now
             .duration_since(first)
             .as_nanos()
             .saturating_sub(skipped * step);
-        self.counts.missed += n;
         let width = n.div_ceil(512);
         let mut offset = 0;
         while offset < n {
@@ -368,6 +386,7 @@ impl Window {
                 .saturating_record_n((wait / 1000) as u64, count);
             offset += count;
         }
+        n
     }
 }
 

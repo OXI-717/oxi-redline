@@ -44,6 +44,8 @@ pub struct State {
     pub ws: AtomicUsize,
     pub tagged: AtomicUsize,
     pub refreshed: AtomicUsize,
+    pub fail_refresh_nth: AtomicUsize,
+    pub hang_refresh_nth: AtomicUsize,
     pub fractional_exp: AtomicBool,
     pub bearer: AtomicUsize,
     pub extracted: AtomicUsize,
@@ -174,8 +176,15 @@ async fn serve(socket: TcpStream, acceptor: TlsAcceptor, state: Arc<State>) {
                     .headers()
                     .get("authorization")
                     .is_some_and(|v| v == marker().as_str());
+            let mut hang_refresh = false;
             if refresh {
-                state.refreshed.fetch_add(1, Relaxed);
+                let attempt = state.refreshed.fetch_add(1, Relaxed) + 1;
+                if attempt == state.fail_refresh_nth.load(Relaxed) {
+                    let unavailable = http::Response::builder().status(503).body(()).unwrap();
+                    let _ = response.send_response(unavailable, true);
+                    continue;
+                }
+                hang_refresh = attempt == state.hang_refresh_nth.load(Relaxed);
             }
             if request
                 .headers()
@@ -187,7 +196,7 @@ async fn serve(socket: TcpStream, acceptor: TlsAcceptor, state: Arc<State>) {
             let fractional_exp = state.fractional_exp.load(Relaxed);
             let hang = state.hang_every.load(Relaxed);
             let delay = state.delay_every.load(Relaxed);
-            let hangs = hang != 0 && n.is_multiple_of(hang);
+            let hangs = hang_refresh || (hang != 0 && n.is_multiple_of(hang));
             if hangs {
                 state.hangs.fetch_add(1, Relaxed);
             }

@@ -235,6 +235,10 @@ async fn each_vu_keeps_http_and_ws_on_its_assigned_proxy() {
     let lab = Lab::new().await;
     let other = Arc::new(State::default());
     let mut input = lab.input(2);
+    // Allow several health polls while both TLS pairs start on a busy runner.
+    input.plan.duration_ms = 1200;
+    input.plan.watchdog.interval_ms = 400;
+    input.plan.watchdog.timeout_ms = 350;
     input.plan.additional_proxies.push(config::ProxyRoute {
         address: proxy(other.clone(), lab.target).await,
         health: health(other.clone(), true).await,
@@ -331,6 +335,8 @@ async fn regression_hanging_request_survives_windows_and_shutdown() {
         input.plan.duration_ms = 1200;
         input.plan.window_ms = 250;
         input.plan.request_timeout_ms = 10_000;
+        input.plan.watchdog.interval_ms = 400;
+        input.plan.watchdog.timeout_ms = 350;
         if arrival {
             input.plan.model = config::Model::ArrivalRate {
                 iterations_per_second: 50,
@@ -530,4 +536,98 @@ fn regression_draining_does_not_add_arrivals() {
     );
     let last = metrics.terminal(100, cutoff);
     assert_eq!(last.labels["missed_arrivals"], "4");
+}
+
+#[test]
+fn regression_stall_p99_spans_six_windows_without_recounting_slots() {
+    // At 500 arrivals/s each half-second window adds 250 missed slots.
+    // The last window sees the entire three-second wait, even at shutdown.
+    for terminal in [true, false] {
+        let start = Instant::now() - Duration::from_secs(3);
+        let metrics = Metrics::new(start);
+        let period = Duration::from_millis(2);
+        metrics.start_iteration(
+            0,
+            metrics::Arrival {
+                next: start + period,
+                period,
+                iteration: 1,
+            },
+        );
+        let mut missed = 0;
+        for window in 1..=5 {
+            let sample = metrics.terminal(500, start + Duration::from_millis(window * 500));
+            missed += sample.labels["missed_arrivals"].parse::<u64>().unwrap();
+            assert_eq!(missed, window * 250 - 1);
+        }
+        let (last, expected) = if terminal {
+            (metrics.terminal(500, start + Duration::from_secs(3)), 1499)
+        } else {
+            let next = metrics.finish_iteration(0);
+            (metrics.snapshot(500), next.iteration - 1)
+        };
+        assert_eq!(
+            missed + last.labels["missed_arrivals"].parse::<u64>().unwrap(),
+            expected
+        );
+        assert!(
+            last.value >= 2_900_000.0,
+            "p99_us={} terminal={terminal}",
+            last.value
+        );
+    }
+}
+
+#[tokio::test]
+async fn regression_transient_refresh_failure_recovers() {
+    for timeout in [false, true] {
+        let lab = Lab::new().await;
+        if timeout {
+            lab.state.hang_refresh_nth.store(2, Relaxed);
+        } else {
+            lab.state.fail_refresh_nth.store(2, Relaxed);
+        }
+        let mut input = lab.input(1);
+        input.plan.websocket = None;
+        input.plan.model = config::Model::ArrivalRate {
+            iterations_per_second: 10,
+        };
+        input.plan.jwt = Some(refresh(750));
+        input.plan.duration_ms = 3000;
+        input.plan.window_ms = 500;
+        input.plan.request_timeout_ms = 600;
+        input.plan.watchdog.interval_ms = 400;
+        input.plan.watchdog.timeout_ms = 350;
+        let (ok, samples) = exercise(input).await;
+        assert!(ok, "refresh timeout={timeout}, last={:?}", samples.last());
+        assert!(lab.state.refreshed.load(Relaxed) >= 3);
+        assert_eq!(count(&samples, "target_errors"), 1);
+        assert_eq!(count(&samples, "timeouts"), u64::from(timeout));
+        assert_eq!(count(&samples, "proxy_errors"), 0);
+        assert!(lab.state.bearer.load(Relaxed) > 0);
+    }
+}
+
+#[tokio::test]
+async fn regression_stall_p99_survives_target_timeout() {
+    let lab = Lab::new().await;
+    lab.state.hang_every.store(2, Relaxed);
+    let mut input = lab.input(1);
+    input.plan.websocket = None;
+    input.plan.duration_ms = 4200;
+    input.plan.window_ms = 500;
+    input.plan.request_timeout_ms = 3000;
+    input.plan.watchdog.interval_ms = 400;
+    input.plan.watchdog.timeout_ms = 350;
+    input.plan.model = config::Model::ArrivalRate {
+        iterations_per_second: 200,
+    };
+    let (ok, samples) = exercise(input).await;
+    assert!(ok);
+    let window = samples
+        .iter()
+        .find(|m| m.labels["timeouts"] == "1")
+        .expect("three-second timeout");
+    assert!(window.value >= 2_900_000.0, "p99_us={}", window.value);
+    assert!(count(&samples, "missed_arrivals") >= 580);
 }
