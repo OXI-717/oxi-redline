@@ -148,14 +148,21 @@ export class ProviderSession {
 
   /** Runs one job until its commit and returns the balances the host verified. */
   async run(request: RunRequest, handlers: RunHandlers): Promise<RunResult> {
-    return this.guard(async () => {
+    const deadline = Date.parse(request.deadline_utc);
+    const checkDeadline = () => {
+      if (Date.now() >= deadline) throw new ProviderTimeout("run deadline exceeded");
+    };
+    const execute = async () => {
+      checkDeadline();
       this.send({ ...this.envelope("run_start"), ...request });
       const counts = { evidence: 0, findings: 0, coverage: 0 };
       const metrics = new Map<string, { second: number; count: number }>();
       let dropped = 0;
       let expected = request.resume_from_seq + 1;
       for (;;) {
+        checkDeadline();
         const frame = await this.receiveWithPing();
+        checkDeadline();
         if (frame.seq !== expected) throw new ProtocolViolation(`expected seq ${expected}, received ${frame.seq}`);
         expected += 1;
         switch (frame.type) {
@@ -201,10 +208,29 @@ export class ProviderSession {
               }
             }
             await this.expectExit();
+            checkDeadline();
             return { outcome: frame.outcome, counts, metrics_dropped: dropped };
           default:
             throw new ProtocolViolation(`unexpected ${frame.type} during a run`);
         }
+      }
+    };
+
+    return this.guard(async () => {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        const arm = () => {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return reject(new ProviderTimeout("run deadline exceeded"));
+          // Longer delays overflow Node's signed 32-bit timer range.
+          timer = setTimeout(arm, Math.min(remaining, 0x7fffffff));
+        };
+        if (Number.isFinite(deadline)) arm();
+      });
+      try {
+        return await Promise.race([execute(), timeout]);
+      } finally {
+        clearTimeout(timer);
       }
     });
   }
@@ -324,7 +350,7 @@ export class ProviderSession {
       return result;
     } catch (error) {
       const reason = this.abortReason ?? error;
-      await this.abort("the session failed");
+      await this.abort(reason instanceof ProviderTimeout ? reason.message : "the session failed");
       throw reason;
     }
   }

@@ -11,7 +11,7 @@ import { migrateTestDatabase, openTestDatabase } from "../storage/testing";
 import { approvalKey, discoverProviders, mergeAnnouncements, parseApprovals, parseDescriptor } from "./descriptors";
 import { ProviderHost } from "./host";
 import { LineDecoder } from "./ndjson";
-import { ProviderSession, type RunRequest } from "./session";
+import { ProviderSession, ProviderTimeout, type RunRequest } from "./session";
 import { scriptedProvider, toToml } from "./testing";
 
 const RUN = "run_00000000demo";
@@ -22,7 +22,7 @@ const REQUEST: RunRequest = {
   level: "L1",
   resume_token: null,
   resume_from_seq: 0,
-  deadline_utc: "2026-01-15T12:00:00Z",
+  deadline_utc: new Date(Date.now() + 120_000).toISOString(),
   parameters: { samples: 3 },
 };
 const EVIDENCE = JSON.stringify(fixture("evidence-record.valid.http-exchange"));
@@ -270,12 +270,63 @@ describe("session", () => {
 
 describe.runIf(process.platform === "linux")("process group", () => {
   /** A provider and a child that both ignore SIGTERM. */
-  const stubborn = (pidFile: string) => `
+  const stubborn = (pidFile: string, behavior = "await sleep(60000);") => `
     process.on("SIGTERM", () => {});
     const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});console.log('ready');setInterval(()=>{},1000)"], { stdio: ["ignore", "pipe", "ignore"] });
     await new Promise((resolve) => child.stdout.once("data", resolve));
     require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-    await sleep(60000);`;
+    ${behavior}`;
+
+  it.each([true, false])("clears the pending deadline timer (commit=%s)", async (commit) => {
+    const behavior = commit ? COMMIT(0, 0, 0) : "exit(0);";
+    const session = await ProviderSession.open(scriptedProvider(directory, "scripted", behavior), IDENTITY);
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const run = session.run(REQUEST, { onRecord: () => {} });
+      const timer = schedule.mock.results[0]!.value;
+      if (commit) await expect(run).resolves.toMatchObject({ outcome: "completed" });
+      else await expect(run).rejects.toThrow(/before its commit/);
+      expect(clear).toHaveBeenCalledWith(timer);
+    } finally {
+      schedule.mockRestore();
+      clear.mockRestore();
+      await session.close();
+    }
+  });
+
+  it("stops the entire group at the deadline despite continuous progress", async () => {
+    const pidFile = join(directory, "child.pid");
+    const behavior = stubborn(pidFile, `
+      for (;;) {
+        await send("on_progress", { phase: "probe", completed: 1, total: 2, message: null });
+        await sleep(10);
+      }`);
+    const session = await ProviderSession.open(scriptedProvider(directory, "scripted", behavior, { idle_timeout_ms: 1000 }), IDENTITY);
+    const onProgress = vi.fn();
+    try {
+      const deadline_utc = new Date(Date.now() + 300).toISOString();
+      const run = session.run({ ...REQUEST, deadline_utc }, { onRecord: () => {}, onProgress });
+      await expect(run).rejects.toThrow(new ProviderTimeout("run deadline exceeded"));
+      expect(onProgress.mock.calls.length).toBeGreaterThan(1);
+      const child = Number(readFileSync(pidFile, "utf8"));
+      for (let attempt = 0; attempt < 50 && isAlive(child); attempt += 1) await sleep(20);
+      expect([isAlive(session.pid), isAlive(child)]).toEqual([false, false]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("aborts an expired request before sending run_start", async () => {
+    const started = join(directory, "started");
+    const behavior = `require("node:fs").writeFileSync(${JSON.stringify(started)}, "");`;
+    const session = await ProviderSession.open(scriptedProvider(directory, "scripted", behavior), IDENTITY);
+    const deadline_utc = new Date(Date.now() - 1000).toISOString();
+    await expect(session.run({ ...REQUEST, deadline_utc }, { onRecord: () => {} }))
+      .rejects.toThrow(new ProviderTimeout("run deadline exceeded"));
+    expect(existsSync(started)).toBe(false);
+    expect(isAlive(session.pid)).toBe(false);
+  });
 
   it("escalates to SIGKILL for the provider and its children", async () => {
     const pidFile = join(directory, "child.pid");
