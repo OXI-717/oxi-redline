@@ -12,3 +12,15 @@ condition = "AND"
 regexTarget = "line"
 paths = ['(^|/)schemas/v1/fixtures/[a-z.-]+\.json$', '(^|/)src/contracts/fixtures\.generated\.ts$']
 regexes = ['"(dedup_key|finding_id)": "[0-9a-f]{64}"', '"resume_token": "rt_(0123456789abcdef){4}"']
+
+# One synthetic live-test constant that briefly landed as a quoted literal in
+# commit 7a30a6a and stays visible to whole-history scans. The head of the
+# branch assembles the value at runtime (randomBytes), so this exception only
+# covers that single historical line.
+[[allowlists]]
+description = "Synthetic gitleaks live-test token part (historical line, now runtime-generated)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['(^|/)src/adapters/sast/sast\.test\.ts$']
+regexes = ['secretPartC = "0123456789abcdefXYZ9876ABCD"']

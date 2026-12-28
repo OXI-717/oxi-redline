@@ -1,0 +1,760 @@
+import {
+  buildCoverageEntry,
+  buildFindingAndEvidence,
+  deduplicateResult,
+  normalizeAssetPath,
+  type ConfigAuditOptions,
+  type ConfigAuditResult,
+  type FindingDraft,
+} from "./types";
+
+export interface ComposePortBinding {
+  raw: string;
+  hostIp: string | null;
+  hostPort: number | null;
+  containerPort: number | null;
+  /** Present when the container side of the binding is a port range (e.g. "5430-5440:5432"). */
+  containerPortRange?: { start: number; end: number };
+  line: number;
+}
+
+export interface ComposeService {
+  name: string;
+  line: number;
+  image: string | null;
+  privileged: boolean;
+  privilegedLine: number | null;
+  networkMode: string | null;
+  networkModeLine: number | null;
+  ports: ComposePortBinding[];
+  volumes: { raw: string; line: number }[];
+  /** Long-syntax volume mounts (`- type: bind` with `source:`/`target:`). */
+  longVolumes: { source: string | null; target: string | null; line: number }[];
+}
+
+export interface ComposeParseResult {
+  services: ComposeService[];
+  /**
+   * YAML constructs the deterministic line-based parser cannot evaluate
+   * (alias references, merge keys, unrecognized service lines). Coverage must report `no_data`
+   * instead of claiming a full pass while these are present.
+   */
+  unsupportedConstructs: string[];
+}
+
+const SENSITIVE_DB_PORTS = new Map<number, string>([
+  [5432, "PostgreSQL"],
+  [3306, "MySQL/MariaDB"],
+  [27017, "MongoDB"],
+  [6379, "Redis"],
+  [9200, "Elasticsearch HTTP"],
+  [9300, "Elasticsearch Transport"],
+  [5672, "RabbitMQ AMQP"],
+  [11211, "Memcached"],
+  [1433, "MS SQL Server"],
+  [5984, "CouchDB"],
+  [2379, "etcd"],
+  [9042, "Cassandra"],
+]);
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
+const PORT_RANGE_RE = /^(\d+)-(\d+)$/;
+const MAX_RANGE_EXPANSION = 4096;
+
+function stripYamlComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle && line[i - 1] !== "\\") inDouble = !inDouble;
+    else if (ch === "#" && !inSingle && !inDouble && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function unquote(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+interface PortPart {
+  port: number | null;
+  range: { start: number; end: number } | null;
+}
+
+function parsePortPart(rawPart: string): PortPart {
+  const part = rawPart.trim();
+  const rangeMatch = PORT_RANGE_RE.exec(part);
+  if (rangeMatch) {
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= MAX_RANGE_EXPANSION) {
+      return { port: start, range: { start, end } };
+    }
+    return { port: null, range: null };
+  }
+  const single = Number(part);
+  return { port: Number.isFinite(single) ? single : null, range: null };
+}
+
+function parsePortShortSyntax(rawValue: string, line: number): ComposePortBinding {
+  const cleaned = unquote(rawValue).replace(/\/(tcp|udp|sctp)$/i, "");
+  // IPv6 host_ip form: [::1]:5432:5432 or [::]:5432:5432
+  const ipv6Match = /^(\[[^\]]+\]):(.+):(.+)$/.exec(cleaned);
+  if (ipv6Match) {
+    const host = parsePortPart(ipv6Match[2]!);
+    const container = parsePortPart(ipv6Match[3]!);
+    return {
+      raw: rawValue,
+      hostIp: ipv6Match[1]!,
+      hostPort: host.port,
+      containerPort: container.port,
+      ...(container.range ? { containerPortRange: container.range } : {}),
+      line,
+    };
+  }
+  // Wildcard IPv6 :::5432:5432
+  const wildcardV6 = /^:::(.+):(.+)$/.exec(cleaned);
+  if (wildcardV6) {
+    const host = parsePortPart(wildcardV6[1]!);
+    const container = parsePortPart(wildcardV6[2]!);
+    return {
+      raw: rawValue,
+      hostIp: "::",
+      hostPort: host.port,
+      containerPort: container.port,
+      ...(container.range ? { containerPortRange: container.range } : {}),
+      line,
+    };
+  }
+  const parts = cleaned.split(":");
+  if (parts.length === 3) {
+    const host = parsePortPart(parts[1]!);
+    const container = parsePortPart(parts[2]!);
+    return {
+      raw: rawValue,
+      hostIp: parts[0]! || "0.0.0.0",
+      hostPort: host.port,
+      containerPort: container.port,
+      ...(container.range ? { containerPortRange: container.range } : {}),
+      line,
+    };
+  }
+  if (parts.length === 2) {
+    const host = parsePortPart(parts[0]!);
+    const container = parsePortPart(parts[1]!);
+    return {
+      raw: rawValue,
+      hostIp: null, // Docker defaults unspecified host_ip to 0.0.0.0 (and ::)
+      hostPort: host.port,
+      containerPort: container.port,
+      ...(container.range ? { containerPortRange: container.range } : {}),
+      line,
+    };
+  }
+  const single = parsePortPart(cleaned);
+  return {
+    raw: rawValue,
+    hostIp: null,
+    hostPort: single.port,
+    containerPort: single.port,
+    ...(single.range ? { containerPortRange: single.range } : {}),
+    line,
+  };
+}
+
+
+interface LongPortAccumulator {
+  hostIp: string | null;
+  hostPort: number | null;
+  containerPort: number | null;
+  containerPortRange: { start: number; end: number } | null;
+  line: number;
+}
+
+function applyLongPortField(port: LongPortAccumulator, key: string, rawVal: string): void {
+  const val = unquote(rawVal);
+  if (key === "host_ip") {
+    port.hostIp = val;
+  } else if (key === "published") {
+    const parsed = parsePortPart(val);
+    port.hostPort = parsed.port;
+  } else if (key === "target") {
+    const parsed = parsePortPart(val);
+    port.containerPort = parsed.port;
+    port.containerPortRange = parsed.range;
+  }
+}
+
+/** Drops a leading YAML anchor: `&name value` means `value`. */
+function stripAnchor(value: string): string {
+  return value.trim().replace(/^&[^\s,[\]{}]+(?:\s+|$)/, "");
+}
+
+/**
+ * Splits the body of a flow collection at its top-level commas, respecting
+ * quotes and nesting. `end` is the offset of the bracket that closes the
+ * enclosing collection, or -1 when `text` holds only its body.
+ */
+function scanFlow(text: string): { items: string[]; end: number; balanced: boolean } {
+  const items: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let current = "";
+  let end = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote !== "") {
+      if (ch === "\\" && quote === '"') {
+        current += ch + (text[i + 1] ?? "");
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === "]" || ch === "}") {
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      items.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  items.push(current.trim());
+  return { items: items.filter((item) => item.length > 0), end, balanced: depth === 0 && quote === "" };
+}
+
+/**
+ * Parses a flow mapping like `{target: 5432, published: 5432}`. Null when any
+ * part of it is not a plain `key: value` pair (merge keys included).
+ */
+function parseFlowMapping(item: string): Map<string, string> | null {
+  const trimmed = item.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const scan = scanFlow(trimmed.slice(1, -1));
+  if (!scan.balanced || scan.end !== -1) return null;
+  const map = new Map<string, string>();
+  for (const chunk of scan.items) {
+    const kv = /^("[^"]*"|'[^']*'|[A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(chunk);
+    if (!kv) return null;
+    map.set(unquote(kv[1]!), stripAnchor(kv[2]!));
+  }
+  return map;
+}
+
+export function parseDockerCompose(content: string): ComposeParseResult {
+  const lines = content.split(/\r?\n/);
+  const services: ComposeService[] = [];
+  const unsupportedConstructs: string[] = [];
+
+  let inServices = false;
+  let servicesIndent = -1;
+  let currentService: ComposeService | null = null;
+  let serviceIndent = -1;
+  /** Indent of the current service's own properties. */
+  let propertyIndent = -1;
+  let activeListKey: "ports" | "volumes" | null = null;
+  let activeListIndent = -1;
+  let currentLongPort: LongPortAccumulator | null = null;
+  let currentLongVolume: { source: string | null; target: string | null; line: number } | null = null;
+  // Multiline inline arrays: `ports: [\n  "5432:5432"\n]`
+  let flowArray = { key: null as "ports" | "volumes" | null, buffer: "" };
+
+  const flushLongPort = (): void => {
+    if (currentService && currentLongPort) {
+      currentService.ports.push({
+        raw: `${currentLongPort.hostIp ?? "0.0.0.0"}:${currentLongPort.hostPort ?? "?"}:${currentLongPort.containerPort ?? "?"}`,
+        hostIp: currentLongPort.hostIp,
+        hostPort: currentLongPort.hostPort,
+        containerPort: currentLongPort.containerPort,
+        ...(currentLongPort.containerPortRange ? { containerPortRange: currentLongPort.containerPortRange } : {}),
+        line: currentLongPort.line,
+      });
+      currentLongPort = null;
+    }
+  };
+
+  const flushLongVolume = (): void => {
+    if (currentService && currentLongVolume) {
+      currentService.longVolumes.push(currentLongVolume);
+      currentLongVolume = null;
+    }
+  };
+
+  const pushLongPort = (flow: Map<string, string>, lineNum: number): void => {
+    const accumulator: LongPortAccumulator = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
+    for (const [key, value] of flow) applyLongPortField(accumulator, key, value);
+    currentLongPort = accumulator;
+    flushLongPort();
+  };
+
+  /** Parses the items of a flow array body (`"a:1", {target: 2}`). */
+  const parseFlowArrayItems = (inner: string, lineNum: number, key: "ports" | "volumes"): void => {
+    if (!currentService) return;
+    const scan = scanFlow(inner);
+    if (!scan.balanced) unsupportedConstructs.push(`unreadable ${key} list at line ${lineNum}`);
+    for (const raw of scan.items) {
+      const entry = stripAnchor(raw);
+      if (entry.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+      } else if (entry.startsWith("{")) {
+        const flow = parseFlowMapping(entry);
+        if (flow === null) unsupportedConstructs.push(`unreadable ${key} entry at line ${lineNum}`);
+        else if (key === "ports") pushLongPort(flow, lineNum);
+        else currentService.longVolumes.push({ source: unquote(flow.get("source") ?? "") || null, target: unquote(flow.get("target") ?? "") || null, line: lineNum });
+      } else {
+        const item = unquote(entry);
+        if (item.length === 0) continue;
+        if (key === "ports") currentService.ports.push(parsePortShortSyntax(item, lineNum));
+        else currentService.volumes.push({ raw: item, line: lineNum });
+      }
+    }
+  };
+
+  /** A whole service written as a flow mapping. */
+  const applyFlowService = (service: ComposeService, text: string, lineNum: number): void => {
+    const flow = parseFlowMapping(text);
+    if (flow === null) {
+      unsupportedConstructs.push(`unreadable flow mapping of service ${service.name} at line ${lineNum}`);
+      return;
+    }
+    for (const [key, value] of flow) {
+      if (!["image", "privileged", "network_mode", "ports", "volumes"].includes(key)) continue;
+      const val = unquote(value);
+      if (value.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+      } else if (key === "image") {
+        service.image = val;
+      } else if (key === "privileged") {
+        service.privileged = val.toLowerCase() === "true";
+        service.privilegedLine = lineNum;
+      } else if (key === "network_mode") {
+        service.networkMode = val;
+        service.networkModeLine = lineNum;
+      } else if (value.startsWith("[") && value.endsWith("]")) {
+        parseFlowArrayItems(value.slice(1, -1), lineNum, key as "ports" | "volumes");
+      } else {
+        unsupportedConstructs.push(`unreadable ${key} value at line ${lineNum}`);
+      }
+    }
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx]!;
+    const stripped = stripYamlComment(rawLine);
+    if (stripped.trim() === "") continue;
+
+    const indent = stripped.search(/\S/);
+    const trimmed = stripped.trim();
+    const lineNum = idx + 1;
+
+    // Multiline inline array continuation.
+    if (flowArray.key !== null) {
+      flowArray.buffer += flowArray.buffer.length > 0 ? ` ${trimmed}` : trimmed;
+      const closeIdx = scanFlow(flowArray.buffer.slice(1)).end;
+      if (closeIdx !== -1) {
+        const inner = flowArray.buffer.slice(1, closeIdx + 1);
+        parseFlowArrayItems(inner, lineNum, flowArray.key);
+        flowArray = { key: null, buffer: "" };
+      }
+      continue;
+    }
+
+    if (!inServices) {
+      if (indent === 0 && /^services\s*:/.test(trimmed)) {
+        inServices = true;
+        servicesIndent = indent;
+      }
+      continue;
+    }
+
+    // A YAML document marker ends the services map like any top-level key.
+    if (indent <= servicesIndent && (!trimmed.startsWith("-") || trimmed.startsWith("---"))) {
+      flushLongPort();
+      flushLongVolume();
+      inServices = false;
+      currentService = null;
+      activeListKey = null;
+      continue;
+    }
+
+    if (serviceIndent === -1 || indent <= serviceIndent) {
+      // Every line at this level must be a service we can read: `db:`,
+      // `db: &anchor`, `db: &anchor {flow mapping}`. Anything else (an alias,
+      // a tag, a scalar, a multiline flow mapping) may publish ports unseen.
+      flushLongPort();
+      flushLongVolume();
+      activeListKey = null;
+      currentService = null;
+      if (serviceIndent === -1) serviceIndent = indent;
+      const svcMatch = indent === serviceIndent ? /^("[^"]*"|'[^']*'|[A-Za-z0-9._-]+)\s*:(?:\s+(.*))?$/.exec(trimmed) : null;
+      const value = stripAnchor(svcMatch?.[2] ?? "");
+      if (svcMatch === null || (value !== "" && !(value.startsWith("{") && value.endsWith("}")))) {
+        const what = value.startsWith("*") ? `service alias reference ${value}` : "unrecognized service line";
+        unsupportedConstructs.push(`${what} at line ${lineNum}`);
+        continue;
+      }
+      currentService = {
+        name: unquote(svcMatch[1]!),
+        line: lineNum,
+        image: null,
+        privileged: false,
+        privilegedLine: null,
+        networkMode: null,
+        networkModeLine: null,
+        ports: [],
+        volumes: [],
+        longVolumes: [],
+      };
+      services.push(currentService);
+      propertyIndent = -1;
+      if (value !== "") applyFlowService(currentService, value, lineNum);
+      continue;
+    }
+
+    if (!currentService) continue;
+    if (propertyIndent === -1) propertyIndent = indent;
+
+    // Property directly under service
+    if (indent > serviceIndent && activeListKey !== null && indent <= activeListIndent && !trimmed.startsWith("-")) {
+      flushLongPort();
+      flushLongVolume();
+      activeListKey = null;
+    }
+
+    if (activeListKey === "ports" && indent >= activeListIndent) {
+      if (trimmed.startsWith("-")) {
+        flushLongPort();
+        // Strip a leading YAML anchor on the list item: `- &p "5432:5432"`.
+        const item = stripAnchor(trimmed.slice(1));
+        if (item.startsWith("*")) {
+          unsupportedConstructs.push(`ports alias reference at line ${lineNum}`);
+          continue;
+        }
+        if (item.startsWith("{")) {
+          const flow = parseFlowMapping(item);
+          if (flow === null) unsupportedConstructs.push(`unreadable ports entry at line ${lineNum}`);
+          else pushLongPort(flow, lineNum);
+          continue;
+        }
+        const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(item);
+        // ANY key starts a long-syntax port entry (name:, app_protocol:, …);
+        // unknown keys are simply ignored by applyLongPortField.
+        if (kvMatch) {
+          currentLongPort = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
+          applyLongPortField(currentLongPort, kvMatch[1]!, kvMatch[2]!);
+        } else if (item.length > 0) {
+          currentService.ports.push(parsePortShortSyntax(item, lineNum));
+        }
+        continue;
+      }
+      if (currentLongPort) {
+        const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(trimmed);
+        if (kvMatch) {
+          applyLongPortField(currentLongPort, kvMatch[1]!, kvMatch[2]!);
+          continue;
+        }
+      }
+    }
+
+    if (activeListKey === "volumes" && indent >= activeListIndent && trimmed.startsWith("-")) {
+      const item = stripAnchor(trimmed.slice(1));
+      if (item.startsWith("*")) {
+        unsupportedConstructs.push(`volumes alias reference at line ${lineNum}`);
+        continue;
+      }
+      if (item.startsWith("{")) {
+        parseFlowArrayItems(item, lineNum, "volumes");
+        continue;
+      }
+      const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(item);
+      // ANY key starts a long-syntax volume entry.
+      if (kvMatch) {
+        flushLongVolume();
+        currentLongVolume = {
+          source: kvMatch[1] === "source" ? unquote(kvMatch[2]!) : null,
+          target: null,
+          line: lineNum,
+        };
+      } else if (item.length > 0) {
+        flushLongVolume();
+        currentService.volumes.push({ raw: unquote(item), line: lineNum });
+      }
+      continue;
+    }
+
+    if (activeListKey === "volumes" && currentLongVolume && indent >= activeListIndent) {
+      const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(trimmed);
+      if (kvMatch) {
+        if (kvMatch[1] === "source") currentLongVolume.source = unquote(kvMatch[2]!);
+        else if (kvMatch[1] === "target") currentLongVolume.target = unquote(kvMatch[2]!);
+        continue;
+      }
+    }
+
+    // A service body or list written as an alias or flow collection on its own line.
+    if ((indent === propertyIndent && /^[{*?]/.test(trimmed)) || (activeListKey !== null && /^[[*]/.test(trimmed))) {
+      unsupportedConstructs.push(`unrecognized service content at line ${lineNum}`);
+      continue;
+    }
+
+    const propMatch = /^("[^"]*"|'[^']*'|[a-zA-Z0-9_-]+|<<)\s*:\s*(.*)$/.exec(trimmed);
+    if (propMatch) {
+      const key = unquote(propMatch[1]!);
+      if (key === "<<") {
+        unsupportedConstructs.push(`YAML merge key at line ${lineNum}`);
+        continue;
+      }
+      const val = unquote(stripAnchor(propMatch[2]!));
+      if (["image", "privileged", "network_mode"].includes(key) && val.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+        continue;
+      }
+      if (key === "ports") {
+        flushLongPort();
+        flushLongVolume();
+        activeListKey = "ports";
+        activeListIndent = indent;
+        if (val.startsWith("*")) {
+          unsupportedConstructs.push(`ports alias reference at line ${lineNum}`);
+          activeListKey = null;
+          continue;
+        }
+        // Inline YAML array: ports: ["5432:5432"] — may continue on the
+        // following lines (`ports: [\n  "5432:5432"\n]`).
+        if (val.startsWith("[") && val.endsWith("]")) {
+          parseFlowArrayItems(val.slice(1, -1), lineNum, "ports");
+          activeListKey = null;
+        } else if (val.startsWith("[") && !val.endsWith("]")) {
+          flowArray = { key: "ports", buffer: val };
+        } else if (val !== "" && indent === propertyIndent) {
+          unsupportedConstructs.push(`unreadable ports value at line ${lineNum}`);
+          activeListKey = null;
+        }
+      } else if (key === "volumes") {
+        flushLongPort();
+        flushLongVolume();
+        activeListKey = "volumes";
+        activeListIndent = indent;
+        if (val.startsWith("*")) {
+          unsupportedConstructs.push(`volumes alias reference at line ${lineNum}`);
+          activeListKey = null;
+          continue;
+        }
+        if (val.startsWith("[") && val.endsWith("]")) {
+          parseFlowArrayItems(val.slice(1, -1), lineNum, "volumes");
+          activeListKey = null;
+        } else if (val.startsWith("[") && !val.endsWith("]")) {
+          flowArray = { key: "volumes", buffer: val };
+        } else if (val !== "" && indent === propertyIndent) {
+          unsupportedConstructs.push(`unreadable volumes value at line ${lineNum}`);
+          activeListKey = null;
+        }
+      } else if (key === "image") {
+        currentService.image = val;
+      } else if (key === "privileged") {
+        currentService.privileged = val.toLowerCase() === "true";
+        currentService.privilegedLine = lineNum;
+      } else if (key === "network_mode") {
+        currentService.networkMode = val;
+        currentService.networkModeLine = lineNum;
+      } else {
+        activeListKey = null;
+      }
+    }
+  }
+
+  flushLongPort();
+  flushLongVolume();
+  if (flowArray.key !== null) unsupportedConstructs.push(`unterminated ${flowArray.key} list`);
+  return { services, unsupportedConstructs };
+}
+
+function isWildcardOrPublicHostIp(hostIp: string | null): boolean {
+  if (hostIp === null || hostIp === "" || hostIp === "0.0.0.0" || hostIp === "::" || hostIp === "[::]" || hostIp === "*") {
+    return true;
+  }
+  return !LOOPBACK_HOSTS.has(hostIp.toLowerCase());
+}
+
+function isPrivateNonLoopbackIp(hostIp: string | null): boolean {
+  if (!hostIp) return false;
+  return /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(hostIp);
+}
+
+function expandContainerPorts(binding: ComposePortBinding): number[] {
+  if (binding.containerPortRange) {
+    const ports: number[] = [];
+    for (let p = binding.containerPortRange.start; p <= binding.containerPortRange.end && ports.length < MAX_RANGE_EXPANSION; p += 1) {
+      ports.push(p);
+    }
+    return ports;
+  }
+  const port = binding.containerPort ?? binding.hostPort;
+  return port === null ? [] : [port];
+}
+
+function snippet(lines: readonly string[], lineNumber: number): string {
+  const start = Math.max(0, lineNumber - 3);
+  const end = Math.min(lines.length, lineNumber + 2);
+  return lines
+    .slice(start, end)
+    .map((line, i) => `${start + i + 1}: ${line}`)
+    .join("\n");
+}
+
+export function auditDockerCompose(
+  filePath: string,
+  content: string,
+  options: ConfigAuditOptions,
+): ConfigAuditResult {
+  const normPath = normalizeAssetPath(filePath);
+  const asset = options.asset ?? normPath;
+  const lines = content.split(/\r?\n/);
+  const { services, unsupportedConstructs } = parseDockerCompose(content);
+  const drafts: FindingDraft[] = [];
+
+  for (const service of services) {
+    for (const binding of service.ports) {
+      const portsToCheck = expandContainerPorts(binding);
+      const sensitiveHits = portsToCheck
+        .map((port) => ({ port, name: SENSITIVE_DB_PORTS.get(port) ?? null }))
+        .filter((hit) => hit.name !== null);
+      if (sensitiveHits.length > 0 && isWildcardOrPublicHostIp(binding.hostIp) && !isPrivateNonLoopbackIp(binding.hostIp)) {
+        const hit = sensitiveHits[0]!;
+        const effectiveHost = binding.hostIp ?? "0.0.0.0";
+        const rangeNote = binding.containerPortRange
+          ? ` range ${binding.containerPortRange.start}-${binding.containerPortRange.end}`
+          : "";
+        drafts.push({
+          attackClass: "config/docker-port-ufw-bypass",
+          asset,
+          location: `${normPath}:${binding.line}`,
+          payload: `service=${service.name} binding=${effectiveHost}:${binding.hostPort ?? hit.port}->${hit.port}${rangeNote} (${hit.name})`,
+          title: `Database port ${hit.port} (${hit.name}) published on ${effectiveHost} in service ${service.name} (bypasses ufw)`,
+          severity: "critical",
+          remediation: `Bind ${service.name} port ${hit.port} strictly to loopback (e.g., "127.0.0.1:${binding.hostPort ?? hit.port}:${hit.port}") or remove host port publication and use an internal Docker network, and enforce DOCKER-USER firewall rules.`,
+          rawEvidence: snippet(lines, binding.line),
+          sourceTool: "redline-config-compose",
+          commandArgv: ["redline-config-compose", "--file", normPath],
+        });
+      }
+    }
+
+    if (service.privileged && service.privilegedLine !== null) {
+      drafts.push({
+        attackClass: "config/docker-privileged-container",
+        asset,
+        location: `${normPath}:${service.privilegedLine}`,
+        payload: `service=${service.name} privileged=true`,
+        title: `Privileged container enabled for service ${service.name}`,
+        severity: "high",
+        remediation: "Remove `privileged: true` and grant only the minimum required Linux capabilities via `cap_add` after `cap_drop: [ALL]`.",
+        rawEvidence: snippet(lines, service.privilegedLine),
+        sourceTool: "redline-config-compose",
+        commandArgv: ["redline-config-compose", "--file", normPath],
+      });
+    }
+
+    // Host networking publishes every container-listening port directly on
+    // the host's interfaces, bypassing any port-mapping isolation and ufw.
+    if (service.networkMode !== null && service.networkMode.toLowerCase() === "host" && service.networkModeLine !== null) {
+      drafts.push({
+        attackClass: "config/docker-network-mode-host",
+        asset,
+        location: `${normPath}:${service.networkModeLine}`,
+        payload: `service=${service.name} network_mode=host image=${service.image ?? "unknown"}`,
+        title: `Service ${service.name} uses host networking (ports bypass ufw and port isolation)`,
+        severity: "high",
+        remediation: `Remove \`network_mode: host\` from service ${service.name}; publish only the required ports bound to loopback and enforce DOCKER-USER firewall rules.`,
+        rawEvidence: snippet(lines, service.networkModeLine),
+        sourceTool: "redline-config-compose",
+        commandArgv: ["redline-config-compose", "--file", normPath],
+      });
+    }
+
+    for (const vol of service.volumes) {
+      if (vol.raw.includes("/var/run/docker.sock") || vol.raw.includes("/run/docker.sock")) {
+        drafts.push({
+          attackClass: "config/docker-socket-mount",
+          asset,
+          location: `${normPath}:${vol.line}`,
+          payload: `service=${service.name} volume=${vol.raw}`,
+          title: `Host Docker socket mounted into service ${service.name}`,
+          severity: "critical",
+          remediation: "Remove the host docker.sock mount; access to docker.sock grants root-equivalent control over the host.",
+          rawEvidence: snippet(lines, vol.line),
+          sourceTool: "redline-config-compose",
+          commandArgv: ["redline-config-compose", "--file", normPath],
+        });
+      }
+    }
+
+    for (const vol of service.longVolumes) {
+      const dockerSock =
+        (vol.source ?? "").includes("/var/run/docker.sock") ||
+        (vol.source ?? "").includes("/run/docker.sock") ||
+        (vol.target ?? "").includes("/var/run/docker.sock") ||
+        (vol.target ?? "").includes("/run/docker.sock");
+      if (dockerSock) {
+        drafts.push({
+          attackClass: "config/docker-socket-mount",
+          asset,
+          location: `${normPath}:${vol.line}`,
+          payload: `service=${service.name} long-syntax volume source=${vol.source ?? "?"} target=${vol.target ?? "?"}`,
+          title: `Host Docker socket mounted into service ${service.name}`,
+          severity: "critical",
+          remediation: "Remove the host docker.sock mount; access to docker.sock grants root-equivalent control over the host.",
+          rawEvidence: snippet(lines, vol.line),
+          sourceTool: "redline-config-compose",
+          commandArgv: ["redline-config-compose", "--file", normPath],
+        });
+      }
+    }
+  }
+
+  const built = drafts.map((draft) => buildFindingAndEvidence(options, draft));
+  const findings = built.map((b) => b.finding);
+  const evidence = built.map((b) => b.evidence);
+
+  const coverageStatus =
+    services.length === 0 || unsupportedConstructs.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass";
+  const coverageReason =
+    services.length === 0
+      ? "docker-compose file contained no parseable services"
+      : unsupportedConstructs.length > 0
+        ? `compose file uses YAML constructs the deterministic parser cannot evaluate: ${unsupportedConstructs.join("; ")}`
+        : findings.length > 0
+          ? `detected ${findings.length} docker-compose exposure issue(s)`
+          : null;
+
+  const coverage = [
+    buildCoverageEntry(
+      options,
+      `file:${normPath}`,
+      coverageStatus,
+      coverageReason,
+      evidence[0]?.evidence_id ?? null,
+      "redline-config-compose",
+    ),
+  ];
+
+  return deduplicateResult({ findings, evidence, coverage });
+}

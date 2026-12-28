@@ -1,0 +1,53 @@
+rules:
+  - id: oxi-redline.ts.mass-assignment
+    mode: taint
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      Unfiltered request body flows directly into object mutation or ORM
+      create/update call without explicit field allowlisting (CWE-915).
+    metadata:
+      cwe:
+        - "CWE-915: Improperly Controlled Modification of Dynamically-Determined Object Attributes"
+      category: security
+      confidence: HIGH
+      license: Apache-2.0
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: $REQ.body
+    pattern-sanitizers:
+      - pattern: pickAllowedFields($X, ...)
+      - pattern: $SCHEMA.parse($X)
+      - pattern: $SCHEMA.safeParse($X)
+    pattern-sinks:
+      - pattern: Object.assign($TARGET, $DATA)
+      - pattern: $MODEL.create($DATA)
+      - pattern: $MODEL.update($DATA, ...)
+      - pattern: $MODEL.findByIdAndUpdate($ID, $DATA, ...)
+
+  - id: oxi-redline.py.mass-assignment
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Unvalidated request JSON flows directly into dynamic attribute assignment
+      or ORM model construction without an explicit field allowlist (CWE-915).
+    metadata:
+      cwe:
+        - "CWE-915: Improperly Controlled Modification of Dynamically-Determined Object Attributes"
+      category: security
+      confidence: HIGH
+      license: Apache-2.0
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: request.get_json(...)
+      - pattern: request.json
+    pattern-sanitizers:
+      - pattern: filter_allowed_fields($X, ...)
+      - pattern: $SCHEMA.model_validate($X)
+    pattern-sinks:
+      - pattern: setattr($OBJ, $KEY, $VAL)
+      - pattern: $MODEL.objects.create(**$DATA)
+      - pattern: $MODEL(**$DATA)

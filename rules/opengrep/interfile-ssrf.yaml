@@ -1,0 +1,62 @@
+rules:
+  - id: oxi-redline.ts.interfile-ssrf
+    mode: taint
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      Untrusted request input flows into an outbound HTTP client call without
+      host/IP allowlist validation (potential SSRF, CWE-918).
+    metadata:
+      cwe:
+        - "CWE-918: Server-Side Request Forgery (SSRF)"
+      category: security
+      confidence: HIGH
+      license: Apache-2.0
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: $REQ.query.$PARAM
+      - pattern: $REQ.body.$PARAM
+      - pattern: $REQ.params.$PARAM
+      - pattern: $REQ.headers.$PARAM
+    pattern-sanitizers:
+      - pattern: assertAllowedOutboundUrl($X)
+      - pattern: validateAllowedHost($X)
+      - pattern: allowlistUrl($X)
+    pattern-sinks:
+      - pattern: fetch($URL, ...)
+      - pattern: axios.get($URL, ...)
+      - pattern: axios.post($URL, ...)
+      - pattern: axios($URL, ...)
+      - pattern: http.get($URL, ...)
+      - pattern: https.get($URL, ...)
+
+  - id: oxi-redline.py.interfile-ssrf
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Untrusted request parameter reaches an outbound HTTP client without
+      allowlist validation (potential SSRF, CWE-918).
+    metadata:
+      cwe:
+        - "CWE-918: Server-Side Request Forgery (SSRF)"
+      category: security
+      confidence: HIGH
+      license: Apache-2.0
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.json.get(...)
+      - pattern: request.form.get(...)
+      - pattern: request.query_params.get(...)
+    pattern-sanitizers:
+      - pattern: assert_allowed_outbound_url($X)
+      - pattern: validate_allowed_host($X)
+    pattern-sinks:
+      - pattern: requests.get($URL, ...)
+      - pattern: requests.post($URL, ...)
+      - pattern: httpx.get($URL, ...)
+      - pattern: httpx.post($URL, ...)
+      - pattern: urllib.request.urlopen($URL, ...)
