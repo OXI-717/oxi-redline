@@ -1,7 +1,10 @@
 //! `outpost-agent`: a minimal read-only agent for closed networks.
 //!
 //! It opens no listening port and accepts no commands from outside. In this
-//! release `hello` is complete; `check` and `self-test` freeze their interface.
+//! release local restore and receiver checks are explicit opt-ins.
+
+mod backup;
+mod health;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -16,7 +19,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Usage:
   outpost-agent hello [--stdio]
   outpost-agent check --module <name> [--module <name>]...
-  outpost-agent self-test
+  outpost-agent check --module backups --restore-stdin
+  outpost-agent self-test [--history-stdin]
   outpost-agent --version
 
 Modules: baseline, active-directory, docker-user, backups, vulnerabilities, osquery";
@@ -85,6 +89,35 @@ fn hello(stdio: bool) -> ExitCode {
     }
 }
 
+type Evaluator = fn(&[String], u64) -> Result<(String, bool), ()>;
+fn local(command: &'static str, evaluate: Evaluator) -> ExitCode {
+    let run = || {
+        let mut reader = redline_core::FrameReader::new(std::io::stdin().lock());
+        let mut lines = Vec::new();
+        while let Some(line) = reader.next_frame().map_err(|_| ())? {
+            if line.len() > 512 || lines.len() >= 1025 {
+                return Err(());
+            }
+            lines.push(line);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| ())?
+            .as_secs();
+        evaluate(&lines, now)
+    };
+    match run() {
+        Ok((line, passed)) => {
+            if writeln!(std::io::stdout().lock(), "{line}").is_err() || !passed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(()) => report(command, Err("invalid local input".into())),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -94,6 +127,8 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["hello"] => hello(false),
         ["hello", "--stdio"] => hello(true),
+        ["check", "--module", "backups", "--restore-stdin"] => local("check", backup::check),
+        ["self-test", "--history-stdin"] => local("self-test", health::evaluate),
         ["check", rest @ ..] => report("check", modules(rest)),
         ["self-test"] => report("self-test", Ok(Vec::new())),
         ["--version"] => {

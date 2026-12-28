@@ -49,3 +49,32 @@ fn unfinished_commands_never_look_successful() {
     assert_eq!(run(&[]).status.code(), Some(2));
     assert_eq!(run(&["exec", "id"]).status.code(), Some(2));
 }
+
+#[test]
+fn local_input_is_bounded_and_never_echoed() {
+    use std::io::Write;
+    for (input, code) in [
+        ("", 1),
+        ("private-input", 2),
+        ("private-input\n", 2),
+        (&format!("{}\n", "x".repeat(513)), 2),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_outpost-agent"))
+            .args(["check", "--module", "backups", "--restore-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(code));
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        assert!(!output.contains("private-input"));
+    }
+}
