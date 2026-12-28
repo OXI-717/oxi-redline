@@ -408,6 +408,8 @@ interface ReceiverGuard {
   prefixes: string[] | null;
   name: string;
   offset: number;
+  /** Whether a route at this offset uses the same receiver as the `.use()` call. */
+  appliesAt?: (routeOffset: number) => boolean;
 }
 
 interface FileExtraction {
@@ -438,11 +440,125 @@ class GuardRegistry {
    */
   guardFor(receiver: string, routePath: string, routeOffset: number): string | null {
     for (const guard of this.guards.get(receiver) ?? []) {
-      if (guard.offset >= routeOffset) continue;
+      if (guard.offset >= routeOffset || guard.appliesAt?.(routeOffset) === false) continue;
       if (guard.prefixes === null || guard.prefixes.some((p) => isUnderMount(routePath, p))) return guard.name;
     }
     return null;
   }
+}
+
+interface Block {
+  start: number;
+  end: number;
+  parent: Block | null;
+}
+
+const PARAMETER_LIST_RES = [
+  /\bfunction\b\s*\*?\s*[\w$]*\s*(?:<[^>()]*>)?\(([^()]*)\)\s*(?::[^{;=]+)?\{/g,
+  /\(([^()]*)\)\s*(?::[^{;=()]+)?=>\s*\{/g,
+  /(?<![.\w$])([A-Za-z_$][\w$]*)\s*=>\s*\{/g,
+];
+
+/**
+ * Lexical scopes of a scrubbed TS/JS file, enough to tell two `router`
+ * variables of different functions apart.
+ */
+function lexicalScopes(scrubbed: string) {
+  const root: Block = { start: -1, end: scrubbed.length, parent: null };
+  const blocks: Block[] = [root];
+  let current = root;
+  for (let i = 0; i < scrubbed.length; i += 1) {
+    if (scrubbed[i] === "{") {
+      current = { start: i, end: scrubbed.length, parent: current };
+      blocks.push(current);
+    } else if (scrubbed[i] === "}" && current.parent !== null) {
+      current.end = i;
+      current = current.parent;
+    }
+  }
+  const blockAt = (offset: number): Block => {
+    // Blocks are ordered by start, so the last one that contains the offset is the innermost.
+    for (let i = blocks.length - 1; i > 0; i -= 1) {
+      if (blocks[i]!.start < offset && offset <= blocks[i]!.end) return blocks[i]!;
+    }
+    return root;
+  };
+  const declaredIn = new Map<string, Set<Block>>();
+  const declarations = (name: string): Set<Block> => {
+    let found = declaredIn.get(name);
+    if (found !== undefined) return found;
+    found = new Set();
+    declaredIn.set(name, found);
+    const word = name.replaceAll("$", "\\$");
+    const variable = new RegExp(`\\b(?:const|let|var)\\s+(?:[{\\[][^=;]*?)?(?<![.\\w$])${word}(?![\\w$])`, "g");
+    for (const match of scrubbed.matchAll(variable)) found.add(blockAt(match.index));
+    const parameter = new RegExp(`(?<![.\\w$])${word}(?![\\w$])`);
+    for (const pattern of PARAMETER_LIST_RES) {
+      for (const match of scrubbed.matchAll(pattern)) {
+        if (parameter.test(match[1]!)) found.add(blockAt(match.index + match[0].length));
+      }
+    }
+    return found;
+  };
+  const binding = (name: string, offset: number): Block => {
+    const owners = declarations(name);
+    for (let block: Block | null = blockAt(offset); block !== null; block = block.parent) {
+      if (owners.has(block)) return block;
+    }
+    return root;
+  };
+  return {
+    /** A `.use()` call covers a route on the same variable, unless it sits in a block the route is outside of. */
+    covers(receiver: string, useOffset: number): (routeOffset: number) => boolean {
+      const block = blockAt(useOffset);
+      const variable = binding(receiver, useOffset);
+      return (routeOffset) =>
+        block.start < routeOffset && routeOffset <= block.end && binding(receiver, routeOffset) === variable;
+    },
+  };
+}
+
+/** `authenticate("anonymous")` lets anyone through, so it must not read as a guard. */
+function maskAnonymousStrategies(original: string, scrubbed: string): string {
+  const out = scrubbed.split("");
+  for (const match of original.matchAll(/\bauthenticate(?=\s*\(\s*\[?[^()\]]*?["'`]anonymous["'`])/g)) {
+    // Same length, so offsets stay valid.
+    if (scrubbed.startsWith("authenticate", match.index)) {
+      for (const [index, char] of [..."anonymousUse"].entries()) out[match.index + index] = char;
+    }
+  }
+  return out.join("");
+}
+
+// Names that applications and routers usually have, for receivers the file does not create.
+const CONVENTIONAL_SERVER_NAME = /^(?:app|router|routes|server|fastify|r)$|(?:Router|App|_router|_app)$/;
+const INLINE_HANDLER_RE = /=>|\bfunction\b/;
+
+function createdAsServer(scrubbed: string, receiver: string): boolean {
+  const word = receiver.replaceAll("$", "\\$");
+  return new RegExp(
+    `(?<![.\\w$])${word}\\s*(?::[^=;]+)?=\\s*(?:await\\s+)?(?:new\\s+)?` +
+      `(?:express(?:\\s*\\.\\s*Router)?|Router|fastify|Fastify|Hono|OpenAPIHono|Koa|KoaRouter|Elysia|createRouter|PromiseRouter|require\\s*\\([^()]*\\)(?:\\s*\\.\\s*Router)?)` +
+      `\\s*(?:<[^>()]*>)?\\s*\\(`,
+  ).test(scrubbed);
+}
+
+/**
+ * `axios.post("/admin/users", body)` looks like a route. It is one only on a
+ * receiver created as an app or router, with an inline handler or guard, or on
+ * a conventional server name with a handler argument.
+ */
+function isServerRegistration(
+  scrubbed: string,
+  receiver: string,
+  args: readonly string[],
+  guards: ReadonlySet<string>,
+): boolean {
+  if (createdAsServer(scrubbed, receiver)) return true;
+  const rest = args.slice(1);
+  if (rest.some((arg) => INLINE_HANDLER_RE.test(arg) || isAuthMiddlewareArg(arg, guards) !== null)) return true;
+  const last = rest[rest.length - 1];
+  return last !== undefined && CONVENTIONAL_SERVER_NAME.test(receiver) && !/^[{\["'`\d]/.test(last);
 }
 
 function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDocument | null): boolean {
@@ -496,7 +612,8 @@ function extractTsJsRoutes(
   guards: ReadonlySet<string>,
 ): FileExtraction {
   const original = file.content;
-  const scrubbed = scrubStringsAndComments(original, "ts");
+  const scrubbed = maskAnonymousStrategies(original, scrubStringsAndComments(original, "ts"));
+  const scopes = lexicalScopes(scrubbed);
   const registry = new GuardRegistry();
   const entries: EntryPointRecord[] = [];
   let unparsed = 0;
@@ -527,7 +644,8 @@ function extractTsJsRoutes(
       // app.use(middleware): global guard on this receiver.
       const guardName = isAuthMiddlewareArg(args[0]!, guards);
       if (guardName !== null) {
-        registry.add(receiver, { prefixes: null, name: guardName, offset: useMatch.index });
+        const appliesAt = scopes.covers(receiver, useMatch.index);
+        registry.add(receiver, { prefixes: null, name: guardName, offset: useMatch.index, appliesAt });
       }
       continue;
     }
@@ -545,7 +663,8 @@ function extractTsJsRoutes(
     for (const mw of args.slice(1)) {
       const guardName = isAuthMiddlewareArg(mw, guards);
       if (guardName !== null) {
-        registry.add(receiver, { prefixes: mount.prefixes, name: guardName, offset: useMatch.index });
+        const appliesAt = scopes.covers(receiver, useMatch.index);
+        registry.add(receiver, { prefixes: mount.prefixes, name: guardName, offset: useMatch.index, appliesAt });
       }
     }
   }
@@ -648,6 +767,13 @@ function extractTsJsRoutes(
     const routePath = sanitizeBeforeHash(original.slice(pathSpan.start, pathSpan.end));
     if (routePath.length === 0 || !routePath.startsWith("/")) {
       // Literal that is not a route path: an ordinary call (Map.get("key")).
+      continue;
+    }
+    // `@app.post("/x")` above a method is a registration without a handler argument.
+    const decorator = scrubbed[routeMatch.index - 1] === "@";
+    if (!decorator && !isServerRegistration(scrubbed, receiver, args, guards)) {
+      // Probably an HTTP client call: neither a route nor a checked file.
+      unparsed += 1;
       continue;
     }
     candidates += 1;

@@ -284,6 +284,15 @@ export class ModelRouter {
       }
     }
 
+    // Contracted data must not cross a network in clear text.
+    if (
+      (ctx.privacyClass === "zdr-contract" || model.privacyClass === "zdr-contract") &&
+      !isLocalOnlyEndpoint(model.endpoint) &&
+      !/^https:\/\//i.test(model.endpoint.trim())
+    ) {
+      reasons.push("zdr-contract requires https for a non-loopback endpoint");
+    }
+
     // 7. Restricted model guardrails (e.g. Qwen4 Unlim XL).
     if (model.restricted) {
       if (ctx.autonomousMode && !model.restricted.allowAutonomous) {
