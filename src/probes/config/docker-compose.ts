@@ -605,6 +605,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         unsupportedConstructs.push(`YAML merge key at line ${lineNum}`);
         continue;
       }
+      // A deeper key belongs to a nested map: it is neither a service property
+      // nor the end of the ports or volumes list around it.
+      if (indent > propertyIndent) continue;
       const val = unquote(stripAnchor(propMatch[2]!));
       if (key === "extends" && indent === propertyIndent) {
         unsupportedConstructs.push(`extends of service ${currentService.name} at line ${lineNum}`);

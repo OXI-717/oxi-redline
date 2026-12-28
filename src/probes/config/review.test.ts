@@ -248,6 +248,35 @@ describe("F7: compose constructs that cannot be resolved are never a silent pass
     expect(statuses(audit(yaml))).toEqual(["no_data"]);
   });
 
+  it("does not read a nested key as a service property next to an unknown one", () => {
+    const result = audit(service('    network_mode: $NET\n    environment:\n      privileged: "true"\n'));
+    expect(result.findings).toEqual([]);
+    expect(statuses(result)).toEqual(["no_data"]);
+  });
+
+  it.each([
+    ["privileged under environment", '    environment:\n      privileged: "true"\n'],
+    ["network_mode under labels", "    labels:\n      network_mode: host\n"],
+    ["ports under environment", '    environment:\n      ports:\n        - "5432:5432"\n'],
+    ["an inline port list under build", '    build:\n      args:\n        ports: ["5432:5432"]\n'],
+    ["volumes under deploy", "    deploy:\n      volumes:\n        - /var/run/docker.sock:/var/run/docker.sock\n"],
+  ])("ignores %s", (_name, body) => {
+    const result = audit(service(body));
+    expect(result.findings).toEqual([]);
+    expect(statuses(result)).toEqual(["pass"]);
+  });
+
+  it.each([
+    ["a long port", "    ports:\n      - target: 5432\n        published: 5432\n        host_ip: 0.0.0.0\n"],
+    ["a long volume", "    volumes:\n      - type: bind\n        source: /var/run/docker.sock\n        target: /sock\n"],
+    [
+      "a volume listed after a nested map",
+      "    volumes:\n      - type: bind\n        source: ./a\n        target: /a\n        bind:\n          create_host_path: true\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+    ],
+  ])("still reads %s", (_name, body) => {
+    expect(statuses(audit(service(body)))).toEqual(["fail"]);
+  });
+
   it("ignores escaped dollars and variables outside exposure settings", () => {
     const result = audit('services:\n  web:\n    image: nginx:${TAG}\n    environment:\n      - A=${SECRET}\n    ports:\n      - "127.0.0.1:8080:80"\n');
     expect(statuses(result)).toEqual(["pass"]);
