@@ -164,7 +164,37 @@ describe("F7: compose constructs that cannot be resolved are never a silent pass
       const result = audit(db(port));
       expect(result.findings.map((f) => f.attack_class), port).toContain("config/docker-port-ufw-bypass");
     }
-    expect(statuses(audit(db('"${DB_BIND:-127.0.0.1}:5432:5432"')))).toEqual(["pass"]);
+  });
+
+  const service = (body: string) => `services:\n  web:\n    image: nginx:1.27\n${body}`;
+
+  it.each([
+    ["a loopback default in a port", db('"${DB_BIND:-127.0.0.1}:5432:5432"')],
+    ["a default without a colon", db('"${DB_BIND-127.0.0.1}:5432:5432"')],
+    ["an inline port list", service('    ports: ["${BIND:-127.0.0.1}:8080:80"]\n')],
+    ["a multiline port list", service('    ports: [\n      "${BIND:-127.0.0.1}:8080:80"\n    ]\n')],
+    ["a long port", service('    ports:\n      - target: 80\n        published: "8080"\n        host_ip: ${BIND:-127.0.0.1}\n')],
+    ["a flow service", 'services:\n  web: {ports: ["${BIND:-127.0.0.1}:8080:80"]}\n'],
+    ["privileged", service("    privileged: ${PRIV:-false}\n")],
+    ["network_mode", service("    network_mode: ${NET:-bridge}\n")],
+    ["a volume", service("    volumes:\n      - ${DATA:-./data}:/data\n")],
+    ["cap_add", service("    cap_add:\n      - ${CAP:-CHOWN}\n")],
+    ["cap_add without a default", service("    cap_add: [\"${CAP}\"]\n")],
+    ["security_opt", service("    security_opt:\n    - ${OPT:-no-new-privileges:true}\n")],
+  ])("is no_data, never pass, for a variable in %s", (_name, yaml) => {
+    const result = audit(yaml);
+    expect(result.findings).toEqual([]);
+    expect(statuses(result)).toEqual(["no_data"]);
+    expect(result.coverage[0]!.reason).toContain("deployment value");
+  });
+
+  it.each([
+    ["a wildcard default in a port", db('"${DB_BIND:-0.0.0.0}:5432:5432"')],
+    ["privileged by default", service("    privileged: ${PRIV:-true}\n")],
+    ["host networking by default", service("    network_mode: ${NET:-host}\n")],
+    ["a literal finding next to a safe default", service("    privileged: true\n    network_mode: ${NET:-bridge}\n")],
+  ])("stays fail for %s", (_name, yaml) => {
+    expect(statuses(audit(yaml))).toEqual(["fail"]);
   });
 
   it.each([

@@ -43,6 +43,11 @@ export interface ComposeParseResult {
    * instead of claiming a full pass while these are present.
    */
   unsupportedConstructs: string[];
+  /**
+   * Exposure settings written with a variable: the deployment may set a value
+   * other than the default the parser reads, so they can fail but never pass.
+   */
+  interpolatedSettings: string[];
 }
 
 const SENSITIVE_DB_PORTS = new Map<number, string>([
@@ -92,6 +97,20 @@ function applyInterpolationDefaults(line: string): string {
   }
   return text;
 }
+
+/** Service keys whose value decides exposure or privileges. */
+const EXPOSURE_KEYS = new Set([
+  "ports",
+  "volumes",
+  "network_mode",
+  "privileged",
+  "cap_add",
+  "security_opt",
+  "devices",
+  "pid",
+  "ipc",
+  "userns_mode",
+]);
 
 function hasUnresolvedVariable(value: string | null | undefined): boolean {
   return value !== null && value !== undefined && UNRESOLVED_VARIABLE.test(value.replaceAll("$$", ""));
@@ -285,6 +304,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
   const lines = content.split(/\r?\n/);
   const services: ComposeService[] = [];
   const unsupportedConstructs: string[] = [];
+  const interpolatedSettings: string[] = [];
+  /** Key of the service property the current line belongs to. */
+  let openProperty: string | null = null;
 
   let inServices = false;
   let servicesIndent = -1;
@@ -387,9 +409,16 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
   };
 
+  /** `text` is taken before defaults are substituted. */
+  const noteVariable = (key: string | null, text: string, lineNum: number): void => {
+    if (key !== null && EXPOSURE_KEYS.has(key) && hasUnresolvedVariable(text)) {
+      interpolatedSettings.push(`the deployment value of a variable in ${key} at line ${lineNum} is unknown`);
+    }
+  };
+
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx]!;
-    const stripped = applyInterpolationDefaults(stripYamlComment(rawLine));
+    const literal = stripYamlComment(lines[idx]!);
+    const stripped = applyInterpolationDefaults(literal);
     if (stripped.trim() === "") continue;
 
     const indent = stripped.search(/\S/);
@@ -402,6 +431,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
 
     // Multiline inline array continuation.
     if (flowArray.key !== null) {
+      noteVariable(flowArray.key, literal, lineNum);
       flowArray.buffer += flowArray.buffer.length > 0 ? ` ${trimmed}` : trimmed;
       const closeIdx = scanFlow(flowArray.buffer.slice(1)).end;
       if (closeIdx !== -1) {
@@ -461,12 +491,22 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       };
       services.push(currentService);
       propertyIndent = -1;
-      if (value !== "") applyFlowService(currentService, value, lineNum);
+      openProperty = null;
+      if (value !== "") {
+        applyFlowService(currentService, value, lineNum);
+        const written = literal.trim();
+        const flow = parseFlowMapping(stripAnchor(written.slice(written.indexOf(":") + 1).trim()));
+        for (const [key, text] of flow ?? []) noteVariable(key, text, lineNum);
+      }
       continue;
     }
 
     if (!currentService) continue;
     if (propertyIndent === -1) propertyIndent = indent;
+    if (indent === propertyIndent && !trimmed.startsWith("-")) {
+      openProperty = unquote(/^("[^"]*"|'[^']*'|[a-zA-Z0-9_-]+)\s*:/.exec(trimmed)?.[1] ?? "");
+    }
+    noteVariable(openProperty, literal, lineNum);
 
     // Property directly under service
     if (indent > serviceIndent && activeListKey !== null && indent <= activeListIndent && !trimmed.startsWith("-")) {
@@ -642,7 +682,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       unsupportedConstructs.push(`unresolved variable at line ${service.privilegedLine}`);
     }
   }
-  return { services, unsupportedConstructs };
+  return { services, unsupportedConstructs, interpolatedSettings };
 }
 
 function isWildcardOrPublicHostIp(hostIp: string | null): boolean {
@@ -686,7 +726,7 @@ export function auditDockerCompose(
   const normPath = normalizeAssetPath(filePath);
   const asset = options.asset ?? normPath;
   const lines = sanitizePreservingLines(content).split(/\r?\n/);
-  const { services, unsupportedConstructs } = parseDockerCompose(content);
+  const { services, unsupportedConstructs, interpolatedSettings } = parseDockerCompose(content);
   const drafts: FindingDraft[] = [];
 
   for (const service of services) {
@@ -792,8 +832,15 @@ export function auditDockerCompose(
   const findings = built.map((b) => b.finding);
   const evidence = built.map((b) => b.evidence);
 
+  // A finding on a default stays a failure; a safe default only proves nothing.
   const coverageStatus =
-    services.length === 0 || unsupportedConstructs.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass";
+    services.length === 0 || unsupportedConstructs.length > 0
+      ? "no_data"
+      : findings.length > 0
+        ? "fail"
+        : interpolatedSettings.length > 0
+          ? "no_data"
+          : "pass";
   const coverageReason =
     services.length === 0
       ? "docker-compose file contained no parseable services"
@@ -801,7 +848,9 @@ export function auditDockerCompose(
         ? `compose file uses constructs the deterministic parser cannot evaluate: ${unsupportedConstructs.join("; ")}`
         : findings.length > 0
           ? `detected ${findings.length} docker-compose exposure issue(s)`
-          : null;
+          : interpolatedSettings.length > 0
+            ? interpolatedSettings.join("; ")
+            : null;
 
   const coverage = [
     buildCoverageEntry(
