@@ -1,0 +1,145 @@
+import {
+  mergeHeaders,
+  normalizeHeaders,
+  sendHttp,
+  validateBaseUrl,
+  validateMethod,
+  validatePath,
+} from "../client";
+import type { HttpExchange, ProbeCleanup, ProbeOutcome, SessionRevocationSpec } from "../types";
+import { isSuccess, jsonBody, requireNonEmptyHeaders, statusList } from "./shared";
+
+/**
+ * A blocked test account must invalidate its existing session. The check
+ * sends the block request, then reuses the old session against a protected
+ * endpoint. A 2xx means the session survived the block.
+ */
+export async function runSessionRevocationCheck(spec: SessionRevocationSpec): Promise<ProbeOutcome> {
+  validateBaseUrl(spec.baseUrl, spec.allowedHosts);
+  validatePath(spec.checkPath, "checkPath");
+  const sessionHeaders = normalizeHeaders(spec.session.headers, "session headers");
+  requireNonEmptyHeaders(sessionHeaders, "session");
+  const blockMethod = validateMethod(spec.block.method, "block.method");
+  validatePath(spec.block.path, "block.path");
+  const blockBody = jsonBody(spec.block.body, "block.body");
+  const blockExtra = normalizeHeaders(spec.block.headers, "block.headers");
+  const adminHeaders = spec.adminSession === undefined
+    ? undefined
+    : normalizeHeaders(spec.adminSession.headers, "adminSession headers");
+  if (adminHeaders !== undefined) requireNonEmptyHeaders(adminHeaders, "adminSession");
+  const restoreMethod = spec.restore === undefined ? null : validateMethod(spec.restore.method, "restore.method");
+  const restorePath = spec.restore === undefined ? null : validatePath(spec.restore.path, "restore.path");
+  const restoreBody = spec.restore === undefined ? null : jsonBody(spec.restore.body, "restore.body");
+  const restoreExtra = normalizeHeaders(spec.restore?.headers, "restore.headers");
+  const revokedStatuses = statusList(spec.expectRevokedStatuses, [401, 403], "expectRevokedStatuses");
+  const exchanges: HttpExchange[] = [];
+
+  const send = async (
+    method: HttpExchange["request"]["method"],
+    path: string,
+    headers: Record<string, string>,
+    body: string | null,
+  ): Promise<HttpExchange> => {
+    const exchange = await sendHttp({
+      baseUrl: spec.baseUrl,
+      allowedHosts: spec.allowedHosts,
+      method,
+      path,
+      headers,
+      body,
+      timeoutMs: spec.timeoutMs,
+    });
+    exchanges.push(exchange);
+    return exchange;
+  };
+
+  const before = await send("GET", spec.checkPath, sessionHeaders, null);
+  if (before.error !== null) {
+    return {
+      kind: "session-revocation",
+      verdict: "blocked",
+      reason: "network error during the baseline session request",
+      exchanges,
+      details: {},
+    };
+  }
+  if (!isSuccess(before.response?.status ?? 0)) {
+    return {
+      kind: "session-revocation",
+      verdict: "blocked",
+      reason: "the baseline session request was not authenticated",
+      exchanges,
+      details: { beforeStatus: before.response?.status ?? null },
+    };
+  }
+
+  const restoreIfConfigured = async (): Promise<ProbeCleanup | undefined> => {
+    if (spec.restore === undefined || restoreMethod === null || restorePath === null) return undefined;
+    const restoreHeaders = mergeHeaders(restoreExtra, adminHeaders ?? sessionHeaders);
+    try {
+      const restore = await send(restoreMethod, restorePath, restoreHeaders, restoreBody);
+      const restored = restore.error === null && restore.response !== null && isSuccess(restore.response.status);
+      return { attempted: true, restored, detail: restored ? null : "restore request did not succeed" };
+    } catch {
+      return { attempted: true, restored: false, detail: "restore request failed" };
+    }
+  };
+
+  const blockHeaders = mergeHeaders(blockExtra, adminHeaders ?? sessionHeaders);
+  const block = await send(blockMethod, spec.block.path, blockHeaders, blockBody);
+  if (block.error !== null || block.response === null) {
+    const cleanup = await restoreIfConfigured();
+    return {
+      kind: "session-revocation",
+      verdict: "blocked",
+      reason: "network error while blocking the test account",
+      exchanges,
+      details: { beforeStatus: before.response?.status ?? null },
+      ...(cleanup === undefined ? {} : { cleanup }),
+    };
+  }
+  if (!isSuccess(block.response.status)) {
+    const cleanup = await restoreIfConfigured();
+    return {
+      kind: "session-revocation",
+      verdict: "blocked",
+      reason: `blocking the test account returned status ${block.response.status}`,
+      exchanges,
+      details: { beforeStatus: before.response?.status ?? null, blockStatus: block.response.status },
+      ...(cleanup === undefined ? {} : { cleanup }),
+    };
+  }
+
+  const after = await send("GET", spec.checkPath, sessionHeaders, null);
+  let verdict: ProbeOutcome["verdict"];
+  let reason: string;
+  if (after.error !== null || after.response === null) {
+    verdict = "blocked";
+    reason = "network error after blocking the test account";
+  } else if (isSuccess(after.response.status)) {
+    verdict = "reproduced";
+    reason = "the session remained valid after the test account was blocked";
+  } else if (revokedStatuses.includes(after.response.status)) {
+    verdict = "refuted";
+    reason = `the session was rejected with status ${after.response.status} after the block`;
+  } else {
+    verdict = "blocked";
+    reason = `unexpected status ${after.response.status} after the block`;
+  }
+
+  const cleanup = await restoreIfConfigured();
+
+  return {
+    kind: "session-revocation",
+    verdict,
+    reason,
+    exchanges,
+    details: {
+      beforeStatus: before.response?.status ?? null,
+      blockStatus: block.response.status,
+      afterStatus: after.response?.status ?? null,
+      expectRevokedStatuses: revokedStatuses,
+    },
+    ...(cleanup === undefined ? {} : { cleanup }),
+  };
+}
