@@ -51,6 +51,7 @@ export const STOP_REASONS = [
   "budget_exhausted",
   "loop_detected",
   "record_limit",
+  "spend_frame_limit",
   "deadline",
   "provider_failed",
   "provider_unavailable",
@@ -64,6 +65,7 @@ const WHY: Record<StopReason, string> = {
   stop_requested: "the run was stopped on request",
   budget_exhausted: "the token budget is exhausted",
   loop_detected: "a provider repeated itself in a loop",
+  spend_frame_limit: "the step exceeded its limit of spend frames",
   record_limit: "the record limit of the run was reached",
   deadline: "the authorized time ran out",
   provider_failed: "a provider failed",
@@ -103,6 +105,8 @@ export class OrchestratorError extends Error {
       | "plan_mismatch"
       | "budget_exhausted"
       | "record_limit"
+      | "spend_frame_limit"
+      | "missing_evidence"
       | "busy",
     message: string,
   ) {
@@ -189,18 +193,25 @@ export class Orchestrator {
     await this.gate(plan);
     const { store } = this.options;
     const runId = `run_${randomBytes(12).toString("hex")}`;
-    store.createRun({
-      run_id: runId,
-      target_id: plan.target_manifest.target_id,
-      code_revision: plan.code_revision,
-      token_budget_usd: plan.token_budget_usd,
-    });
-    store.createPlan(runId, planDigest(plan), {
-      steps: plan.steps.map((step) => ({ provider: step.provider, state: "pending", failures: 0 })),
-      stop_reason: null,
-    } satisfies Progress);
-    store.startRun(runId);
-    this.event(runId, "run_started", `level ${plan.level}, ${plan.steps.length} steps`);
+    store.startPlannedRun(
+      {
+        run_id: runId,
+        target_id: plan.target_manifest.target_id,
+        code_revision: plan.code_revision,
+        token_budget_usd: plan.token_budget_usd,
+      },
+      planDigest(plan),
+      {
+        steps: plan.steps.map((step) => ({ provider: step.provider, state: "pending", failures: 0 })),
+        stop_reason: null,
+      } satisfies Progress,
+      {
+        type: "run_started",
+        source: ORCHESTRATOR_SOURCE,
+        span_id: null,
+        detail: `level ${plan.level}, ${plan.steps.length} steps`,
+      },
+    );
     return this.launch(runId, plan, null);
   }
 
@@ -232,8 +243,8 @@ export class Orchestrator {
       if (run === null) throw new OrchestratorError("not_found", "The run does not exist");
       throw new OrchestratorError("invalid_state", `The run is ${run.state} and has nothing to stop`);
     }
-    this.event(runId, "stop_requested", null);
     this.halt(active, "stop_requested");
+    this.event(runId, "stop_requested", null);
     return active.done;
   }
 
@@ -246,8 +257,8 @@ export class Orchestrator {
     for (const [runId, active] of this.active) {
       const { target_manifest: manifest, steps } = active.plan;
       if (targets.has(targetApprovalKey(manifest)) && steps.every((step) => approved.has(step.provider))) continue;
-      this.event(runId, "approval_revoked", null);
       this.halt(active, "approval_revoked");
+      this.event(runId, "approval_revoked", null);
     }
   }
 
@@ -272,6 +283,19 @@ export class Orchestrator {
     if (record === null) throw new OrchestratorError("invalid_state", "The run was not started from a plan");
     if (record.plan_sha256 !== planDigest(plan)) {
       throw new OrchestratorError("plan_mismatch", "The plan differs from the one the run started with");
+    }
+    const progress = progressSchema.parse(record.progress);
+    if (progress.stop_reason === "spend_frame_limit" || progress.stop_reason === "record_limit") {
+      throw new OrchestratorError(progress.stop_reason, WHY[progress.stop_reason]);
+    }
+    if (progress.stop_reason === "missing_evidence") {
+      const missing = store.missingEvidence(runId);
+      const canRetry = (source: string | null) => progress.steps.some(
+        (step) => step.provider === source && step.state === "pending" && step.failures < plan.limits.max_attempts,
+      );
+      if (missing.length === 0 || missing.some(({ source }) => !canRetry(source))) {
+        throw new OrchestratorError("missing_evidence", "Missing evidence has no responsible step with attempts left");
+      }
     }
     if (usedUp(store.spent(runId), run.token_budget_usd)) {
       throw new OrchestratorError("budget_exhausted", "The run has used up its token budget");
@@ -392,9 +416,10 @@ export class Orchestrator {
         if (!(error instanceof StoreError) || error.code !== "missing_evidence") throw error;
         reason = "missing_evidence";
         for (const step of progress.steps) {
-          if (step.state !== "finished") continue;
-          step.state = "pending";
+          if (step.state !== "finished" || !error.sources.includes(step.provider)) continue;
           step.failures += 1;
+          step.state = step.failures >= plan.limits.max_attempts ? "given_up" : "pending";
+          if (step.state === "given_up") this.cover(runId, step.provider, "no_data", WHY.missing_evidence);
         }
         this.event(runId, "step_failed", error.message);
       }
@@ -482,14 +507,13 @@ export class Orchestrator {
           },
           onMetric: (metric) => {
             if (metric.name !== SPEND_METRIC.name) return;
-            // Stored before any reason to stop is weighed.
-            store.addSpend(runId, metric.value);
+            // The host committed this delta and its cursor before notifying us.
             costs += 1;
             if (exceeds(store.spent(runId), plan.token_budget_usd)) {
               this.event(runId, "budget_exhausted", null, id, span);
               stop("budget_exhausted");
             }
-            if (costs > plan.limits.max_records) stop("record_limit");
+            if (costs > plan.limits.max_records) stop("spend_frame_limit");
           },
         },
         active.controller.signal,
@@ -566,11 +590,17 @@ export class Orchestrator {
     span: string | null = null,
     key?: string,
   ): void {
-    this.options.store.appendEvent(
-      runId,
-      { type, source, span_id: span, detail },
-      key === undefined ? undefined : sha256Hex(`${type} ${key}`),
-    );
+    try {
+      this.options.store.appendEvent(
+        runId,
+        { type, source, span_id: span, detail },
+        key === undefined ? undefined : sha256Hex(`${type} ${key}`),
+      );
+    } catch (error) {
+      // A broken journal must never block cancellation or its final transition.
+      if (!this.active.get(runId)?.controller.signal.aborted && type !== "run_crashed") throw error;
+      this.options.onError?.(`run ${runId}: could not save ${type} to the journal`);
+    }
   }
 
   /** Records arrive fast: changes are announced at most a few times a second. */

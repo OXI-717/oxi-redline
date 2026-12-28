@@ -182,7 +182,7 @@ export const panelContract = defineRpcContract({
     output: z.object({ evidence: evidenceView.nullable() }),
   },
   coverage_list: {
-    input: z.object({ run_id: runId, ...paging }).strict(),
+    input: z.object({ run_id: runId, ...paging, latest: z.boolean().default(true) }).strict(),
     output: z.object({ entries: z.array(coverageView), summary: coverageDetail }),
   },
   providers_list: {

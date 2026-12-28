@@ -49,8 +49,12 @@ const planSchema = z
             parameters: z
               .record(
                 z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
-                z.union([z.string().max(4096), z.number(), z.boolean()]),
+                z.union([z.string().max(4096), z.number(), z.boolean()]).refine(
+                  (value) => !Number.isInteger(value) || Number.isSafeInteger(value),
+                  "An integral parameter must be a safe integer",
+                ),
               )
+              .refine((params) => Object.keys(params).length <= 64, "At most 64 parameters are allowed")
               .default({}),
           })
           .strict(),

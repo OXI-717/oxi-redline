@@ -12,7 +12,7 @@ const STATUS: Record<CoverageView["status"], { label: string; variant: BadgeProp
 };
 
 const VERDICT = {
-  clean: "Every recorded check passed and there are no open findings.",
+  clean: "The latest result of every check passed and there are no open findings.",
   findings: "There are findings or failed checks.",
   incomplete: "Incomplete: the run has not finished, or some checks have no data. This is not a clean result.",
   no_coverage: "Nothing was checked yet. This is not a clean result.",
@@ -32,26 +32,28 @@ function Summary({ summary }: { summary: CoverageDetail }) {
   const levels = Object.entries(summary.guarantee_levels);
   return (
     <div className="mb-3 space-y-2 text-sm">
+      <p className="font-medium">Latest results by source and reference</p>
       <p>{VERDICT[summary.verdict]}</p>
       {gaps === 0 ? null : (
         <p className="font-medium text-destructive">
           Coverage is incomplete: {gaps} {gaps === 1 ? "reference was" : "references were"} not checked.
         </p>
       )}
-      <p className="flex flex-wrap gap-2">
+      <div role="group" aria-label="Latest coverage" className="flex flex-wrap gap-2">
         {(["pass", "fail", "no_data", "not_supported"] as const).map((status) => (
           <Badge key={status} variant={STATUS[status].variant}>
             {STATUS[status].label}: {counts[status]}
           </Badge>
         ))}
-      </p>
-      <p className="flex flex-wrap gap-2" aria-label="Model outcomes">
+      </div>
+      <p>Model outcomes across all attempts</p>
+      <div role="group" aria-label="Model outcomes (all attempts)" className="flex flex-wrap gap-2">
         {OUTCOMES.map(([key, label]) => (
           <Badge key={key} variant={llm[key] === 0 ? "outline" : "destructive"}>
             {label}: {llm[key]}
           </Badge>
         ))}
-      </p>
+      </div>
       <p className="text-muted-foreground">
         Guarantee level in force:{" "}
         {levels.length === 0 ? "nothing recorded" : levels.map(([level, count]) => `${level} (${count})`).join(", ")}
@@ -62,16 +64,31 @@ function Summary({ summary }: { summary: CoverageDetail }) {
 
 export function Coverage({ runId }: { runId: string }) {
   const [offset, setOffset] = useState(0);
+  const [history, setHistory] = useState(false);
   const state = useLoad(
-    useCallback((rpc: Rpc) => rpc.call("coverage_list", { run_id: runId, limit: PAGE, offset }), [runId, offset]),
+    useCallback(
+      (rpc: Rpc) => rpc.call("coverage_list", { run_id: runId, limit: PAGE + 1, offset, latest: !history }),
+      [runId, offset, history],
+    ),
   );
   return (
     <Loaded state={state}>
       {({ entries, summary }) => (
         <>
           <Summary summary={summary} />
-          <ul className="space-y-2">
-            {entries.map((entry, index) => (
+          <label className="mb-3 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={history}
+              onChange={(event) => {
+                setHistory(event.target.checked);
+                setOffset(0);
+              }}
+            />
+            Show coverage history
+          </label>
+          <ul aria-label={history ? "Coverage history" : "Latest results"} className="space-y-2">
+            {entries.slice(0, PAGE).map((entry, index) => (
               <li key={offset + index}>
                 <Card>
                   <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm">
@@ -90,7 +107,7 @@ export function Coverage({ runId }: { runId: string }) {
               </li>
             ))}
           </ul>
-          <Pager offset={offset} shown={entries.length} onChange={setOffset} />
+          <Pager offset={offset} hasNext={entries.length > PAGE} onChange={setOffset} />
         </>
       )}
     </Loaded>

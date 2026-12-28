@@ -129,7 +129,7 @@ export function Runs({
 }) {
   const [offset, setOffset] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(selected);
-  const state = useLoad(useCallback((rpc: Rpc) => rpc.call("runs_list", { limit: PAGE, offset }), [offset]));
+  const state = useLoad(useCallback((rpc: Rpc) => rpc.call("runs_list", { limit: PAGE + 1, offset }), [offset]));
   return (
     <Loaded state={state}>
       {({ runs }) => (
@@ -138,7 +138,7 @@ export function Runs({
             <Note>No runs yet.</Note>
           ) : (
             <ul className="space-y-2">
-              {runs.map((run) => {
+              {runs.slice(0, PAGE).map((run) => {
                 const open = run.run_id === expanded;
                 return (
                   <li key={run.run_id} data-run={run.run_id}>
@@ -172,7 +172,7 @@ export function Runs({
               })}
             </ul>
           )}
-          <Pager offset={offset} shown={runs.length} onChange={setOffset} />
+          <Pager offset={offset} hasNext={runs.length > PAGE} onChange={setOffset} />
         </>
       )}
     </Loaded>

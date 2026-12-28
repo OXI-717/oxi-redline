@@ -8,6 +8,20 @@ description: Run, stop, resume and read OXI Redline checks with `bb redline` and
 OXI Redline runs approved providers against a system the user owns, and records
 what was checked, what was found, and what was not checked.
 
+## Panel and native tools
+
+The BB panel has four tabs. **Runs** shows progress and allows stopping.
+**Findings** displays results and evidence. **Coverage** defaults to the latest
+result per source and reference, with optional history. Model outcomes count
+all attempts. **Providers** lets the user approve or revoke providers.
+
+The standalone `redline-engine` commands cover proxy, load, TLS and watchdog
+work. The standalone `outpost-agent` commands cover checks, self-test and
+heartbeat. Their `hello --stdio` commands complete the `hello` / `welcome`
+handshake and exit. Full `serve --stdio` support is planned for Wave 2.
+Plans currently require a separate provider that handles `run_start` through
+`commit`. A background start receipt alone cannot confirm completion.
+
 ## Commands
 
 | Command | Effect |
@@ -55,7 +69,8 @@ No tool approves anything or shows a resume token.
 ```
 
 `limits` and `parameters` are optional. Every provider appears once, and
-`orchestrator` is a reserved id. Parameters must not hold secrets.
+`orchestrator` is a reserved id. Parameters must not hold secrets. Each
+step accepts at most 64 parameters. Integral values must be safe integers.
 
 A run starts only when all of this holds:
 
@@ -78,16 +93,17 @@ approval stops the runs that depend on it.
 | `stop_requested` | A stop from the CLI, a tool or the panel, or a waiting command disconnected. |
 | `budget_exhausted` | Reported costs exceed `token_budget_usd`, or a positive budget is used up before a further step. This run cannot be resumed. |
 | `loop_detected` | A provider repeated itself. |
-| `record_limit` | The run holds `max_records` records and progress frames. Nothing beyond the limit is stored, and the run cannot be resumed. |
+| `record_limit` | The run holds `max_records` records and progress frames. The run cannot be resumed. |
+| `spend_frame_limit` | A step sent more than `max_records` spend frames. The last cost is included. The run cannot be resumed. |
 | `deadline` | `max_duration_s` or the end of `window_utc` was reached. |
 | `provider_failed` | A provider crashed or broke the protocol. The run is `crashed`. |
 | `provider_unavailable`, `approval_revoked` | A provider or an approval is missing. |
-| `missing_evidence` | A record names evidence that was never stored. |
+| `missing_evidence` | A record names missing evidence. Only responsible steps can retry. If a source is unknown or has no attempts left, resume is refused without consuming the token. |
 | `plugin_unloaded` | The plugin was reloaded or disabled. |
 
 A budget of `0` allows only steps that report no cost. Cost frames do not count
-towards `max_records`, so a cost is never lost at the limit; more than
-`max_records` of them in one step stop the run all the same.
+towards the run's record count. Each spend delta is counted once per run,
+source and sequence number.
 
 A step that failed `max_attempts` times is given up on the next resume. Its gap
 stays in the ledger, so the run can complete but cannot be clean.
@@ -104,8 +120,9 @@ stays in the ledger, so the run can complete but cannot be clean.
 5. A finding with `refuted_by: "llm"` is still open. A model may dispute a finding.
    Only a person or a deterministic check can close it. No view or export leaves a
    refuted finding out or suppresses it.
-6. Only `reproduced` findings were confirmed by the deterministic re-executor.
-   Call the others candidates.
+6. A `candidate` may have no evidence. Only the deterministic re-executor
+   can set `reproduced`, and it must cite stored, sanitized evidence. All
+   evidence references must resolve before completion. Preserve each status.
 7. Mention `closed_findings` when the number is not zero.
 
 The guarantee level of a coverage entry says which isolation was in force. Entries
@@ -138,8 +155,7 @@ It never approves a provider. Local approval cannot establish release provenance
   `AUTHORIZATION.md`. Refuse targets the user does not own or control.
 - Providers run on Linux and macOS only. On Windows the step is recorded as
   `not_supported`: report that, do not work around it.
-- This release has no built-in scanner or load engine. It checks nothing without
-  an installed provider. A capability announced as `contract-only` does not work
+- The plugin runs no checks without an installed provider. A capability announced as `contract-only` does not work
   yet: say so and do not simulate its result.
 - The stop ends the process group of a provider. Contracts `v1` define no control
   socket, so processes a provider moved out of its group are not reached.

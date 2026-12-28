@@ -90,7 +90,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   for (const runId of interrupted) {
     store.appendEvent(runId, { type: "run_interrupted", source: "orchestrator", span_id: null, detail: null });
   }
-  if (interrupted.length > 0) bb.log.warn(`${interrupted.length} interrupted runs can be resumed`);
+  if (interrupted.length > 0) bb.log.warn(`${interrupted.length} interrupted runs marked as crashed`);
 
   const announcements = async (): Promise<Announcement[]> => {
     const keys = (await bb.storage.kv.list(ANNOUNCED)).sort();
@@ -196,10 +196,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       const record = store.getEvidence(run_id, evidence_id);
       return { evidence: record === null ? null : toEvidenceView(record) };
     },
-    coverage_list: ({ run_id, ...page }) => {
+    coverage_list: ({ run_id, latest = true, ...page }) => {
       requireRun(run_id);
       return {
-        entries: store.listCoverage(run_id, page).map(toCoverageView),
+        entries: store.listCoverage(run_id, { ...page, latest }).map(toCoverageView),
         summary: toCoverageDetail(store.coverageSummary(run_id), store.coverageBreakdown(run_id)),
       };
     },

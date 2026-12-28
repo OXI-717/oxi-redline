@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderHost } from "../providers/index";
 import { RedlineStore } from "../storage/index";
 import { migrateTestDatabase, openTestDatabase } from "../storage/testing";
@@ -33,8 +33,10 @@ let targets: Set<string>;
 let host: ProviderHost;
 let orchestrator: Orchestrator;
 let changes: number;
+const onError = vi.fn();
 
 beforeEach(() => {
+  onError.mockClear();
   directory = mkdtempSync(join(tmpdir(), "redline-orch-"));
   db = openTestDatabase(join(directory, "data.db"));
   store = RedlineStore.open(db, migrateTestDatabase);
@@ -49,6 +51,7 @@ beforeEach(() => {
   orchestrator = new Orchestrator({
     store,
     providers: host,
+    onError,
     targetApprovals: () => targets,
     onChange: () => void (changes += 1),
   });
@@ -104,6 +107,13 @@ const FULL = (id: string) =>
   ].join("\n");
 
 describe("full cycle", () => {
+  it.each(["createPlan", "startRun", "appendEvent"] as const)("rolls back a start failing at %s", async (method) => {
+    install("probe", passing("probe"));
+    vi.spyOn(store, method).mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    await expect(orchestrator.start(approvedPlan(["probe"]))).rejects.toThrow("storage unavailable");
+    expect(store.listRuns()).toEqual([]);
+  });
+
   it("stores records and correlated events and completes the run", async () => {
     install("probe", FULL("probe"));
     const { run_id, receipt } = await run(approvedPlan(["probe"]));
@@ -209,6 +219,49 @@ describe("crash and resume", () => {
     expect(store.coverageSummary(run_id).verdict).toBe("incomplete");
   });
 
+  it("retries only the provider that referenced missing evidence", async () => {
+    install("first", passing("first"));
+    install("second", `
+      if (start.resume_token === null) {
+        ${sends("second", { findings: [candidate("GET /a")] })}
+        ${commit(0, 1, 0)}
+      } else {
+        ${sends("second", { evidence: true, coverage: [{ ref: "module:second", status: "pass" }] })}
+        ${commit(1, 0, 1)}
+      }`);
+    const plan = approvedPlan(["first", "second"]);
+    const { run_id } = await run(plan);
+    expect(readProgress(store, run_id)!.steps).toMatchObject([
+      { state: "finished", failures: 0 }, { state: "pending", failures: 1 },
+    ]);
+    expect((await resume(run_id, plan)).state).toBe("completed");
+    expect(events(run_id).filter((type) => type === "step_started")).toHaveLength(3);
+  });
+
+  it("refuses repeated resumes without rotating a token when evidence attempts are exhausted", async () => {
+    install("probe", `${sends("probe", { findings: [candidate("GET /a")] })}
+${commit(0, 1, 0)}`);
+    const plan = approvedPlan(["probe"], { limits: { max_attempts: 1 } });
+    const { run_id, receipt } = await run(plan);
+    expect(receipt.stop_reason).toBe("missing_evidence");
+    const token = store.getRun(run_id)!.resume_token;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(resume(run_id, plan)).rejects.toMatchObject({ code: "missing_evidence" });
+      expect(store.getRun(run_id)).toMatchObject({ state: "suspended", resume_token: token });
+    }
+  });
+
+  it("refuses an evidence retry without a responsible step", async () => {
+    install("probe", `${sends("probe", { findings: [candidate("GET /a")] })}
+${commit(0, 1, 0)}`);
+    const plan = approvedPlan(["probe"]);
+    const { run_id } = await run(plan);
+    const token = store.getRun(run_id)!.resume_token;
+    store.saveProgress(run_id, { steps: [], stop_reason: "missing_evidence" });
+    await expect(resume(run_id, plan)).rejects.toMatchObject({ code: "missing_evidence" });
+    expect(store.getRun(run_id)!.resume_token).toBe(token);
+  });
+
   it("never completes a run that names evidence which was not sent", async () => {
     install("probe", [sends("probe", { findings: [candidate("GET /a")], coverage: [{ ref: "route:/a", status: "pass" }] }), commit(0, 1, 1)].join("\n"));
     const { run_id, receipt } = await run(approvedPlan(["probe"]));
@@ -232,6 +285,34 @@ describe("kill switch and limits", () => {
     `;
   };
   const pids = () => readFileSync(join(directory, "pids"), "utf8").split(" ").map(Number);
+
+  it.each(["stop_requested", "approval_revoked"])("aborts before logging %s even with a broken journal", async (reason) => {
+    install("probe", sleeper());
+    const execute = vi.spyOn(host, "execute");
+    const { run_id, done } = await orchestrator.start(approvedPlan(["probe"]));
+    await until(() => orchestrator.live(run_id) !== null);
+    const signal = execute.mock.calls[0]![5]!;
+    const aborted = vi.fn();
+    signal.addEventListener("abort", aborted);
+    const order: boolean[] = [];
+    const journal = vi.spyOn(store, "appendEvent").mockImplementation(() => {
+      order.push(signal.aborted);
+      throw new Error("journal failed");
+    });
+    try {
+      targets.clear();
+      if (reason === "stop_requested") await orchestrator.stop(run_id);
+      else await orchestrator.revalidate();
+      expect(aborted).toHaveBeenCalledOnce();
+      expect(order[0]).toBe(true);
+      expect(await done).toMatchObject({ state: "suspended", stop_reason: reason });
+      expect(orchestrator.isActive(run_id)).toBe(false);
+      expect(onError).toHaveBeenCalledWith(expect.stringMatching(/journal/));
+      await until(() => pids().every((pid) => !isAlive(pid)));
+    } finally {
+      journal.mockRestore();
+    }
+  });
 
   it("kills the whole process group on stop and keeps the run resumable", async () => {
     install("probe", sleeper());
@@ -401,6 +482,20 @@ describe("record limit and budget edges", () => {
   ];
   const starts = (runId: string) => events(runId).filter((type) => type === "step_started").length;
 
+  it("resumes from a spend frame even when no data record followed it", async () => {
+    install("probe", `
+      ${spend(0.25)}
+      if (start.resume_token === null) exit(1);
+      if (start.resume_from_seq !== 1) exit(2);
+      ${passing("probe")}`);
+    const plan = approvedPlan(["probe"]);
+    const { run_id, receipt } = await run(plan);
+    expect(receipt.state).toBe("crashed");
+    expect(store.cursor(run_id, "probe")).toBe(1);
+    expect((await resume(run_id, plan)).state).toBe("completed");
+    expect(store.spent(run_id)).toBe(0.5);
+  });
+
   it("never stores a record beyond the limit, a refused resume included", async () => {
     install("probe", `${sends("probe", { coverage: two })}\n${commit(0, 0, 2)}`);
     const plan = approvedPlan(["probe"], { limits: { max_records: 1 } });
@@ -440,8 +535,13 @@ describe("record limit and budget edges", () => {
 
   it("still stops a provider that only sends costs, and keeps them", async () => {
     install("probe", `for (;;) { ${spend(0)} ${spend(0.001)} }`);
-    const { run_id, receipt } = await run(approvedPlan(["probe"], { limits: { max_records: 3 } }));
-    expect(receipt).toMatchObject({ stop_reason: "record_limit" });
+    const plan = approvedPlan(["probe"], { limits: { max_records: 3 } });
+    const { run_id, receipt } = await run(plan);
+    expect(receipt).toMatchObject({ stop_reason: "spend_frame_limit" });
+    expect(store.getPlan(run_id)!.frames).toBe(0);
+    const token = store.getRun(run_id)!.resume_token;
+    await expect(resume(run_id, plan)).rejects.toMatchObject({ code: "spend_frame_limit" });
+    expect(store.getRun(run_id)!.resume_token).toBe(token);
     expect(store.spent(run_id)).toBeCloseTo(0.002);
   });
 

@@ -2,19 +2,21 @@ Know what was tested on your own system, what was found, and what nobody looked 
 
 ## What you get
 
-- A **Redline** panel with runs, findings and coverage.
-- A local store that links every finding to sanitized evidence and survives a crash or restart.
-- A coverage ledger that calls a run clean only when every recorded check passed.
-- `bb redline status` and `bb redline verify-contracts` for the terminal.
-- The `redline_findings` tool and a skill, so agents can read results without changing them.
+- Open **Runs** to inspect progress or stop a run, **Findings** to read results and evidence, **Coverage** for latest results and history, and **Providers** to manage approvals.
+- Use `bb redline` with `status`, `providers`, `run`, `resume`, `stop`, `report`, `verify-contracts` or `verify-release`.
+- Agents read results through `redline_findings`, `oxi_redline_status` and `oxi_redline_report`. They can start, resume or stop approved work with `oxi_redline_control`.
 
-## How it works
+See the [command and tool reference](https://github.com/OXI-717/oxi-redline/blob/main/skills/oxi-redline/SKILL.md) for options and plan requirements.
 
-Checks come from providers: separate programs that send findings, evidence and coverage over a documented protocol. A provider starts only after you approve its exact descriptor and SHA-256. Known secret formats are removed before anything is stored. A language model can dispute a finding, but only a person or a deterministic check can close it.
+## Reading results
 
-## Current state
+A `candidate` may have no evidence. Only a deterministic re-executor can mark a finding `reproduced`, using stored, sanitized evidence. A run cannot complete with missing evidence references. A model can dispute a finding. Only a person or a deterministic check can close it.
 
-This is the foundation release. It includes the contracts, the store, the provider host and the panel. It does not scan or load anything by itself yet: the built-in security, load and host checks are announced as unavailable until they ship.
+A clean run must be completed with no open findings and at least one coverage entry. The latest result for every source and reference must pass.
+
+## Current support
+
+The plugin stores results in SQLite and runs external providers after approval of the target and the exact provider descriptor and binary. The standalone Rust commands handle proxy, load, TLS and watchdog work in `redline-engine` and host checks in `outpost-agent`. Both binaries support the `hello` / `welcome` handshake and then exit. A full provider session through `serve --stdio` is planned for Wave 2. A BB plan currently needs a separate provider capable of completing that session.
 
 ## Requirements
 
