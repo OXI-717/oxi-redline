@@ -73,7 +73,9 @@ function extractBulletList(content: string, exactHeadingPattern: RegExp): string
     const bulletMatch = /^\s*[-*]\s+`?([^`\r\n]+?)`?\s*$/.exec(line);
     if (bulletMatch) {
       const value = bulletMatch[1]!.trim();
-      if (value.length > 0) items.push(value);
+      // Sanitized at extraction: the lists are reported verbatim through
+      // CodeAuditReport.threatModel and flow into the verifier prompt.
+      if (value.length > 0) items.push(sanitizeBeforeHash(value));
     }
   }
   return items;
@@ -202,21 +204,25 @@ export async function loadBaseBranchThreatModel(input: LoadThreatModelInput): Pr
 
   if (input.prHeadContent !== undefined && input.prHeadContent.trim() !== content.trim()) {
     const prDoc = parseThreatModelMarkdown(input.prHeadContent, "PR_HEAD", relPath);
-    // Compare ALL five lists for weakening: making routes public, adding
-    // exclusions, or DROPPING any protected prefix, critical asset, or trust
-    // boundary are all attacks on the security posture.
+    // Compare ALL lists for weakening: making routes public, adding
+    // exclusions, DROPPING any protected prefix, critical asset, or trust
+    // boundary, and ADDING an auth-guard name (a merged `get_db` entry would
+    // silently turn a database dependency into "authentication") are all
+    // attacks on the security posture.
     const addedPublicRoutes = prDoc.allowedPublicRoutes.filter((r) => !document.allowedPublicRoutes.includes(r));
     const addedExclusions = prDoc.outOfScopePaths.filter((p) => !document.outOfScopePaths.includes(p));
     const droppedBoundaries = document.trustBoundaries.filter((b) => !prDoc.trustBoundaries.includes(b));
     const droppedProtectedPrefixes = document.protectedPrefixes.filter((p) => !prDoc.protectedPrefixes.includes(p));
     const droppedCriticalAssets = document.criticalAssets.filter((a) => !prDoc.criticalAssets.includes(a));
+    const addedAuthGuardNames = prDoc.authGuardNames.filter((n) => !document.authGuardNames.includes(n));
 
     if (
       addedPublicRoutes.length > 0 ||
       addedExclusions.length > 0 ||
       droppedBoundaries.length > 0 ||
       droppedProtectedPrefixes.length > 0 ||
-      droppedCriticalAssets.length > 0
+      droppedCriticalAssets.length > 0 ||
+      addedAuthGuardNames.length > 0
     ) {
       const details = [
         addedPublicRoutes.length > 0 ? `added_public_routes=${addedPublicRoutes.join(",")}` : null,
@@ -224,6 +230,7 @@ export async function loadBaseBranchThreatModel(input: LoadThreatModelInput): Pr
         droppedBoundaries.length > 0 ? `dropped_boundaries=${droppedBoundaries.join(",")}` : null,
         droppedProtectedPrefixes.length > 0 ? `dropped_protected_prefixes=${droppedProtectedPrefixes.join(",")}` : null,
         droppedCriticalAssets.length > 0 ? `dropped_critical_assets=${droppedCriticalAssets.join(",")}` : null,
+        addedAuthGuardNames.length > 0 ? `added_auth_guard_names=${addedAuthGuardNames.join(",")}` : null,
       ]
         .filter((part): part is string => part !== null)
         .join("; ");

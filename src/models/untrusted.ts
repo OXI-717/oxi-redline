@@ -2,13 +2,16 @@ import { randomBytes } from "node:crypto";
 import { sanitizeBeforeHash, sanitizeField } from "../contracts/index";
 
 /**
- * Invisible Unicode bidi override, zero-width, and tag-block characters
- * commonly abused to hide prompt-injection payloads and to smuggle secrets
- * past pattern-based redaction (a token split by U+200B is re-assembled by
- * removing the character). Must be removed BEFORE redaction runs.
+ * Invisible Unicode characters commonly abused to hide prompt-injection
+ * payloads and to smuggle secrets past pattern-based redaction (a token
+ * split by U+200B is re-assembled by removing the character): bidi/zero-width
+ * controls, the full Format (Cf) class (U+00AD soft hyphen, U+2060 word
+ * joiner, U+180E, …), and every Default_Ignorable code point (variation
+ * selectors U+FE0F, tag characters U+E0000–U+E007F, …). Must be removed
+ * BEFORE redaction runs.
  */
 const INVISIBLE_CONTROL_PATTERN =
-  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 /** Special chat-template / role delimiter tokens neutralized inside untrusted payloads. */
 const CHAT_DELIMITER_PATTERN = /<\|[^|\r\n]{1,64}\|>/g;

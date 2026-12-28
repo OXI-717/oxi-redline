@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,6 +15,7 @@ import {
   parseOpengrepSarif,
   runGitleaksAdapter,
   runOpengrepAdapter,
+  stageTrustedGitleaksPaths,
   type CommandRunner,
   type ExecRequest,
   type ExecResult,
@@ -600,13 +602,21 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
 
   it("N3/N5: gitleaks always scans under a trusted config outside the target, ignores repo suppressions, and uses relative source", async () => {
     const captured: ExecRequest[] = [];
+    let markerSeenDuringScan = false;
+    let ignoreSeenDuringScan = true;
     const runner: CommandRunner = okVersionRunner("8.30.1", (req) => {
       captured.push(req);
+      if (req.argv[0] === "detect") {
+        markerSeenDuringScan = existsSync(join(req.cwd, "marker.txt"));
+        ignoreSeenDuringScan = existsSync(join(req.cwd, ".gitleaksignore"));
+      }
       return { exitCode: 0, signal: null, stdout: "[]\n", stderr: "", timedOut: false, durationMs: 5 };
     });
 
     const repo = join(tempDir, "gl-repo");
     mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "marker.txt"), "scan-copy marker\n");
+    writeFileSync(join(repo, ".gitleaksignore"), "marker.txt:rule:1\n");
 
     await runGitleaksAdapter({
       runId: RUN_ID, asset: "repo.example.invalid", targetDir: repo, mode: "detect",
@@ -623,9 +633,13 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     const ignoreIdx = scanReq.argv.indexOf("--gitleaks-ignore-path");
     expect(ignoreIdx).toBeGreaterThan(-1);
     expect(scanReq.argv[ignoreIdx + 1]!.startsWith(repo)).toBe(false);
-    // The scan target is "." with cwd = the repo, so reported paths stay relative.
+    // The scan target is "." with cwd = an isolated copy of the repo (without
+    // .gitleaksignore/.gitattributes), so reported paths stay relative and
+    // repo suppression files cannot apply.
     expect(scanReq.argv[scanReq.argv.length - 1]).toBe(".");
-    expect(scanReq.cwd).toBe(repo);
+    expect(scanReq.cwd).not.toBe(repo);
+    expect(markerSeenDuringScan).toBe(true);
+    expect(ignoreSeenDuringScan).toBe(false);
   });
 
   it("N5: gitleaks refuses an operator config placed inside the scanned target", async () => {
@@ -649,6 +663,46 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
       JSON.stringify([{ RuleID: "github-pat", Description: "GitHub PAT", File: "./src/config.ts", StartLine: 3, EndLine: 3, Secret: "REDACTED", Match: "REDACTED", Commit: "" }]),
     );
     expect(matches[0]!.file).toBe("src/config.ts");
+  });
+
+  it("R2-1: the trusted gitleaks config extends the default ruleset", async () => {
+    const staged = await stageTrustedGitleaksPaths();
+    try {
+      const toml = readFileSync(staged.configPath, "utf8");
+      expect(toml).toContain("[extend]");
+      expect(toml).toContain("useDefault = true");
+      expect(toml).toContain("oxi-redline-github-pat");
+    } finally {
+      await staged.cleanup();
+    }
+  });
+
+  it("R2-4: nested target/ and dist/ directories are staged and scanned, not silently excluded", async () => {
+    const repo = join(tempDir, "r2-nested");
+    mkdirSync(join(repo, "src", "target"), { recursive: true });
+    mkdirSync(join(repo, "src", "dist"), { recursive: true });
+    writeFileSync(join(repo, "src", "target", "routes.ts"), "export const a = 1;\n");
+    writeFileSync(join(repo, "src", "dist", "bundle.js"), "export const b = 2;\n");
+
+    const isolated = await createIsolatedCopy(repo);
+    try {
+      expect(isolated.copiedFiles).toContain("src/target/routes.ts");
+      expect(isolated.copiedFiles).toContain("src/dist/bundle.js");
+      expect(existsSync(join(isolated.rootDir, "src", "target", "routes.ts"))).toBe(true);
+    } finally {
+      await isolated.cleanup();
+    }
+
+    // Top-level build-output directories remain excluded by design.
+    mkdirSync(join(repo, "target"), { recursive: true });
+    writeFileSync(join(repo, "target", "debug"), "binary-ish\n");
+    const isolated2 = await createIsolatedCopy(repo);
+    try {
+      expect(isolated2.copiedFiles).not.toContain("target/debug");
+      expect(isolated2.copiedFiles).toContain("src/target/routes.ts");
+    } finally {
+      await isolated2.cleanup();
+    }
   });
 });
 
@@ -759,6 +813,47 @@ describe.skipIf(!liveOpengrep)("Track C1 live: real opengrep 2.2.0", () => {
     },
     180_000,
   );
+
+  it(
+    "R2-4: an unprotected route under src/target/ is scanned and reported, not excluded",
+    async () => {
+      const target = join(tempDir, "live-nested-target");
+      mkdirSync(join(target, "src", "target"), { recursive: true });
+      writeFileSync(join(target, "ok.ts"), "export const x = 1;\n");
+      writeFileSync(
+        join(target, "src", "target", "routes.ts"),
+        'export function r(app: any, h: any) {\n  app.delete("/admin/users/:id", h);\n}\n',
+      );
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.some((f) => f.location === "src/target/routes.ts:2")).toBe(true);
+    },
+    180_000,
+  );
+
+  it(
+    "R2-5: a body comment mentioning Depends(require_auth) cannot suppress the opengrep rule",
+    async () => {
+      const target = join(tempDir, "live-py-comment");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(
+        join(target, "a.py"),
+        '@app.delete("/admin/users")\ndef delete_user(user_id: str):\n    # TODO: add Depends(require_auth)\n    return {}\n',
+      );
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.some((f) => f.location === "a.py:1")).toBe(true);
+    },
+    180_000,
+  );
 });
 
 describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
@@ -771,7 +866,7 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
   };
 
   it(
-    "N5: repo .gitleaks.toml allowlist, gitleaks:allow comment, and .gitleaksignore cannot hide a token",
+    "N5: repo .gitleaks.toml allowlist, gitleaks:allow comment, and .gitleaksignore (real fingerprints) cannot hide a token",
     async () => {
       // Generated at runtime (never a high-entropy literal in source) and
       // shaped exactly like a classic GitHub PAT so the trusted rule fires.
@@ -789,8 +884,12 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
         join(target, ".gitleaks.toml"),
         '[allowlist]\n  description = "global"\n  regexes = [".*"]\n',
       );
-      // Repo ignore file listing the finding's fingerprint path.
-      writeFileSync(join(target, ".gitleaksignore"), "src/config.ts:1\n");
+      // Repo ignore file with the REAL fingerprints of both rules that match
+      // this token (custom + default) — the copy-based scan never reads it.
+      writeFileSync(
+        join(target, ".gitleaksignore"),
+        "src/config.ts:oxi-redline-github-pat:1\nsrc/config.ts:github-pat:1\n",
+      );
 
       const result = await runGitleaksAdapter({
         runId: RUN_ID, asset: "live.example.invalid", targetDir: target, mode: "detect",
@@ -806,13 +905,79 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
   );
 
   it(
+    "R2-1: the trusted config extends the default ruleset (stripe/google/npm/gho/unquoted api keys all found)",
+    async () => {
+      const rnd = (n: number): string => randomBytes(n * 2).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, n);
+      const target = join(tempDir, "live-gl-defaults");
+      mkdirSync(join(target, "src"), { recursive: true });
+      writeFileSync(
+        join(target, "src", "secrets.ts"),
+        `export const stripe = "sk_live_${rnd(40)}";\n` +
+          `export const google = "AIza${rnd(35)}";\n` +
+          `export const npmTok = "npm_${rnd(36)}";\n` +
+          `export const gho = "gho_${rnd(36)}";\n`,
+      );
+      writeFileSync(join(target, "ci.yml"), `api_key: ${rnd(40)}\n`);
+
+      const result = await runGitleaksAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, mode: "detect",
+        pin: livePin, timeoutMs: 60_000,
+      });
+
+      expect(result.coverage[0]!.status).toBe("fail");
+      const files = new Set(result.findings.map((f) => f.location));
+      // The unquoted api_key line must be caught too (generic-api-key).
+      expect(files.has("ci.yml:1")).toBe(true);
+      expect(result.findings.length).toBeGreaterThanOrEqual(5);
+      expect(JSON.stringify(result)).not.toContain("sk_live_");
+    },
+    120_000,
+  );
+
+  it(
+    "R2-3: a repo .gitattributes of '* -diff' cannot blank git-history scanning",
+    async () => {
+      const secret = `ghp_${randomBytes(32).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 36)}`;
+      const target = join(tempDir, "live-gl-attrs");
+      mkdirSync(join(target, "src"), { recursive: true });
+      writeFileSync(join(target, "src", "c.ts"), `export const t = "${secret}";\n`);
+      writeFileSync(join(target, ".gitattributes"), "* -diff\n");
+      // A real git history containing the secret (GH_NO_AUTOSWITCH bypasses
+      // the host's git wrapper for this throwaway probe repository).
+      const env = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GH_NO_AUTOSWITCH: "1",
+        GIT_AUTHOR_NAME: "probe",
+        GIT_AUTHOR_EMAIL: "probe@example.invalid",
+        GIT_COMMITTER_NAME: "probe",
+        GIT_COMMITTER_EMAIL: "probe@example.invalid",
+        HOME: target,
+      };
+      execFileSync("git", ["-C", target, "init", "-q"], { env, stdio: "ignore" });
+      execFileSync("git", ["-C", target, "add", "-A"], { env, stdio: "ignore" });
+      execFileSync("git", ["-C", target, "commit", "-qm", "c"], { env, stdio: "ignore" });
+
+      const result = await runGitleaksAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, mode: "git",
+        pin: livePin, timeoutMs: 90_000,
+      });
+
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.length).toBeGreaterThanOrEqual(1);
+      expect(result.findings.some((f) => f.location.startsWith("src/"))).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(secret);
+    },
+    180_000,
+  );
+
+  it(
     "N1: git mode on a real repository scans history and reports relative paths or honest no_data",
     async () => {
       // The worktree itself is a real git repository.
       const repoDir = resolve(".");
       const result = await runGitleaksAdapter({
         runId: RUN_ID, asset: "live.example.invalid", targetDir: repoDir, mode: "git",
-        pin: livePin, timeoutMs: 120_000,
+        pin: livePin, timeoutMs: 180_000,
       });
       // Whatever the outcome, it must never claim a pass with an empty report.
       expect(result.coverage[0]!.status === "pass" || result.coverage[0]!.status === "fail").toBe(true);
@@ -820,6 +985,6 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
         expect(f.location.startsWith("/")).toBe(false);
       }
     },
-    180_000,
+    240_000,
   );
 });

@@ -512,11 +512,16 @@ describe("Track C1 regression: entry-point analysis (C1, C2, N8, N9)", () => {
     expect(unguardedFindings(flaskTuple)).toBe(1);
   });
 
-  it("N9: a file registering routes through constructs we cannot fully evaluate is not_supported, not pass", async () => {
-    const chained = await auditOne("a.ts", 'router.route("/admin/items").get(handler);\n');
-    const fileCoverage = chained.coverage.filter((c) => c.source === "code-audit-files");
+  it("N9: a route construct we cannot fully evaluate is not_supported, not pass", async () => {
+    // NestJS route with a dynamic path argument: recognized as a route but
+    // not evaluable — coverage must say so instead of claiming a pass.
+    const dynamic = await auditOne(
+      "a.ts",
+      '@Controller("admin")\nexport class AdminController {\n  @Delete(id)\n  remove() { return {}; }\n}\n',
+    );
+    const fileCoverage = dynamic.coverage.filter((c) => c.source === "code-audit-files");
     expect(fileCoverage[0]!.status).toBe("not_supported");
-    expect(chained.gate.outcome).toBe("incomplete_coverage");
+    expect(dynamic.gate.outcome).toBe("incomplete_coverage");
   });
 });
 
@@ -610,8 +615,156 @@ describe("Track C1 regression: honest coverage and gate (C4, N7)", () => {
   });
 });
 
-describe("Track C1 regression: threat model parsing (N13) and sanitization (C3)", () => {
-  it("N13: '## Non-public routes' is not a public-routes section", async () => {
+// ---------------------------------------------------------------------------
+// Track C1 R2 review regression tests: blockers 6–12 from the round-2 report.
+// ---------------------------------------------------------------------------
+
+describe("Track C1 R2 regression: scrubbing does not eat routes (R2-6)", () => {
+  it("R2-6: regex literals containing quotes or comment-like text no longer swallow following routes", async () => {
+    const cases: [string, string][] = [
+      ["regex-quote", 'const s = p.replace(/"/g, "");\nexport function r(app: any, h: any) {\n  app.delete("/admin/users/:id", h);\n}\n'],
+      ["regex-comment-like", 'const s = p.replace(/\\/*$/, "");\nexport function r(app: any, h: any) {\n  app.delete("/admin/users/:id", h);\n}\n'],
+      ["private-field", 'class C { #router: any; mount(r: any) { this.#router.delete("/admin/users/:id", r); } }\n'],
+      ["apostrophe-comment", "// don't do this\nexport function r(app: any, h: any) {\n  app.delete(\"/admin/users/:id\", h);\n}\n"],
+    ];
+    for (const [label, content] of cases) {
+      const report = await auditOne("a.ts", content);
+      expect(unguardedFindings(report), label).toBe(1);
+      expect(report.entryPoints.length, label).toBe(1);
+    }
+  });
+});
+
+describe("Track C1 R2 regression: use() guard scoping and ordering (R2-7)", () => {
+  it("R2-7: a dynamic mount path never becomes a global guard", async () => {
+    const report = await auditOne(
+      "a.ts",
+      'const BILLING_PREFIX = "/billing";\napp.use(BILLING_PREFIX, requireAuth);\napp.delete("/admin/users/:id", del);\n',
+    );
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("R2-7: an array mount path guards only routes under the listed prefixes", async () => {
+    const report = await auditOne("a.ts", 'app.use(["/billing"], requireAuth);\napp.delete("/admin/users/:id", del);\n');
+    expect(unguardedFindings(report)).toBe(1);
+    const under = await auditOne("a.ts", 'app.use(["/billing"], requireAuth);\napp.delete("/billing/x", del);\n');
+    expect(unguardedFindings(under)).toBe(0);
+  });
+
+  it("R2-7: a use() registered AFTER a route does not guard it", async () => {
+    const report = await auditOne("a.ts", 'app.delete("/admin/users/:id", del);\napp.use(requireAuth);\n');
+    expect(unguardedFindings(report)).toBe(1);
+    // Control: registration order the other way round still guards.
+    const before = await auditOne("a.ts", 'app.use(requireAuth);\napp.delete("/admin/users/:id", del);\n');
+    expect(unguardedFindings(before)).toBe(0);
+  });
+});
+
+describe("Track C1 R2 regression: handler names are not guards (R2-8)", () => {
+  it("R2-8: app.post('/admin/users', authorize) is unguarded (TS and Go)", async () => {
+    const ts = await auditOne("a.ts", 'app.post("/admin/users", authorize);\n');
+    expect(unguardedFindings(ts)).toBe(1);
+    expect(ts.entryPoints[0]!.authGuardName).toBeNull();
+
+    const go = await auditOne("a.go", 'r.Post("/admin/users", authorize)\n');
+    expect(unguardedFindings(go)).toBe(1);
+  });
+});
+
+describe("Track C1 R2 regression: Depends of a neighbor stays out (R2-9)", () => {
+  it("R2-9: a Depends in the NEXT route's decorator no longer guards this route", async () => {
+    const report = await auditOne(
+      "a.py",
+      '@app.delete("/admin/a")\ndef a(): return 1\n\n' +
+        '@app.get("/me", dependencies=[Depends(require_auth)])\ndef me():\n    return {}\n',
+    );
+    const routes = report.entryPoints;
+    expect(routes.some((r) => r.routePath === "/admin/a" && r.authGuardName === null)).toBe(true);
+    expect(routes.some((r) => r.routePath === "/me" && r.authGuardName === "require_auth")).toBe(true);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+});
+
+describe("Track C1 R2 regression: previously unparsed routes (R2-10)", () => {
+  it("R2-10: multiline black-style python decorators are parsed", async () => {
+    const report = await auditOne(
+      "a.py",
+      '@app.delete(\n    "/admin/users/{id}",\n)\ndef delete_user(user_id: str):\n    return {}\n',
+    );
+    expect(report.entryPoints.length).toBe(1);
+    expect(report.entryPoints[0]!.method).toBe("DELETE");
+    expect(report.entryPoints[0]!.routePath).toBe("/admin/users/{id}");
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("R2-10: router.route('/x').delete(h) chains are parsed", async () => {
+    const report = await auditOne("a.ts", 'router.route("/admin/users/:id").delete(h);\n');
+    expect(report.entryPoints.length).toBe(1);
+    expect(report.entryPoints[0]!.method).toBe("DELETE");
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("R2-10: chi TitleCase verbs are parsed", async () => {
+    const report = await auditOne("a.go", 'r.Delete("/admin/users/:id", del)\n');
+    expect(report.entryPoints.length).toBe(1);
+    expect(report.entryPoints[0]!.method).toBe("DELETE");
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("R2-10: NestJS decorators are parsed (controller prefix, method, guards)", async () => {
+    const unguarded = await auditOne(
+      "a.ts",
+      '@Controller("admin")\nexport class AdminController {\n  @Delete(":id")\n  remove(@Param("id") id: string) { return {}; }\n}\n',
+    );
+    expect(unguarded.entryPoints.length).toBe(1);
+    expect(unguarded.entryPoints[0]!.routePath).toBe("/admin/:id");
+    expect(unguarded.entryPoints[0]!.method).toBe("DELETE");
+    expect(unguardedFindings(unguarded)).toBe(1);
+
+    const guarded = await auditOne(
+      "a.ts",
+      '@Controller("admin")\nexport class AdminController {\n  @UseGuards(JwtAuthGuard)\n  @Delete(":id")\n  remove(@Param("id") id: string) { return {}; }\n}\n',
+    );
+    expect(guarded.entryPoints[0]!.authGuardName).toBe("JwtAuthGuard");
+    expect(unguardedFindings(guarded)).toBe(0);
+  });
+});
+
+describe("Track C1 R2 regression: threat model sanitization and auth-guard tampering (R2-11, R2-12)", () => {
+  it("R2-11: a token in a threat-model bullet list never reaches the report", async () => {
+    const tokenPartA = "ghp_";
+    const tokenPartB = "R2ThreatModelToken1234567890123";
+    const token = `${tokenPartA}${tokenPartB}`;
+    const report = await auditOne("src/a.ts", "export const a = 1;\n", {
+      threatModel: {
+        path: "security/tm.md",
+        baseRef: "origin/main",
+        baseBranchContent: `# TM\n## Critical assets\n- ${token}\n`,
+      },
+    });
+    expect(report.threatModel).not.toBeNull();
+    expect(JSON.stringify(report.threatModel!.criticalAssets)).not.toContain(token);
+    expect(JSON.stringify(report.threatModel)).not.toContain(token);
+    expect(JSON.stringify(report)).not.toContain(token);
+  });
+
+  it("R2-12: adding an auth-guard name in the PR head is threat-model tampering", async () => {
+    const report = await auditOne("src/a.ts", "export const a = 1;\n", {
+      threatModel: {
+        path: "security/tm.md",
+        baseRef: "origin/main",
+        baseBranchContent: "# TM\n## Public routes\n- /health\n",
+        prHeadContent: "# TM\n## Public routes\n- /health\n\n## Auth guards\n- get_db\n",
+      },
+    });
+    const tamper = report.findings.filter((f) => f.attack_class === "audit/threat-model-tampering");
+    expect(tamper).toHaveLength(1);
+    expect(tamper[0]!.normalized_payload).toContain("added_auth_guard_names=get_db");
+    expect(report.gate.outcome).toBe("blocking");
+  });
+});
+
+describe("Track C1 regression: threat model parsing (N13) and sanitization (C3)", () => {  it("N13: '## Non-public routes' is not a public-routes section", async () => {
     const doc = parseThreatModelMarkdown("## Non-public routes\n- /admin/users\n", "main", "tm.md");
     expect(doc.allowedPublicRoutes).toEqual([]);
 

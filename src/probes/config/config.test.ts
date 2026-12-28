@@ -302,6 +302,35 @@ describe("Track C1 regression: docker-compose honest parsing (N14)", () => {
     expect(result.coverage[0]!.status).toBe("no_data");
     expect(result.coverage[0]!.reason).toContain("alias");
   });
+
+  it("R2-15: a multiline inline ports array is parsed", () => {
+    const result = vulnerableCompose('services:\n  db:\n    ports: [\n      "5432:5432"\n    ]\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
+
+  it("R2-15: a whole service as a flow mapping is parsed", () => {
+    const result = vulnerableCompose('services:\n  db: {image: postgres, ports: ["5432:5432"]}\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+    expect(result.findings[0]!.normalized_payload).toContain("service=db");
+  });
+
+  it("R2-15: a service aliased to an anchor yields no_data (it may expand to anything)", () => {
+    const result = vulnerableCompose('x-db: &d\n  image: postgres\n  ports:\n    - "5432:5432"\nservices:\n  db: *d\n  web:\n    image: app\n');
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("alias");
+  });
+
+  it("R2-15: an anchored list item is parsed as a port binding", () => {
+    const result = vulnerableCompose('services:\n  db:\n    ports:\n      - &p "5432:5432"\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
+
+  it("R2-15: long syntax starting with an unknown key (app_protocol) is parsed", () => {
+    const result = vulnerableCompose(
+      "services:\n  db:\n    ports:\n      - app_protocol: tcp\n        target: 5432\n        published: 5432\n",
+    );
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
 });
 
 describe("Track C1 regression: DOCKER-USER broad ingress block (N14)", () => {
@@ -336,5 +365,25 @@ describe("Track C1 regression: DOCKER-USER broad ingress block (N14)", () => {
     const portScoped = auditRules("chain DOCKER-USER {\n  udp dport 53 drop\n  return\n}\n");
     expect(portScoped.findings).toHaveLength(1);
     expect(portScoped.coverage[0]!.status).toBe("fail");
+  });
+
+  it("R2-14: ctstate-, protocol-, and destination-scoped drops are not broad ingress blocks", () => {
+    const cases: [string, string][] = [
+      ["ctstate-invalid", "-N DOCKER-USER\n-A DOCKER-USER -m conntrack --ctstate INVALID -j DROP\n-A DOCKER-USER -j RETURN\n"],
+      ["protocol-udp", "-N DOCKER-USER\n-A DOCKER-USER -p udp -j DROP\n-A DOCKER-USER -j RETURN\n"],
+      ["protocol-icmp", "-N DOCKER-USER\n-A DOCKER-USER -p icmp -j DROP\n-A DOCKER-USER -j RETURN\n"],
+      ["destination-scoped", "-N DOCKER-USER\n-A DOCKER-USER -d 172.18.0.2/32 -j DROP\n-A DOCKER-USER -j RETURN\n"],
+    ];
+    for (const [label, rules] of cases) {
+      const result = auditRules(rules);
+      expect(result.findings, label).toHaveLength(1);
+      expect(result.findings[0]!.attack_class, label).toBe("config/docker-user-open-return");
+      expect(result.coverage[0]!.status, label).toBe("fail");
+    }
+  });
+
+  it("R2-14: nftables state-, protocol-, and destination-scoped drops are not broad either", () => {
+    const result = auditRules('chain DOCKER-USER {\n  ct state invalid drop\n  return\n}\n');
+    expect(result.findings).toHaveLength(1);
   });
 });

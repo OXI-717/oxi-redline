@@ -58,9 +58,12 @@ rules:
       - metavariable-regex:
           metavariable: $PATH
           regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export)([/\"'].*)?$"
-      # Only an explicitly named auth dependency exempts the route: a generic
-      # dependency like Depends(get_db) must NOT hide the finding.
-      - pattern-not-regex: "Depends\\(\\s*(?:require_auth|require_admin|get_current_user|verify_jwt|verify_token|check_auth|ensure_auth|auth_guard|require_role)\\s*\\)"
+      # Only an explicitly named auth DEPENDENCY ASSIGNMENT exempts the route:
+      # the regex requires the `dependencies=[...]` context so a comment in
+      # the function body mentioning "Depends(require_auth)" cannot suppress
+      # the finding, and a generic dependency like Depends(get_db) never
+      # matches the auth name list.
+      - pattern-not-regex: "dependencies\\s*=\\s*\\[[^\\]\\n]*Depends\\s*\\(\\s*(?:require_auth|require_admin|get_current_user|verify_jwt|verify_token|check_auth|ensure_auth|auth_guard|require_role)\\s*\\)"
       - pattern-not: |
           @login_required
           @$APP.$METHOD($PATH, ...)

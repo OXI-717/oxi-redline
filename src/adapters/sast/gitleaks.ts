@@ -19,6 +19,7 @@ import {
   type GuaranteeLevel,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
+import { coverageRelevantSkips, createIsolatedCopy, type IsolatedWorkspace } from "./isolation";
 import { SastExecutionError, type CommandRunner, type ExecResult, type SastAdapterResult, type ToolPin } from "./types";
 
 export const GITLEAKS_MIN_VERSION = "8.24.0";
@@ -28,11 +29,25 @@ export const GITLEAKS_DEFAULT_TIMEOUT_MS = 60_000;
 const TRUSTED_GIT_CANDIDATES = ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"] as const;
 
 /**
+ * Repo-controlled scanner-suppression files that are never staged into the
+ * isolated scan copy: gitleaks honors `.gitleaksignore` fingerprints from the
+ * scanned source, and `.gitattributes` can mark every file `-diff` so git
+ * mode sees no text at all.
+ */
+const GITLEAKS_EXCLUDED_FILES = [".gitleaksignore", ".gitattributes", ".gitleaks.toml"] as const;
+
+/**
  * Trusted gitleaks ruleset staged OUTSIDE every scanned target so a repository
  * can never weaken secret detection through its own `.gitleaks.toml` (e.g. an
- * allowlist of `.*`). Passed via `--config` on every invocation.
+ * allowlist of `.*`). Extends the FULL default ruleset: without
+ * `[extend] useDefault = true` a custom config silently drops every default
+ * rule (Stripe, Google, npm, `gho_`, generic api keys, …).
  */
 const TRUSTED_GITLEAKS_CONFIG_TOML = `title = "OXI Redline trusted gitleaks ruleset"
+
+# Keep the complete built-in ruleset active in addition to the rules below.
+[extend]
+useDefault = true
 
 # Rules staged by the adapter from a constant string; the scanned repository
 # has no way to influence, replace, or allowlist them.
@@ -307,9 +322,10 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
   const runner = options.runner ?? new SafeArgvRunner();
   const timeoutMs = options.timeoutMs ?? GITLEAKS_DEFAULT_TIMEOUT_MS;
 
-  // Resolve the scan root once; both the version probe and the scan run with
-  // cwd = this directory so every reported path is relative.
-  const scanRoot = resolve(options.targetDir);
+  // Resolve the target once; the actual scan runs on an isolated copy so the
+  // repository cannot suppress findings through .gitleaksignore or
+  // .gitattributes, and so every reported path stays relative.
+  const canonicalTarget = resolve(options.targetDir);
 
   // An operator config inside the scanned tree would let the repository
   // control its own rules: refuse it up front (fail-closed).
@@ -318,7 +334,7 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
     if (!isAbsolute(resolvedConfig)) {
       return gitleaksFailure(options, "no_data", "gitleaks configPath must be an absolute path", null, capturedAt);
     }
-    if (resolvedConfig === scanRoot || resolvedConfig.startsWith(`${scanRoot}${sep}`)) {
+    if (resolvedConfig === canonicalTarget || resolvedConfig.startsWith(`${canonicalTarget}${sep}`)) {
       return gitleaksFailure(
         options,
         "no_data",
@@ -346,13 +362,44 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
     trustedPathDirs = [dirname(trustedGit)];
   }
 
+  // Isolated copy: without .gitleaksignore/.gitattributes/.gitleaks.toml.
+  // git mode keeps the .git history (wholesale copy, suppression files
+  // stripped); detect mode scans the plain tree. Credential-looking files
+  // (.env, keys) ARE staged — finding secrets in them is the point.
+  let workspace: IsolatedWorkspace;
+  try {
+    workspace = await createIsolatedCopy(options.targetDir, {
+      excludeFiles: GITLEAKS_EXCLUDED_FILES,
+      skipSensitiveFiles: false,
+      ...(options.mode === "git" ? { includeGitDir: true } : {}),
+    });
+  } catch (error) {
+    return gitleaksFailure(
+      options,
+      "no_data",
+      `gitleaks scan copy could not be staged: ${error instanceof Error ? error.message : "isolation failed"}`,
+      null,
+      capturedAt,
+    );
+  }
+
   const trusted = await stageTrustedGitleaksPaths();
   const effectiveConfig = options.configPath ?? trusted.configPath;
 
   try {
-    return await runGitleaksWithTrustedPaths(options, runner, trusted, effectiveConfig, trustedPathDirs, scanRoot, capturedAt, timeoutMs);
+    return await runGitleaksWithTrustedPaths(
+      options,
+      runner,
+      trusted,
+      effectiveConfig,
+      trustedPathDirs,
+      workspace,
+      capturedAt,
+      timeoutMs,
+    );
   } finally {
     await trusted.cleanup();
+    await workspace.cleanup();
   }
 }
 
@@ -362,10 +409,11 @@ async function runGitleaksWithTrustedPaths(
   trusted: GitleaksTrustedPaths,
   effectiveConfig: string,
   trustedPathDirs: readonly string[] | undefined,
-  scanRoot: string,
+  workspace: IsolatedWorkspace,
   capturedAt: string,
   timeoutMs: number,
 ): Promise<SastAdapterResult> {
+  const scanRoot = workspace.rootDir;
   let actualVersion = options.pin.expectedVersion;
   try {
     const verRes = await runner.run({
@@ -503,6 +551,24 @@ async function runGitleaksWithTrustedPaths(
     findings.push(finding);
   }
 
+  // Isolation honesty: source files that were never staged (size cap, file
+  // count cap, symlinks, oversized .git) were never scanned for secrets.
+  const unstagedSources = coverageRelevantSkips(workspace.skippedEntries);
+  const gitDirSkipped = workspace.skippedEntries.some((s) => s.reason === "git directory exceeds isolation byte cap");
+  const coverageProblems: string[] = [];
+  if (gitDirSkipped) {
+    coverageProblems.push("git history could not be staged (repository .git exceeds the isolation byte cap)");
+  }
+  if (unstagedSources.length > 0) {
+    const listed = unstagedSources
+      .slice(0, 25)
+      .map((s) => `${s.path} (${s.reason})`)
+      .join("; ");
+    coverageProblems.push(
+      `${unstagedSources.length} source file(s) were not staged for scanning: ${listed}${unstagedSources.length > 25 ? "; …" : ""}`,
+    );
+  }
+
   return {
     tool: "gitleaks",
     toolVersion: actualVersion,
@@ -511,8 +577,12 @@ async function runGitleaksWithTrustedPaths(
     coverage: [
       makeCoverage(
         options,
-        findings.length > 0 ? "fail" : "pass",
-        findings.length > 0 ? `gitleaks found ${findings.length} credential leak(s)` : null,
+        coverageProblems.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass",
+        coverageProblems.length > 0
+          ? `gitleaks run did not scan the full target: ${coverageProblems.join("; ")}`
+          : findings.length > 0
+            ? `gitleaks found ${findings.length} credential leak(s)`
+            : null,
         evidence[0]?.evidence_id ?? null,
         capturedAt,
       ),

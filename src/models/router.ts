@@ -224,13 +224,15 @@ export class ModelRouter {
 
     // 0. Fail-closed on unknown privacy classes: an untrusted caller can pass
     // any runtime value ("local_only", "Local-Only", undefined, …). An
-    // unknown class must refuse, never silently compare as a rank.
-    const ctxRank = PRIVACY_RANK[ctx.privacyClass];
+    // unknown class must refuse, never silently compare as a rank. Use
+    // Object.hasOwn so inherited names like "constructor" or "toString" are
+    // also treated as unknown.
+    const ctxRank = Object.hasOwn(PRIVACY_RANK, ctx.privacyClass) ? PRIVACY_RANK[ctx.privacyClass] : undefined;
     if (ctxRank === undefined) {
       reasons.push(`unknown privacy class ${JSON.stringify(ctx.privacyClass as string)}; refusing to admit any model`);
       return reasons;
     }
-    const modelRank = PRIVACY_RANK[model.privacyClass];
+    const modelRank = Object.hasOwn(PRIVACY_RANK, model.privacyClass) ? PRIVACY_RANK[model.privacyClass] : undefined;
     if (modelRank === undefined) {
       reasons.push(`model ${model.id} declares unknown privacy class ${JSON.stringify(model.privacyClass as string)}`);
       return reasons;
@@ -322,8 +324,9 @@ export class ModelRouter {
       };
     }
 
-    // Fail-closed on unknown privacy classes (runtime value could be anything).
-    if (PRIVACY_RANK[ctx.privacyClass] === undefined) {
+    // Fail-closed on unknown privacy classes (runtime value could be anything;
+    // Object.hasOwn rejects inherited names like "constructor" too).
+    if (!Object.hasOwn(PRIVACY_RANK, ctx.privacyClass)) {
       return {
         admitted: false,
         privacyClass: ctx.privacyClass,
@@ -440,5 +443,9 @@ export class ModelRouter {
 }
 
 export function isPrivacyDowngrade(requested: PrivacyClass, candidate: PrivacyClass): boolean {
-  return PRIVACY_RANK[candidate] < PRIVACY_RANK[requested];
+  return (
+    Object.hasOwn(PRIVACY_RANK, candidate) &&
+    Object.hasOwn(PRIVACY_RANK, requested) &&
+    PRIVACY_RANK[candidate] < PRIVACY_RANK[requested]
+  );
 }

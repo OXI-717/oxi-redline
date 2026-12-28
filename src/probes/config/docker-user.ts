@@ -17,9 +17,10 @@ export interface DockerUserRule {
   isPrivateSourceOrInternal: boolean;
   /**
    * True only for a WIDE DROP/REJECT of external ingress: not scoped to a
-   * specific source address, not scoped to specific ports, and not on an
-   * internal interface. Dropping one attacker IP or one port does not block
-   * unsolicited external ingress to published container ports.
+   * specific source or destination address, protocol, port, or connection
+   * state, and not on an internal interface. Dropping one attacker IP, one
+   * port, one protocol, or only INVALID-state packets leaves the rest of
+   * unsolicited external ingress to published container ports open.
    */
   isBroadIngressBlock: boolean;
 }
@@ -27,8 +28,14 @@ export interface DockerUserRule {
 const UNSUPPORTED_RUNTIME_PATTERN = /\b(rootless|podman|containerd|k8s-cni|no\s+DOCKER-USER\s+chain\s+\(rootless\))/i;
 const IPTABLES_PORT_RESTRICTION = /(?:^|\s)(?:--dports?|--sports?)\b/i;
 const IPTABLES_SOURCE_RESTRICTION = /(?:^|\s)(?:-s|--source|--src)\b/i;
+const IPTABLES_DESTINATION_RESTRICTION = /(?:^|\s)(?:-d|--destination|--dst)\b/i;
+const IPTABLES_PROTOCOL_RESTRICTION = /(?:^|\s)(?:-p|--protocol)\b/i;
+const IPTABLES_STATE_RESTRICTION = /(?:^|\s)--ctstate\b|(?:^|\s)-m\s+conntrack\b/i;
 const NFT_PORT_RESTRICTION = /\b(?:tcp|udp|th|sctp)\s+(?:dport|sport)\b/i;
 const NFT_SOURCE_RESTRICTION = /\b(?:ip|ip6)\s+saddr\b/i;
+const NFT_DESTINATION_RESTRICTION = /\b(?:ip|ip6)\s+daddr\b/i;
+const NFT_PROTOCOL_RESTRICTION = /\bmeta\s+l4proto\b/i;
+const NFT_STATE_RESTRICTION = /\bct\s+state\b/i;
 
 export function parseDockerUserRules(content: string): {
   chainPresent: boolean;
@@ -76,7 +83,10 @@ export function parseDockerUserRules(content: string): {
         (action === "DROP" || action === "REJECT") &&
         !isPrivateSourceOrInternal &&
         !IPTABLES_PORT_RESTRICTION.test(body) &&
-        !IPTABLES_SOURCE_RESTRICTION.test(body);
+        !IPTABLES_SOURCE_RESTRICTION.test(body) &&
+        !IPTABLES_DESTINATION_RESTRICTION.test(body) &&
+        !IPTABLES_PROTOCOL_RESTRICTION.test(body) &&
+        !IPTABLES_STATE_RESTRICTION.test(body);
 
       rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
       continue;
@@ -109,7 +119,10 @@ export function parseDockerUserRules(content: string): {
         (action === "DROP" || action === "REJECT") &&
         !isPrivateSourceOrInternal &&
         !NFT_PORT_RESTRICTION.test(trimmed) &&
-        !NFT_SOURCE_RESTRICTION.test(trimmed);
+        !NFT_SOURCE_RESTRICTION.test(trimmed) &&
+        !NFT_DESTINATION_RESTRICTION.test(trimmed) &&
+        !NFT_PROTOCOL_RESTRICTION.test(trimmed) &&
+        !NFT_STATE_RESTRICTION.test(trimmed);
 
       rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
     }

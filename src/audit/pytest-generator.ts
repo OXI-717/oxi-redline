@@ -26,8 +26,14 @@ function extractRouteFromPayload(finding: Finding): string {
 }
 
 function extractMethodFromPayload(finding: Finding): string {
-  const match = /\b(GET|POST|PUT|PATCH|DELETE)\b/i.exec(finding.normalized_payload);
-  return match ? match[1]!.toUpperCase() : "POST";
+  const matches = [...finding.normalized_payload.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\b/gi)].map((m) =>
+    m[1]!.toUpperCase(),
+  );
+  if (matches.length === 0) return "POST";
+  // Multi-method routes (e.g. "GET|DELETE") must be exercised with a
+  // MUTATING verb — a GET request cannot demonstrate the missing guard.
+  const mutating = matches.find((m) => m !== "GET" && m !== "HEAD");
+  return mutating ?? matches[0]!;
 }
 
 function renderTestBody(finding: Finding, testFnName: string): string {

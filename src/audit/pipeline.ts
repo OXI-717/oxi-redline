@@ -128,7 +128,7 @@ function evaluateAuditGate(
   coverage: readonly CoverageEntry[],
   blockingSeverities: ReadonlySet<Severity>,
   hardRejections: readonly CandidateRejection[],
-  baselinedFindingsCount: number,
+  baselineDiffBaselined: readonly Finding[],
 ): AuditGateSummary {
   const coverageTotals = { pass: 0, fail: 0, no_data: 0, not_supported: 0 };
   const reviewFailedSources: string[] = [];
@@ -157,6 +157,18 @@ function evaluateAuditGate(
     return true;
   });
 
+  // A `fail` coverage entry is only "explained" when an active or baselined
+  // finding carries the same evidence: a rejected candidate's leftover fail
+  // entries (or external fail coverage nobody accounts for) must never let
+  // the gate claim clean.
+  const evidenceKnown = new Set<string>();
+  for (const f of [...activeFindings, ...baselineDiffBaselined]) {
+    for (const id of f.evidence_ids) evidenceKnown.add(id);
+  }
+  const unexplainedFailures = coverage.filter(
+    (entry) => entry.status === "fail" && (entry.evidence_id === null || !evidenceKnown.has(entry.evidence_id)),
+  );
+
   const blockingFindingIds = blockingFindings.map((f) => f.finding_id);
   const llmDisputedBlockingIds = blockingFindings
     .filter((f) => f.refuted_by?.kind === "llm")
@@ -179,12 +191,12 @@ function evaluateAuditGate(
         `${llmDisputedBlockingIds.length} finding(s) disputed by LLM alone remain blocking pending human or deterministic verification`,
       );
     }
-  } else if (coverageTotals.fail > 0 && activeFindings.length === 0 && baselinedFindingsCount === 0) {
+  } else if (unexplainedFailures.length > 0) {
     // Coverage says something failed, yet no active or baselined finding
-    // explains it: the run cannot be certified clean.
+    // explains those failures: the run cannot be certified clean.
     outcome = "review_failed";
     reasons.push(
-      `coverage ledger reports ${coverageTotals.fail} failed check(s) with no finding (active or baselined) to explain them`,
+      `${unexplainedFailures.length} failed coverage check(s) have no finding (active or baselined) to explain them`,
     );
   } else if (coverage.length === 0 || coverageTotals.no_data > 0 || coverageTotals.not_supported > 0) {
     outcome = "incomplete_coverage";
@@ -494,7 +506,7 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
     allCoverage,
     blockingSet,
     qualified.rejected.filter((r) => r.kind === "hard"),
-    baselineDiff.baselinedFindings.length,
+    baselineDiff.baselinedFindings,
   );
   const sarif = exportSarif210({
     findings: verifiedFindings,
