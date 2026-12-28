@@ -191,10 +191,15 @@ async fn drive(
         tasks.abort_all();
     }
     let elapsed = Instant::now().saturating_duration_since(last);
-    if (elapsed >= Duration::from_millis(100) || (completed && !elapsed.is_zero()))
-        && output
-            .submit(run.metrics.snapshot(milliseconds(elapsed)))
-            .is_err()
+    // An abort can land just after a rotation. Preserve its error even when
+    // the partial window is shorter than the minimum v1 reporting interval.
+    let mut tail = run.metrics.snapshot(milliseconds(elapsed));
+    if elapsed < Duration::from_millis(100) {
+        tail.labels
+            .insert("partial_ms".into(), elapsed.as_millis().to_string());
+    }
+    if (elapsed > Duration::ZERO || tail.labels["proxy_errors"] != "0")
+        && output.submit(tail).is_err()
     {
         return false;
     }

@@ -281,3 +281,17 @@ fn skipped_arrivals_are_counted_in_corrected_p99_only() {
     assert!((480_000.0..550_000.0).contains(&sample.value));
     assert_eq!(metrics.snapshot(1000).labels["missed_arrivals"], "0");
 }
+
+#[tokio::test]
+async fn immediate_connect_refusal_is_visible_in_the_terminal_window() {
+    let lab = Lab::new().await;
+    let mut input = lab.input(1);
+    input.plan.websocket = None;
+    input.plan.proxy_authorization = None;
+    input.plan.window_ms = 500;
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(count(&samples, "proxy_errors"), 1);
+    assert_eq!(count(&samples, "target_errors"), 0);
+    assert_eq!(lab.state.http.load(Relaxed), 0);
+}
