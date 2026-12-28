@@ -228,6 +228,8 @@ enum Section {
     Unverified,
 }
 
+const ERROR_COUNTERS: [&str; 4] = ["missing:", "checksum invalid:", "size invalid:", "other:"];
+
 /// The two numbers of `... checked: <n>, total valid ...: <m>`.
 fn checked_and_valid(line: &str, checked: &str, valid: &str) -> Option<(u64, u64)> {
     let field = |name: &str| {
@@ -269,10 +271,11 @@ fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
         } else if line.starts_with("archiveId:") {
             incomplete |= awaiting.take().is_some();
             match checked_and_valid(line, "total WAL checked:", "total valid WAL:") {
-                Some((0, _)) => {}
                 Some((checked, valid)) => {
                     adverse |= valid != checked;
-                    awaiting = Some(Section::Archive);
+                    if checked > 0 {
+                        awaiting = Some(Section::Archive);
+                    }
                 }
                 // `archiveId: none found` carries no counts.
                 None => incomplete |= line != "archiveId: none found",
@@ -288,31 +291,34 @@ fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
             let valid_backup = status == Some("valid");
             adverse |= !matches!(status, Some("valid" | "in-progress"));
             match counts {
-                Some((0, _)) => {}
                 Some((checked, valid)) => {
                     adverse |= valid_backup && valid != checked;
-                    awaiting = Some(if valid_backup {
-                        Section::Backup
-                    } else {
-                        Section::Unverified
-                    });
+                    if checked > 0 {
+                        awaiting = Some(if valid_backup {
+                            Section::Backup
+                        } else {
+                            Section::Unverified
+                        });
+                    }
                 }
                 None => incomplete = true,
             }
-        } else if line.starts_with("missing:") || line.starts_with("checksum invalid:") {
-            let mut zeros = 0;
-            for name in ["missing:", "checksum invalid:", "size invalid:", "other:"] {
-                match line
-                    .split(", ")
-                    .find_map(|part| part.strip_prefix(name))
-                    .map(|count| count.trim().parse::<u64>())
-                {
-                    Some(Ok(0)) => zeros += 1,
-                    Some(_) => adverse = true,
-                    None => {}
+        } else {
+            // Every counter that is present counts, also on a partial line.
+            // Only all four zeros confirm the section.
+            let mut zeros = [false; 4];
+            for part in line.split(", ") {
+                for (zero, name) in zeros.iter_mut().zip(ERROR_COUNTERS) {
+                    let Some(count) = part.strip_prefix(name) else {
+                        continue;
+                    };
+                    match count.trim().parse::<u64>() {
+                        Ok(0) => *zero = true,
+                        _ => adverse = true,
+                    }
                 }
             }
-            if zeros == 4 {
+            if zeros == [true; 4] {
                 match awaiting.take() {
                     Some(Section::Archive) => archive_verified = true,
                     Some(Section::Backup) => backup_verified = true,
@@ -663,5 +669,53 @@ mod tests {
                 (Status::Fail, "verify_failed")
             );
         }
+    }
+
+    fn pgbackrest_verdict(sections: &[&str]) -> (Status, String) {
+        let text = format!("stanza: synthetic\nstatus: ok\n{}\n", sections.join("\n"));
+        let report = adapter_report("pgbackrest", &text, true, 100).expect("report");
+        (report.status, report.reason.to_string())
+    }
+
+    #[test]
+    fn pgbackrest_more_valid_than_checked_fails_even_when_nothing_was_checked() {
+        let wal = "  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3";
+        let backup = "  backup: 20240101-000001F, status: valid, total files checked: 1, total valid files: 1";
+        let zero = "    missing: 0, checksum invalid: 0, size invalid: 0, other: 0";
+        let empty_wal = wal
+            .replace("checked: 3", "checked: 0")
+            .replace("WAL: 3", "WAL: 1");
+        assert_eq!(
+            pgbackrest_verdict(&[wal, zero, &empty_wal, backup, zero]),
+            (Status::Fail, "verify_failed".to_owned())
+        );
+        let empty_backup = backup.replace("checked: 1", "checked: 0");
+        assert_eq!(
+            pgbackrest_verdict(&[wal, zero, backup, zero, &empty_backup]),
+            (Status::Fail, "verify_failed".to_owned())
+        );
+    }
+
+    #[test]
+    fn pgbackrest_reads_every_error_counter_that_is_present() {
+        let wal = "  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3";
+        let backup = "  backup: 20240101-000001F, status: valid, total files checked: 1, total valid files: 1";
+        let zero = "    missing: 0, checksum invalid: 0, size invalid: 0, other: 0";
+        for partial in [
+            "    size invalid: 1, other: 0",
+            "    other: 2",
+            "    missing: 0, checksum invalid: 0, size invalid: 0, other: 0, missing: 1",
+        ] {
+            assert_eq!(
+                pgbackrest_verdict(&[wal, zero, backup, partial]),
+                (Status::Fail, "verify_failed".to_owned()),
+                "{partial}"
+            );
+        }
+        // Zeros without all four counters confirm nothing.
+        assert_eq!(
+            pgbackrest_verdict(&[wal, zero, backup, "    size invalid: 0, other: 0"]),
+            (Status::NoData, "verify_incomplete".to_owned())
+        );
     }
 }
