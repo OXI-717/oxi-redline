@@ -3,7 +3,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { sanitizeBeforeHash } from "../../contracts/index";
 import { requireProxyUrl } from "./proxy";
 import {
@@ -109,11 +111,13 @@ export async function runDastCommand(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const [executable, ...args] = command.argv;
+  // Some scanners fail or hang without HOME. A private empty one also keeps user configuration out.
+  const home = await mkdtemp(join(tmpdir(), "redline-scanner-home-"));
 
   return await new Promise<DastExecutionResult>((resolve, reject) => {
     const child = spawn(executable!, args, {
       cwd: options.cwd,
-      env: { ...command.env },
+      env: { ...command.env, HOME: home },
       shell: false,
       detached: true,
       windowsHide: true,
@@ -190,5 +194,5 @@ export async function runDastCommand(
         });
       }
     });
-  });
+  }).finally(() => rm(home, { recursive: true, force: true }));
 }

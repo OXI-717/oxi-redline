@@ -294,7 +294,7 @@ export function convertPlaywrightOutput(options: PlaywrightConversionOptions): P
     evidenceId: options.evidenceId,
     redact: redactPlaywrightRaw,
   });
-  const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
+  const guaranteeLevel = options.guaranteeLevel ?? "none";
   const capture: PlaywrightCapture = { sessions: [], xhr: [], errors: [] };
   const coverage = [];
   const sessionRoles = new Set<string>();

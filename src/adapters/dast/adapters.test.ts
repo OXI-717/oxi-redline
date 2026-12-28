@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { sanitizeArgv, sha256Hex, validateContract } from "../../contracts/index";
+import { sha256Hex, validateContract } from "../../contracts/index";
 import {
   buildHttpxCommand,
   buildKatanaCommand,
@@ -91,6 +91,7 @@ describe("proxy fail-closed", () => {
       codeOf(() =>
         buildSchemathesisCommands({
           proxyUrl: "",
+          workDirectory: directory,
           schemaPath: join(directory, "openapi.json"),
           schemaDocument: { openapi: "3.0.0", paths: {} },
           baseUrl: TARGET,
@@ -149,7 +150,7 @@ describe("katana adapter", () => {
     expect(command.argv).toContain("-cs");
     expect(command.argv).toContain("-rl");
     expect(command.argv[command.argv.indexOf("-rl") + 1]).toBe("7");
-    expect(command.argv).toContain("-json");
+    expect(command.argv).toContain("-jsonl");
     expect(command.argv).not.toContain("-aff");
     expect(command.argv).not.toContain("-ada");
     expect(command.env.HTTP_PROXY).toBe(PROXY);
@@ -177,6 +178,8 @@ describe("katana adapter", () => {
       argv: command.argv,
       rawOutput: raw,
       capturedAt: CLOCK,
+      targets: [TARGET],
+      exitCode: 0,
     });
     expect(result.findings).toEqual([]);
     expectValid("evidence-record", result.evidence);
@@ -292,6 +295,7 @@ describe("httpx adapter", () => {
       rawOutput: raw,
       capturedAt: CLOCK,
       targets: [TARGET],
+      exitCode: 0,
     });
     expect(result.findings).toEqual([]);
     expectValid("evidence-record", result.evidence);
@@ -411,7 +415,7 @@ describe("nuclei adapter", () => {
     for (const entry of result.coverage) expectValid("coverage-ledger", entry);
   });
 
-  it("records a pass for a clean scan and refuses malformed records", () => {
+  it("records a pass only for a target that answered and refuses malformed records", () => {
     const command = buildNucleiCommand({
       proxyUrl: PROXY,
       targetUrls: [TARGET],
@@ -420,15 +424,25 @@ describe("nuclei adapter", () => {
       templateSha256: templateSha,
       binaryPath: "/opt/tools/nuclei",
     });
+    const unmatched = JSON.stringify({
+      "template-id": "example-template",
+      type: "http",
+      host: "example.com",
+      port: "443",
+      url: "https://example.com",
+      "matcher-status": false,
+      response: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nok",
+    });
     const result = convertNucleiOutput({
       runId: RUN,
       tool: "nuclei",
       toolVersion: VERSION,
       argv: command.argv,
-      rawOutput: "",
+      rawOutput: unmatched,
       capturedAt: CLOCK,
       templateSha256: templateSha,
       targets: [TARGET],
+      exitCode: 0,
     });
     expect(result.findings).toEqual([]);
     expect(result.coverage).toContainEqual(expect.objectContaining({ coverage_ref: "host:example.com", status: "pass" }));
@@ -529,6 +543,7 @@ describe("Schemathesis adapter", () => {
   it("builds one proxied command per test role with both required checks", () => {
     const commands = buildSchemathesisCommands({
       proxyUrl: PROXY,
+      workDirectory: directory,
       schemaPath: join(directory, "openapi.json"),
       schemaDocument: schema,
       baseUrl: TARGET,
@@ -539,20 +554,23 @@ describe("Schemathesis adapter", () => {
     expect(commands).toHaveLength(2);
     for (const [index, command] of commands.entries()) {
       expect(command.argv[0]).toBe("/opt/tools/schemathesis");
-      expect(command.argv[1]).toBe("run");
+      expect(command.argv[1]).toBe("--config-file");
+      expect(command.argv[3]).toBe("run");
       expect(command.argv).toContain("--proxy");
       expect(command.argv[command.argv.indexOf("--proxy") + 1]).toBe(PROXY);
-      expect(command.argv).toContain("--base-url");
-      expect(command.argv[command.argv.indexOf("--base-url") + 1]).toBe(TARGET);
+      expect(command.argv).not.toContain("--base-url");
+      expect(command.argv[command.argv.indexOf("--url") + 1]).toBe(TARGET);
       expect(command.argv).toContain("--checks");
-      expect(command.argv[command.argv.indexOf("--checks") + 1]).toBe("ignored_auth,ST402");
+      expect(command.argv[command.argv.indexOf("--checks") + 1]).toBe("ignored_auth,object_level_authorization");
       expect(command.argv).toContain("--report");
       expect(command.argv[command.argv.indexOf("--report") + 1]).toBe("ndjson");
+      expect(command.argv[command.argv.indexOf("--report-ndjson-path") + 1]).toBe(
+        join(directory, `report-role-${index === 0 ? "a" : "b"}.ndjson`),
+      );
       expect(command.env.HTTP_PROXY).toBe(PROXY);
       expect(command.env.HTTPS_PROXY).toBe(PROXY);
-      const token = index === 0 ? TOKEN_A : TOKEN_B;
-      expect(command.argv.join(" ")).toContain(token);
-      expect(sanitizeArgv(command.argv).join(" ")).not.toContain(token);
+      expect(command.argv.join(" ")).not.toContain(TOKEN_A);
+      expect(command.argv.join(" ")).not.toContain(TOKEN_B);
     }
   });
 
@@ -561,6 +579,7 @@ describe("Schemathesis adapter", () => {
       codeOf(() =>
         buildSchemathesisCommands({
           proxyUrl: PROXY,
+          workDirectory: directory,
           schemaPath: join(directory, "openapi.json"),
           schemaDocument: schema,
           baseUrl: TARGET,
@@ -574,6 +593,7 @@ describe("Schemathesis adapter", () => {
       codeOf(() =>
         buildSchemathesisCommands({
           proxyUrl: PROXY,
+          workDirectory: directory,
           schemaPath: join(directory, "openapi.json"),
           schemaDocument: schema,
           baseUrl: TARGET,
@@ -593,6 +613,7 @@ describe("Schemathesis adapter", () => {
       codeOf(() =>
         buildSchemathesisCommands({
           proxyUrl: PROXY,
+          workDirectory: directory,
           schemaPath: join(directory, "openapi.json"),
           schemaDocument: schema,
           baseUrl: TARGET,
@@ -629,6 +650,7 @@ describe("Schemathesis adapter", () => {
         codeOf(() =>
           buildSchemathesisCommands({
             proxyUrl: PROXY,
+            workDirectory: directory,
             schemaPath: join(directory, "openapi.json"),
             schemaDocument: document,
             baseUrl: TARGET,
@@ -712,33 +734,48 @@ describe("Schemathesis adapter", () => {
     expect(serialized).toContain('"user":{"type":"object","properties":{"id":{"type":"string"}}}');
   });
 
-  it("parses NDJSON failures into candidate findings without leaking role tokens", () => {
-    const raw = [
-      JSON.stringify({ type: "suite_started" }),
-      JSON.stringify({ type: "case_passed", operation: "GET /api/orders/{id}", role: "role-a" }),
-      JSON.stringify({
-        type: "failure",
-        check: "ignored_auth",
-        operation: "GET /api/orders/{id}",
-        role: "role-a",
-        response: { status_code: 200 },
-        failure: "authenticated response without auth",
-      }),
-      JSON.stringify({
-        type: "failure",
-        check: "ST402",
-        operation: "GET /api/orders/{id}",
-        role: "role-b",
-        response: { status_code: 200 },
-        failure: "another role read the resource",
-      }),
-      JSON.stringify({ type: "suite_finished" }),
-    ].join("\n");
-    const parsed = parseSchemathesisOutput(raw);
-    expect(parsed.failures).toHaveLength(2);
-    expect(parsed.passed).toEqual(["GET /api/orders/{id}"]);
+  const scenario = (
+    checks: { id: string; name: string; failure?: Record<string, unknown>; status?: number; role?: string }[],
+  ) => ({
+    ScenarioFinished: {
+      phase: "coverage",
+      status: checks.some((check) => check.failure !== undefined) ? "failure" : "success",
+      recorder: {
+        label: "GET /api/orders/{id}",
+        cases: Object.fromEntries(
+          checks.map((check) => [
+            check.id,
+            { value: { method: "GET", path: "/api/orders/{id}", auth_identity: check.role ?? "role-a" } },
+          ]),
+        ),
+        checks: Object.fromEntries(
+          checks.map((check) => [
+            check.id,
+            [
+              check.failure === undefined
+                ? { name: check.name, status: "success" }
+                : { name: check.name, status: "failure", failure_info: { failure: check.failure } },
+            ],
+          ]),
+        ),
+        interactions: Object.fromEntries(
+          checks.map((check) => [check.id, { response: { status_code: check.status ?? 200 } }]),
+        ),
+      },
+    },
+  });
+  const report = (...events: unknown[]) =>
+    [
+      { Initialize: { command: "st run", schemathesis_version: "4.36.5" } },
+      ...events,
+      { EngineFinished: { stop_reason: "completed" } },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join("\n");
+  const convert = (raw: string, exitCode: number) => {
     const commands = buildSchemathesisCommands({
       proxyUrl: PROXY,
+      workDirectory: directory,
       schemaPath: join(directory, "openapi.json"),
       schemaDocument: schema,
       baseUrl: TARGET,
@@ -746,20 +783,44 @@ describe("Schemathesis adapter", () => {
       roles: roles(),
       binaryPath: "/opt/tools/schemathesis",
     });
-    const result = convertSchemathesisOutput({
+    return convertSchemathesisOutput({
       runId: RUN,
       tool: "schemathesis",
       toolVersion: VERSION,
       argv: commands[0]!.argv,
       rawOutput: raw,
+      roles: roles(),
       baseUrl: TARGET,
       capturedAt: CLOCK,
       role: "role-a",
+      exitCode,
     });
-    expect(result.findings).toHaveLength(2);
+  };
+
+  it("parses report failures into candidate findings without leaking role tokens", () => {
+    const raw = report(
+      scenario([
+        {
+          id: "one",
+          name: "ignored_auth",
+          failure: { operation: "GET /api/orders/{id}", code: "ignored_auth", message: "answered without auth" },
+        },
+        {
+          id: "two",
+          name: "object_level_authorization",
+          failure: {
+            operation: "GET /api/orders/{id}",
+            code: "ST402",
+            message: `role-b received the Order that role-a owns ${TOKEN_A}`,
+          },
+        },
+      ]),
+    );
+    expect(parseSchemathesisOutput(raw, "role-a").failures).toHaveLength(2);
+    const result = convert(raw, 1);
     expect(result.findings.map((finding) => finding.attack_class)).toEqual([
       "schemathesis/ignored-auth",
-      "schemathesis/st402",
+      "schemathesis/object-level-authorization",
     ]);
     expect(result.findings.map((finding) => finding.severity)).toEqual(["high", "high"]);
     for (const finding of result.findings) {
@@ -768,40 +829,16 @@ describe("Schemathesis adapter", () => {
       expect(finding.reproduced_by).toBeNull();
     }
     expectValid("evidence-record", result.evidence);
-    expect(JSON.stringify(result.evidence)).not.toContain(TOKEN_A);
-    expect(result.evidence.command_argv_sanitized.join(" ")).not.toContain(TOKEN_A);
+    expect(JSON.stringify(result)).not.toContain(TOKEN_A);
     const refs = result.coverage.map((entry) => [entry.coverage_ref, entry.status]);
     expect(refs).toContainEqual(["route:GET /api/orders/{id}", "fail"]);
     expect(refs).toContainEqual(["module:schemathesis", "fail"]);
     for (const entry of result.coverage) expectValid("coverage-ledger", entry);
-    expect(() => parseSchemathesisOutput('{"type":"unknown"}')).toThrow(/unknown/);
+    expect(() => parseSchemathesisOutput('{"Unknown":{}}')).toThrow(/unknown/);
   });
 
-  it("marks the module no_data when only informational events were emitted", () => {
-    const raw = [
-      JSON.stringify({ type: "suite_started" }),
-      JSON.stringify({ type: "case_skipped" }),
-      JSON.stringify({ type: "summary" }),
-    ].join("\n");
-    const commands = buildSchemathesisCommands({
-      proxyUrl: PROXY,
-      schemaPath: join(directory, "openapi.json"),
-      schemaDocument: schema,
-      baseUrl: TARGET,
-      allowedHosts: ALLOWED,
-      roles: roles(),
-      binaryPath: "/opt/tools/schemathesis",
-    });
-    const result = convertSchemathesisOutput({
-      runId: RUN,
-      tool: "schemathesis",
-      toolVersion: VERSION,
-      argv: commands[0]!.argv,
-      rawOutput: raw,
-      baseUrl: TARGET,
-      capturedAt: CLOCK,
-      exitCode: 0,
-    });
+  it("marks the module no_data when no check was recorded", () => {
+    const result = convert(report(), 0);
     expect(result.findings).toEqual([]);
     expect(result.coverage).toContainEqual(
       expect.objectContaining({ coverage_ref: "module:schemathesis", status: "no_data" }),
@@ -809,31 +846,8 @@ describe("Schemathesis adapter", () => {
     for (const entry of result.coverage) expectValid("coverage-ledger", entry);
   });
 
-  it("marks the module pass only when at least one check completed", () => {
-    const raw = [
-      JSON.stringify({ type: "suite_started" }),
-      JSON.stringify({ type: "case_passed", operation: "GET /api/orders/{id}", role: "role-a" }),
-      JSON.stringify({ type: "suite_finished" }),
-    ].join("\n");
-    const commands = buildSchemathesisCommands({
-      proxyUrl: PROXY,
-      schemaPath: join(directory, "openapi.json"),
-      schemaDocument: schema,
-      baseUrl: TARGET,
-      allowedHosts: ALLOWED,
-      roles: roles(),
-      binaryPath: "/opt/tools/schemathesis",
-    });
-    const result = convertSchemathesisOutput({
-      runId: RUN,
-      tool: "schemathesis",
-      toolVersion: VERSION,
-      argv: commands[0]!.argv,
-      rawOutput: raw,
-      baseUrl: TARGET,
-      capturedAt: CLOCK,
-      exitCode: 0,
-    });
+  it("marks the module pass only when an operation answered the role", () => {
+    const result = convert(report(scenario([{ id: "one", name: "ignored_auth" }])), 0);
     expect(result.findings).toEqual([]);
     expect(result.coverage).toContainEqual(
       expect.objectContaining({ coverage_ref: "module:schemathesis", status: "pass" }),
