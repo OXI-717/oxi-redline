@@ -1,3 +1,8 @@
+import { execFile, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   SCHEMA_VERSION,
@@ -14,9 +19,20 @@ import {
   createAuditBaseline,
   generateNegativePytestSuite,
   parseAuditBaseline,
+  parseThreatModelMarkdown,
   runCodeAudit,
   validateSarif210,
 } from "./index";
+
+const execFileAsyncShim = promisify(execFile);
+const hasPython3 = (() => {
+  try {
+    execFileSync("python3", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 const RUN_ID = "run_00000000aud1";
 const CAPTURED_AT = "2026-12-28T12:00:00Z";
@@ -387,5 +403,354 @@ def safe_export():
     const generated = generateNegativePytestSuite([hostileTitleFinding])[0]!;
     expect(generated.content).not.toContain('\nimport os; os.system("id")');
     expect(generated.content).toContain('\\"\\"\\";');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Track C1 review regression tests: every case reproduces a blocker from the
+// independent review of PR #6 (C1–C4, N7–N9, N12, N13).
+// ---------------------------------------------------------------------------
+
+const AUDIT_BASE = {
+  runId: RUN_ID,
+  asset: "api.example.invalid",
+  privacyClass: "deterministic-only" as const,
+  capturedAt: CAPTURED_AT,
+};
+
+async function auditOne(path: string, content: string, extra: Record<string, unknown> = {}) {
+  return runCodeAudit({ ...AUDIT_BASE, files: [{ path, content }], ...extra } as Parameters<typeof runCodeAudit>[0]);
+}
+
+function unguardedFindings(r: { findings: { attack_class: string }[] }): number {
+  return r.findings.filter((f) => f.attack_class === "audit/auth-bypass-missing-middleware").length;
+}
+
+describe("Track C1 regression: entry-point analysis (C1, C2, N8, N9)", () => {
+  it("C1: a use() guard only protects routes under its mount prefix on the same receiver", async () => {
+    const scopedUse = await auditOne(
+      "a.ts",
+      'app.use("/billing", requireAuth);\napp.delete("/admin/users/:id", del);\n',
+    );
+    // requireAuth mounted at /billing must NOT guard /admin/users.
+    expect(unguardedFindings(scopedUse)).toBe(1);
+  });
+
+  it("C1: mounting a router is not an auth guard, even when the path mentions authorize", async () => {
+    const routerMount = await auditOne(
+      "a.ts",
+      'app.use("/oauth/authorize", oauthRouter);\napp.delete("/admin/users/:id", del);\n',
+    );
+    expect(unguardedFindings(routerMount)).toBe(1);
+    expect(routerMount.entryPoints.every((e) => e.authGuardName === null)).toBe(true);
+  });
+
+  it("C1: a commented-out app.use(requireAuth) is not a guard", async () => {
+    const commented = await auditOne("a.ts", '// app.use(requireAuth);\napp.delete("/admin/users/:id", del);\n');
+    expect(unguardedFindings(commented)).toBe(1);
+  });
+
+  it("C2: Depends(get_db) is not an authentication dependency (Python)", async () => {
+    const result = await auditOne(
+      "a.py",
+      '@router.get("/admin/export")\ndef export(db=Depends(get_db)):\n    return db\n',
+    );
+    expect(unguardedFindings(result)).toBe(1);
+    expect(result.entryPoints[0]!.authGuardName).toBeNull();
+  });
+
+  it("C2: only an explicit auth dependency name exempts a route (Python)", async () => {
+    const guarded = await auditOne(
+      "a.py",
+      '@router.post("/admin/safe", dependencies=[Depends(require_admin)])\ndef safe_export():\n    return {}\n',
+    );
+    expect(unguardedFindings(guarded)).toBe(0);
+    expect(guarded.entryPoints[0]!.authGuardName).toBe("require_admin");
+  });
+
+  it("N8: guard names inside comments, handler bodies, route paths, and function names never count", async () => {
+    const cases: [string, string][] = [
+      ["comment-in-body", 'app.delete("/admin/users/:id", async (req, res) => {\n  // TODO: requireAuth\n  await drop(req.params.id);\n});\n'],
+      ["handler-mentions", 'app.post("/admin/users", async (req, res) => {\n  res.json({ isAuthenticated: false });\n});\n'],
+      ["path-authorize", 'app.post("/admin/authorize", grant);\n'],
+      ["python-def-name", '@app.post("/payments")\ndef authorize_payment(amount: int):\n    pass\n'],
+    ];
+    for (const [label, content] of cases) {
+      const result = await auditOne("a.ts", content);
+      expect(unguardedFindings(result), label).toBe(1);
+    }
+  });
+
+  it("N9: multiline registrations, arbitrary router names, gin verbs, and method lists are all parsed", async () => {
+    const multiline = await auditOne("a.ts", 'app.post(\n  "/admin/users",\n  createUser,\n);\n');
+    expect(unguardedFindings(multiline)).toBe(1);
+
+    const namedRouter = await auditOne("a.ts", 'adminRouter.delete("/admin/users/:id", del);\n');
+    expect(unguardedFindings(namedRouter)).toBe(1);
+
+    const gin = await auditOne("a.go", 'r.DELETE("/admin/users/:id", del)\n');
+    expect(unguardedFindings(gin)).toBe(1);
+    expect(gin.entryPoints[0]!.method).toBe("DELETE");
+
+    const goHandle = await auditOne("a.go", 'http.HandleFunc("/items/purge", purge)\n');
+    expect(unguardedFindings(goHandle)).toBe(1);
+
+    const all = await auditOne("a.ts", 'app.all("/items/purge", purge);\n');
+    expect(unguardedFindings(all)).toBe(1);
+
+    const flaskMethods = await auditOne(
+      "a.py",
+      '@app.route("/items", methods=["GET", "DELETE"])\ndef items():\n    pass\n',
+    );
+    expect(unguardedFindings(flaskMethods)).toBe(1);
+    expect(flaskMethods.entryPoints[0]!.method.split("|")).toContain("DELETE");
+
+    const flaskTuple = await auditOne(
+      "a.py",
+      '@app.route("/items", methods=("DELETE",))\ndef items():\n    pass\n',
+    );
+    expect(unguardedFindings(flaskTuple)).toBe(1);
+  });
+
+  it("N9: a file registering routes through constructs we cannot fully evaluate is not_supported, not pass", async () => {
+    const chained = await auditOne("a.ts", 'router.route("/admin/items").get(handler);\n');
+    const fileCoverage = chained.coverage.filter((c) => c.source === "code-audit-files");
+    expect(fileCoverage[0]!.status).toBe("not_supported");
+    expect(chained.gate.outcome).toBe("incomplete_coverage");
+  });
+});
+
+describe("Track C1 regression: honest coverage and gate (C4, N7)", () => {
+  it("C4: an unsupported language file yields not_supported coverage and an incomplete gate, never clean", async () => {
+    const report = await auditOne("src/controller.rb", "delete '/admin/users/:id' do end\n");
+    const fileCoverage = report.coverage.filter((c) => c.source === "code-audit-files");
+    expect(fileCoverage[0]!.status).toBe("not_supported");
+    expect(fileCoverage[0]!.reason).toContain("not supported");
+    expect(report.gate.outcome).toBe("incomplete_coverage");
+  });
+
+  it("N7: a threat-model tampering finding in docs/ is never dropped by the doc-path filter", async () => {
+    for (const path of ["docs/threat-model.md", "security/threat-model.md"]) {
+      const report = await auditOne("src/a.ts", "export const a = 1;\n", {
+        threatModel: {
+          path,
+          baseRef: "origin/main",
+          baseBranchContent: "## Public routes\n- /health\n",
+          prHeadContent: "## Public routes\n- /health\n- /admin/users\n",
+        },
+      });
+      expect(report.findings.some((f) => f.attack_class === "audit/threat-model-tampering"), path).toBe(true);
+      expect(report.gate.outcome, path).toBe("blocking");
+    }
+  });
+
+  it("N7: a critical lead under src/api/docs/ is production code, not documentation", async () => {
+    const report = await runCodeAudit({
+      ...AUDIT_BASE,
+      files: [],
+      opengrepLeads: [
+        {
+          ruleId: "r.ssrf",
+          message: "ssrf",
+          severity: "critical",
+          file: "src/api/docs/route.ts",
+          startLine: 3,
+          endLine: 3,
+          snippet: "fetch(u)",
+          cwe: null,
+        },
+      ],
+    });
+    expect(report.findings.length).toBe(1);
+    expect(report.rejectedCandidates.length).toBe(0);
+    expect(report.gate.outcome).toBe("blocking");
+  });
+
+  it("N7: unstored-evidence rejections and unexplained fail coverage prevent a clean gate", async () => {
+    const seed = await auditOne("src/a.ts", 'app.delete("/admin/users", del);\n');
+    const finding = seed.findings[0]!;
+
+    const noEvidence = await runCodeAudit({
+      ...AUDIT_BASE,
+      files: [],
+      externalFindings: [finding],
+      externalCoverage: seed.coverage.filter((c) => c.status === "fail"),
+    });
+    expect(noEvidence.rejectedCandidates.length).toBe(1);
+    expect(noEvidence.rejectedCandidates[0]!.kind).toBe("hard");
+    expect(noEvidence.gate.outcome).toBe("review_failed");
+  });
+
+  it("N7: a secret finding under a top-level docs/ path stays in scope", async () => {
+    // Build a contract-valid secret finding located under docs/.
+    const base = makeReproducedFinding();
+    const identity = findingIdentity({
+      attack_class: "sast/secret-github-pat",
+      asset: base.finding.asset,
+      location: "docs/setup.md:4",
+      payload: "github-pat: [REDACTED:token]",
+    });
+    const secretFinding = parseContract("finding", {
+      ...base.finding,
+      finding_id: identity.finding_id,
+      dedup_key: identity.dedup_key,
+      attack_class: identity.attack_class,
+      location: identity.location,
+      normalized_payload: identity.normalized_payload,
+    });
+    const withEvidence = await runCodeAudit({
+      ...AUDIT_BASE,
+      files: [],
+      externalFindings: [secretFinding],
+      externalEvidence: [base.evidence],
+    });
+    expect(
+      withEvidence.rejectedCandidates.some((r) => r.reason.includes("test/fixture/doc")),
+    ).toBe(false);
+  });
+});
+
+describe("Track C1 regression: threat model parsing (N13) and sanitization (C3)", () => {
+  it("N13: '## Non-public routes' is not a public-routes section", async () => {
+    const doc = parseThreatModelMarkdown("## Non-public routes\n- /admin/users\n", "main", "tm.md");
+    expect(doc.allowedPublicRoutes).toEqual([]);
+
+    const report = await auditOne("src/a.ts", 'app.delete("/admin/users", del);\n', {
+      threatModel: {
+        path: "security/tm.md",
+        baseRef: "origin/main",
+        baseBranchContent: "## Non-public routes\n- /admin/users\n",
+      },
+    });
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("N13: dropping protected prefixes or critical assets from the threat model is tampering", async () => {
+    const base = "## Protected prefixes\n- /api/ops\n## Critical assets\n- db\n";
+    const prHead = "## Protected prefixes\n## Critical assets\n";
+
+    const report = await auditOne("src/a.ts", "export const a = 1;\n", {
+      threatModel: {
+        path: "security/tm.md",
+        baseRef: "origin/main",
+        baseBranchContent: base,
+        prHeadContent: prHead,
+      },
+    });
+    const tamper = report.findings.filter((f) => f.attack_class === "audit/threat-model-tampering");
+    expect(tamper).toHaveLength(1);
+    expect(tamper[0]!.normalized_payload).toContain("dropped_protected_prefixes=/api/ops");
+    expect(tamper[0]!.normalized_payload).toContain("dropped_critical_assets=db");
+  });
+
+  it("C3: synthetic tokens never survive into entryPoints, coverage reasons, or the threat model", async () => {
+    const tokenA = ["ghp_", "C3AuditToken1234567890abcdefXYZ"].join("");
+    const tokenB = ["sk-", "C3AuditSecret9876543210fedcba"].join("");
+
+    const report = await runCodeAudit({
+      ...AUDIT_BASE,
+      files: [
+        {
+          path: "a.ts",
+          content: `app.delete("/admin/hooks/${tokenA}", del); const k = "${tokenB}";\n`,
+        },
+      ],
+      threatModel: {
+        path: "security/threat-model.md",
+        baseRef: "origin/main",
+        baseBranchContent: `# TM\n## Public routes\n- /health\n${tokenA}\n`,
+      },
+    });
+
+    expect(JSON.stringify(report.entryPoints)).not.toContain(tokenA);
+    expect(JSON.stringify(report.entryPoints)).not.toContain(tokenB);
+    for (const entry of report.coverage) {
+      expect(JSON.stringify(entry)).not.toContain(tokenA);
+      expect(JSON.stringify(entry)).not.toContain(tokenB);
+    }
+    expect(report.threatModel).not.toBeNull();
+    expect(report.threatModel!.rawContent).not.toContain(tokenA);
+    expect(JSON.stringify(report)).not.toContain(tokenB);
+  });
+});
+
+describe.skipIf(!hasPython3)("Track C1 regression: generated pytest suite (N12, python3)", () => {
+  const generatedSuite = (): string => {
+    const { finding } = makeReproducedFinding();
+    const files = generateNegativePytestSuite([finding]);
+    expect(files).toHaveLength(1);
+    return files[0]!.content;
+  };
+
+  it("N12: never nests string literals inside f-string placeholders (SyntaxError on Python <= 3.11)", () => {
+    const content = generatedSuite();
+    // f"...{"/admin/users/:id"}..." would only parse on 3.12+.
+    const nestedLiteralInPlaceholder = /f["'][^"'\n]*\{["'`]/;
+    expect(nestedLiteralInPlaceholder.test(content)).toBe(false);
+    expect(content).toContain("route_under_test = ");
+  });
+
+  it("N12: the guard refuses production-looking hosts and allows only lab hosts", async () => {
+    const content = generatedSuite();
+    const start = content.indexOf("ALLOWED_TEST_HOSTS");
+    const end = content.indexOf("@pytest.fixture");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const guardSource = content.slice(start, end);
+
+    const probe = `
+import sys
+from urllib.parse import urlparse
+${guardSource}
+bad = ["http://billing" + ".prod.svc.cluster.local", "http://db-prod" + ".local", "http://evil" + "localhost", "http://127" + ".attacker.example/v1"]
+for url in bad:
+    try:
+        _assert_non_production_target(url)
+    except RuntimeError:
+        pass
+    else:
+        sys.exit(1)
+good = ["http://localhost:8000", "http://127" + ".0.0.1:8000", "http://sub" + ".localhost:8000", "http://app.example.invalid:8000", "http://app.test:8000"]
+for url in good:
+    _assert_non_production_target(url)
+print("GUARD-OK")
+`;
+    const res = await execFileAsyncShim("python3", ["-c", probe]);
+    expect(res.stdout.trim()).toBe("GUARD-OK");
+  });
+
+  it("N12: the human-review stub skips instead of asserting a trivially-true statement", () => {
+    const base = makeReproducedFinding();
+    const identity = findingIdentity({
+      attack_class: "audit/custom-unhandled-class",
+      asset: base.finding.asset,
+      location: base.finding.location,
+      payload: "custom unhandled class check",
+    });
+    const hostile = parseContract("finding", {
+      ...base.finding,
+      finding_id: identity.finding_id,
+      dedup_key: identity.dedup_key,
+      attack_class: identity.attack_class,
+      normalized_payload: identity.normalized_payload,
+    });
+    const files = generateNegativePytestSuite([hostile]);
+    expect(files).toHaveLength(1);
+    const stub = files[0]!.content;
+    expect(stub).toContain("pytest.skip(");
+    expect(stub).not.toMatch(/assert\s+regression_client\s+is\s+not\s+None/);
+  });
+
+  it("N12: the whole generated file compiles as valid Python", async () => {
+    const content = generatedSuite();
+    const dir = mkdtempSync(join(tmpdir(), "redline-pytest-test-"));
+    const file = join(dir, "test_generated.py");
+    writeFileSync(file, content);
+    try {
+      // py_compile exits non-zero (promisified execFile rejects) on any syntax error.
+      await execFileAsyncShim("python3", ["-m", "py_compile", file]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

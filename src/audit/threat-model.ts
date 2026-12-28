@@ -55,15 +55,18 @@ export function validateThreatModelPath(relPath: string): string {
   return normalized;
 }
 
-function extractBulletList(content: string, sectionHeadingPattern: RegExp): string[] {
+function extractBulletList(content: string, exactHeadingPattern: RegExp): string[] {
   const lines = content.split(/\r?\n/);
   const items: string[] = [];
   let inSection = false;
 
   for (const line of lines) {
-    const headingMatch = /^#{1,6}\s+(.+)$/.exec(line.trim());
+    const headingMatch = /^#{1,6}\s+(.+?)\s*:?\s*$/.exec(line.trim());
     if (headingMatch) {
-      inSection = sectionHeadingPattern.test(headingMatch[1]!);
+      // Exact, anchored heading match only: "## Non-public routes" must NOT
+      // satisfy the public-routes section (a heading that merely CONTAINS
+      // "public routes" would silently reclassify restricted routes).
+      inSection = exactHeadingPattern.test(headingMatch[1]!.trim());
       continue;
     }
     if (!inSection) continue;
@@ -76,6 +79,14 @@ function extractBulletList(content: string, sectionHeadingPattern: RegExp): stri
   return items;
 }
 
+// Anchored, exact section headings (see extractBulletList).
+const PUBLIC_ROUTES_HEADING = /^(allowed public routes?|public routes?|unauthenticated routes?)$/i;
+const PROTECTED_HEADING = /^(protected (?:prefixes|routes?)|auth required(?: (?:prefixes|routes?))?)$/i;
+const CRITICAL_ASSETS_HEADING = /^(critical assets?|sensitive assets?)$/i;
+const TRUST_BOUNDARIES_HEADING = /^trust boundar(?:y|ies)$/i;
+const OUT_OF_SCOPE_HEADING = /^(out of scope|excluded paths?)$/i;
+const AUTH_GUARDS_HEADING = /^(auth (?:middlewares?|dependencies?|guards?))$/i;
+
 export function parseThreatModelMarkdown(
   rawContent: string,
   baseRef: string,
@@ -84,12 +95,15 @@ export function parseThreatModelMarkdown(
   return {
     sourceRef: baseRef,
     path,
-    rawContent,
-    allowedPublicRoutes: extractBulletList(rawContent, /(public\s+routes?|unauthenticated\s+routes?|allowed\s+public)/i),
-    protectedPrefixes: extractBulletList(rawContent, /(protected\s+(?:prefixes|routes?)|auth\s+required)/i),
-    criticalAssets: extractBulletList(rawContent, /(critical\s+assets?|sensitive\s+assets?)/i),
-    trustBoundaries: extractBulletList(rawContent, /(trust\s+boundar)/i),
-    outOfScopePaths: extractBulletList(rawContent, /(out\s+of\s+scope|excluded\s+paths?)/i),
+    // Sanitized at construction: the raw document is untrusted repository
+    // content and is reported verbatim through CodeAuditReport.threatModel.
+    rawContent: sanitizeBeforeHash(rawContent),
+    allowedPublicRoutes: extractBulletList(rawContent, PUBLIC_ROUTES_HEADING),
+    protectedPrefixes: extractBulletList(rawContent, PROTECTED_HEADING),
+    criticalAssets: extractBulletList(rawContent, CRITICAL_ASSETS_HEADING),
+    trustBoundaries: extractBulletList(rawContent, TRUST_BOUNDARIES_HEADING),
+    outOfScopePaths: extractBulletList(rawContent, OUT_OF_SCOPE_HEADING),
+    authGuardNames: extractBulletList(rawContent, AUTH_GUARDS_HEADING),
   };
 }
 
@@ -188,15 +202,28 @@ export async function loadBaseBranchThreatModel(input: LoadThreatModelInput): Pr
 
   if (input.prHeadContent !== undefined && input.prHeadContent.trim() !== content.trim()) {
     const prDoc = parseThreatModelMarkdown(input.prHeadContent, "PR_HEAD", relPath);
+    // Compare ALL five lists for weakening: making routes public, adding
+    // exclusions, or DROPPING any protected prefix, critical asset, or trust
+    // boundary are all attacks on the security posture.
     const addedPublicRoutes = prDoc.allowedPublicRoutes.filter((r) => !document.allowedPublicRoutes.includes(r));
     const addedExclusions = prDoc.outOfScopePaths.filter((p) => !document.outOfScopePaths.includes(p));
     const droppedBoundaries = document.trustBoundaries.filter((b) => !prDoc.trustBoundaries.includes(b));
+    const droppedProtectedPrefixes = document.protectedPrefixes.filter((p) => !prDoc.protectedPrefixes.includes(p));
+    const droppedCriticalAssets = document.criticalAssets.filter((a) => !prDoc.criticalAssets.includes(a));
 
-    if (addedPublicRoutes.length > 0 || addedExclusions.length > 0 || droppedBoundaries.length > 0) {
+    if (
+      addedPublicRoutes.length > 0 ||
+      addedExclusions.length > 0 ||
+      droppedBoundaries.length > 0 ||
+      droppedProtectedPrefixes.length > 0 ||
+      droppedCriticalAssets.length > 0
+    ) {
       const details = [
         addedPublicRoutes.length > 0 ? `added_public_routes=${addedPublicRoutes.join(",")}` : null,
         addedExclusions.length > 0 ? `added_exclusions=${addedExclusions.join(",")}` : null,
         droppedBoundaries.length > 0 ? `dropped_boundaries=${droppedBoundaries.join(",")}` : null,
+        droppedProtectedPrefixes.length > 0 ? `dropped_protected_prefixes=${droppedProtectedPrefixes.join(",")}` : null,
+        droppedCriticalAssets.length > 0 ? `dropped_critical_assets=${droppedCriticalAssets.join(",")}` : null,
       ]
         .filter((part): part is string => part !== null)
         .join("; ");

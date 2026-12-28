@@ -21,6 +21,12 @@ export interface ExecRequest {
   killGraceMs?: number;
   maxOutputBytes?: number;
   env?: Readonly<Record<string, string>>;
+  /**
+   * Explicit fixed PATH for the child process, built only from absolute
+   * directories the caller has vetted. Never inherits the host PATH. Required
+   * when the tool shells out to another binary (e.g. gitleaks `git` mode).
+   */
+  trustedPathDirs?: readonly string[];
 }
 
 export interface ExecResult {

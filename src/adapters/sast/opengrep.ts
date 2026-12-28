@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
   SCHEMA_VERSION,
   findingIdentity,
@@ -16,7 +17,7 @@ import {
   type Severity,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
-import { createIsolatedCopy, type IsolationOptions } from "./isolation";
+import { coverageRelevantSkips, createIsolatedCopy, type IsolationOptions } from "./isolation";
 import {
   SastExecutionError,
   type CommandRunner,
@@ -162,21 +163,103 @@ export function parseOpengrepSarif(rawJson: string): SarifLead[] {
   return leads;
 }
 
-export function buildOpengrepArgv(rulesPaths: readonly string[], scanRoot: string, perFileTimeoutSec: number): string[] {
+export function buildOpengrepArgv(
+  rulesPaths: readonly string[],
+  perFileTimeoutSec: number,
+  maxTargetBytes: number,
+): string[] {
   const argv: string[] = [
     "scan",
     "--enable-interfile",
     "--sarif",
-    "--metrics=off",
+    // Keep rule ids verbatim: opengrep 2.x otherwise prefixes them with the
+    // absolute rules path (host-specific, and the 128-char attack-class cap
+    // then amputates the actual rule name).
+    "--no-rewrite-rule-ids",
+    // Pin the project root to the isolated workspace so the scanner never
+    // indexes directories above the copy (a shared /tmp would otherwise be
+    // walked, producing projidx noise, cross-project taint and timeouts).
+    // The adapter always sets cwd to the isolated root, so "." is that root.
+    "--project-root",
+    ".",
     "--no-git-ignore",
+    // Align the scanner's per-file size cap with the isolation copy cap so a
+    // staged file is never silently skipped by the smaller default (1 MB).
+    "--max-target-bytes",
+    String(Math.max(1, Math.floor(maxTargetBytes))),
     "--timeout",
     String(Math.max(1, Math.floor(perFileTimeoutSec))),
   ];
   for (const rulePath of rulesPaths) {
     argv.push("--config", rulePath);
   }
-  argv.push(scanRoot);
+  // Target is "." (the isolated root, which is also cwd) so every reported
+  // location is relative and host temp paths never leak into findings.
+  argv.push(".");
   return argv;
+}
+
+export interface OpengrepExecutionHealth {
+  /** `invocations[0].executionSuccessful`; null when the field is absent. */
+  executionSuccessful: boolean | null;
+  /** Human-readable warning/error notifications (e.g. per-file syntax errors). */
+  notifications: string[];
+  /** True when stderr shows opengrep skipped files during the scan. */
+  skippedFiles: boolean;
+  /** True when stderr says there was nothing to scan at all. */
+  nothingToScan: boolean;
+}
+
+/**
+ * Reads execution honesty signals out of opengrep's SARIF `invocations` and
+ * stderr. A scan that exited 0 with zero findings is only "clean" when every
+ * candidate file was actually parsed and scanned; notifications like syntax
+ * errors, "skipped: N files larger than X" or "nothing to scan" mean parts of
+ * the target were never analyzed.
+ */
+export function parseOpengrepExecutionHealth(rawJson: string, stderr: string): OpengrepExecutionHealth {
+  const health: OpengrepExecutionHealth = {
+    executionSuccessful: null,
+    notifications: [],
+    skippedFiles: /\bskipped:\s+\d+\s+files?\b/i.test(stderr),
+    nothingToScan: /\bnothing to scan\b/i.test(stderr),
+  };
+
+  let doc: unknown;
+  try {
+    doc = parseJson(rawJson);
+  } catch {
+    return health;
+  }
+  if (typeof doc !== "object" || doc === null) return health;
+  const runs = (doc as Record<string, unknown>).runs;
+  if (!Array.isArray(runs)) return health;
+
+  for (const run of runs as unknown[]) {
+    if (typeof run !== "object" || run === null) continue;
+    const invocations = (run as Record<string, unknown>).invocations;
+    if (!Array.isArray(invocations)) continue;
+    for (const inv of invocations as unknown[]) {
+      if (typeof inv !== "object" || inv === null) continue;
+      const invObj = inv as Record<string, unknown>;
+      if (typeof invObj.executionSuccessful === "boolean") {
+        health.executionSuccessful = health.executionSuccessful === false ? false : invObj.executionSuccessful;
+      }
+      const notifications = invObj.toolExecutionNotifications;
+      if (!Array.isArray(notifications)) continue;
+      for (const note of notifications as unknown[]) {
+        if (typeof note !== "object" || note === null) continue;
+        const noteObj = note as Record<string, unknown>;
+        const level = typeof noteObj.level === "string" ? noteObj.level.toLowerCase() : "";
+        if (level !== "warning" && level !== "error") continue;
+        const text = (noteObj.message as Record<string, unknown> | undefined)?.text;
+        if (typeof text === "string" && text.trim().length > 0) {
+          health.notifications.push(text.trim());
+        }
+      }
+    }
+  }
+  return health;
 }
 
 function makeEvidence(
@@ -240,6 +323,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
   const timeoutMs = options.timeoutMs ?? OPENGREP_DEFAULT_TIMEOUT_MS;
   const perFileTimeoutSec = options.perFileTimeoutSec ?? Math.max(5, Math.floor(timeoutMs / 2000));
   const guaranteeLevel = options.guaranteeLevel ?? "local-read-only";
+  const maxTargetBytes = options.isolation?.maxFileBytes ?? 10 * 1024 * 1024;
 
   if (options.rulesPaths.length === 0) {
     return {
@@ -305,8 +389,10 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
       };
     }
 
-    // 2. Execute Opengrep strictly on the isolated root (zero parent .git).
-    const argv = buildOpengrepArgv(options.rulesPaths, workspace.rootDir, perFileTimeoutSec);
+    // 2. Execute Opengrep strictly on the isolated root: cwd IS the root and
+    // the scan target is ".", with the project root pinned to the same place,
+    // so the scanner can never walk anything outside the staged copy.
+    const argv = buildOpengrepArgv(options.rulesPaths, perFileTimeoutSec, maxTargetBytes);
     let scanRes: ExecResult;
     try {
       scanRes = await runner.run({
@@ -397,8 +483,49 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
       };
     }
 
-    // Replace isolated temp root prefix in argv before recording evidence so no host temp path leaks.
-    const sanitizedCommandArgv = argv.map((arg) => (arg === workspace.rootDir ? "<isolated-root>" : arg));
+    // Execution honesty: a zero-finding exit 0 is only a pass when every
+    // candidate file was actually parsed and scanned. Syntax errors reported
+    // as notifications, skipped files, "nothing to scan", or an unsuccessful
+    // invocation mean parts of the target were never analyzed.
+    const health = parseOpengrepExecutionHealth(scanRes.stdout, scanRes.stderr);
+    const coverageProblems: string[] = [];
+    if (health.executionSuccessful === false) {
+      coverageProblems.push("opengrep reported executionSuccessful=false");
+    }
+    if (health.notifications.length > 0) {
+      coverageProblems.push(`scanner notifications: ${health.notifications.join(" | ").slice(0, 512)}`);
+    }
+    if (health.skippedFiles) {
+      coverageProblems.push(`opengrep skipped file(s) during the scan: ${sanitizeField(scanRes.stderr, 256)}`);
+    }
+    if (health.nothingToScan) {
+      coverageProblems.push("opengrep reported nothing to scan for the configured rules and languages");
+    }
+
+    // Isolation honesty: source files that were never staged (size cap, file
+    // count cap, symlinks) were never scanned by anything.
+    const unstagedSources = coverageRelevantSkips(workspace.skippedEntries);
+    if (unstagedSources.length > 0) {
+      const listed = unstagedSources
+        .slice(0, 25)
+        .map((s) => `${s.path} (${s.reason})`)
+        .join("; ");
+      coverageProblems.push(
+        `${unstagedSources.length} source file(s) were not staged for scanning: ${listed}${
+          unstagedSources.length > 25 ? "; …" : ""
+        }`,
+      );
+    }
+
+    // Replace host-specific argv values before recording evidence so neither
+    // the temp root nor the host rules directory leaks, and evidence ids stay
+    // stable across machines.
+    const rulesPathSet = new Set(options.rulesPaths);
+    const sanitizedCommandArgv = argv.map((arg) => {
+      if (arg === workspace.rootDir) return "<isolated-root>";
+      if (rulesPathSet.has(arg)) return `rules/opengrep/${basename(arg)}`;
+      return arg;
+    });
     const findings: Finding[] = [];
     const evidence: EvidenceRecord[] = [];
     const evidenceIds = new Set<string>();
@@ -458,8 +585,18 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
       makeCoverage(
         options,
         "module:opengrep",
-        findings.length > 0 ? "fail" : "pass",
-        findings.length > 0 ? `opengrep detected ${findings.length} static security lead(s)` : null,
+        coverageProblems.length > 0
+          ? unstagedSources.length > 0 || !health.nothingToScan
+            ? "no_data"
+            : "not_supported"
+          : findings.length > 0
+            ? "fail"
+            : "pass",
+        coverageProblems.length > 0
+          ? `opengrep run did not analyze the full target: ${coverageProblems.join("; ")}`
+          : findings.length > 0
+            ? `opengrep detected ${findings.length} static security lead(s)`
+            : null,
         evidence[0]?.evidence_id ?? null,
         capturedAt,
       ),

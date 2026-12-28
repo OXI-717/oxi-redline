@@ -15,13 +15,94 @@ import {
 } from "../contracts/index";
 import type { AuditSourceFile, EntryPointRecord, ThreatModelDocument } from "./types";
 
-const AUTH_MIDDLEWARE_PATTERN =
-  /\b(require_?auth|require_?admin|require_?role|require_?user|require_?session|authenticate\w*|auth_?middleware|verify_?(?:jwt|token|session|signature)|check_?auth|ensure_?auth|is_?authenticated|login_required|permission_required|jwt_required|auth_guard|protect|withAuth|authorize\w*)\b/i;
+/**
+ * Exact auth-guard identifier allowlist. A guard is recognized ONLY when a
+ * whole identifier (or the callee / final property segment of a middleware
+ * expression) equals one of these names — never when the name merely appears
+ * as a substring of a longer identifier, a comment, a route path, or a string.
+ * The base-branch threat model can extend this list via its
+ * `authGuardNames` section.
+ */
+const AUTH_GUARD_NAMES = new Set([
+  "requireAuth",
+  "require_auth",
+  "requireAdmin",
+  "require_admin",
+  "requireRole",
+  "require_role",
+  "requireUser",
+  "require_user",
+  "requireSession",
+  "require_session",
+  "requireLogin",
+  "require_login",
+  "requireScopes",
+  "require_scopes",
+  "requireApiKey",
+  "require_api_key",
+  "authenticate",
+  "authenticateRequest",
+  "authenticate_request",
+  "authenticateUser",
+  "authenticate_user",
+  "authenticateOrReject",
+  "authMiddleware",
+  "auth_middleware",
+  "authGuard",
+  "auth_guard",
+  "verifyJwt",
+  "verify_jwt",
+  "verifyToken",
+  "verify_token",
+  "verifySession",
+  "verify_session",
+  "verifySignature",
+  "verify_signature",
+  "verifyApiKey",
+  "verify_api_key",
+  "checkAuth",
+  "check_auth",
+  "ensureAuth",
+  "ensure_auth",
+  "ensureAuthenticated",
+  "ensure_authenticated",
+  "ensureLoggedIn",
+  "ensure_logged_in",
+  "isAuthenticated",
+  "is_authenticated",
+  "loginRequired",
+  "login_required",
+  "permissionRequired",
+  "permission_required",
+  "jwtRequired",
+  "jwt_required",
+  "withAuth",
+  "authorize",
+  "authorize_user",
+  "get_current_user",
+  "current_user",
+  "protect",
+  "authRequired",
+  "auth_required",
+  "authenticatedOnly",
+  "authenticated_only",
+]);
 
 const DEFAULT_PUBLIC_PATHS = [/^\/healthz?$/i, /^\/readyz?$/i, /^\/livez?$/i, /^\/ping$/i, /^\/metrics$/i];
 const SENSITIVE_ROUTE_PATTERN =
-  /(^|\/)(admin|internal|billing|users?|roles?|settings|export|delete|transfer|payments?|keys?|tokens?|secrets?|webhooks?|audit|config)(\/|$)/i;
+  /(^|\/)(admin|internal|billing|users?|roles?|settings|export|delete|transfer|payments?|keys?|tokens?|secrets?|webhooks?|audit|config|purge|reset|flush)(\/|$)/i;
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+/** Verbs that accept every method: treated as mutating because they can change state. */
+const WILDCARD_METHODS = new Set(["ALL", "ANY"]);
+
+function authGuardSet(threatModel: ThreatModelDocument | null): Set<string> {
+  const names = new Set(AUTH_GUARD_NAMES);
+  for (const extra of threatModel?.authGuardNames ?? []) {
+    const cleaned = extra.trim();
+    if (cleaned.length > 0) names.add(cleaned);
+  }
+  return names;
+}
 
 function routeMatchesAllowlist(routePath: string, allowlist: readonly string[]): boolean {
   const norm = routePath.trim().toLowerCase();
@@ -34,32 +115,206 @@ function routeMatchesAllowlist(routePath: string, allowlist: readonly string[]):
 }
 
 /**
- * Collects the argument body of one route-registration call by walking forward
- * until the opening parenthesis balance closes (bounded). Auth-guard detection
- * then stays inside this registration: a guard belonging to the NEXT route on a
- * following line can never satisfy an unguarded route.
+ * Replaces comments and string-literal CONTENTS with spaces (quotes are
+ * kept) while preserving every offset and newline, so a span found in the
+ * scrubbed text maps 1:1 onto the original. Guard detection runs only on
+ * scrubbed text: an auth name inside a comment, a route path, or a response
+ * body can never satisfy a middleware check.
  */
-function collectRegistrationBody(lines: readonly string[], startIdx: number, startCol: number): string {
-  const MAX_LINES = 20;
-  const MAX_CHARS = 2048;
-  let body = "";
-  let depth = 0;
-  let started = false;
-  for (let i = startIdx; i < Math.min(lines.length, startIdx + MAX_LINES); i += 1) {
-    const chunk = lines[i]!.slice(i === startIdx ? startCol : 0);
-    for (const ch of chunk) {
-      if (started) body += ch;
-      if (ch === "(") {
-        depth += 1;
-        started = true;
-      } else if (ch === ")") {
-        depth -= 1;
+export function scrubStringsAndComments(code: string): string {
+  const out: string[] = [];
+  const n = code.length;
+  let i = 0;
+  const blank = (ch: string): string => (ch === "\n" ? "\n" : " ");
+
+  const blankLineComment = (): void => {
+    while (i < n && code[i] !== "\n") {
+      out.push(" ");
+      i += 1;
+    }
+  };
+
+  const blankString = (quote: string): void => {
+    // keep opening quote as a recognizable blank literal boundary
+    out.push(quote);
+    i += 1;
+    while (i < n) {
+      const ch = code[i]!;
+      if (ch === "\\" && i + 1 < n) {
+        out.push(" ", " ");
+        i += 2;
+        continue;
       }
-      if (started && depth <= 0) return body;
-      if (body.length >= MAX_CHARS) return body;
+      if (ch === quote) {
+        out.push(quote);
+        i += 1;
+        return;
+      }
+      // triple-quoted strings: consume the closing delimiter together
+      if (
+        (quote === '"' || quote === "'") &&
+        ch === quote &&
+        code[i + 1] === quote &&
+        code[i + 2] === quote
+      ) {
+        out.push(quote, quote, quote);
+        i += 3;
+        return;
+      }
+      out.push(blank(ch));
+      i += 1;
+    }
+  };
+
+  while (i < n) {
+    const ch = code[i]!;
+    const next = i + 1 < n ? code[i + 1]! : "";
+    if (ch === "/" && next === "/") {
+      out.push(" ", " ");
+      i += 2;
+      blankLineComment();
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
+        out.push(blank(code[i]!));
+        i += 1;
+      }
+      if (i < n) {
+        out.push(" ", " ");
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "#") {
+      blankLineComment();
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      blankString(ch);
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+/** Line number (1-based) of a character offset. */
+function lineOfOffset(code: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < code.length; i += 1) {
+    if (code[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/**
+ * Collects the balanced-parenthesis argument region that starts at the `(`
+ * located at `openOffset` in `text`. Returns [start, end) covering the inside
+ * of the parentheses, or null when unbalanced within bounds.
+ */
+function collectArgRegion(text: string, openOffset: number, maxChars = 8192): { start: number; end: number } | null {
+  let depth = 0;
+  for (let i = openOffset; i < Math.min(text.length, openOffset + maxChars); i += 1) {
+    const ch = text[i]!;
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { start: openOffset + 1, end: i };
     }
   }
-  return started ? body : "";
+  return null;
+}
+
+/** Splits a scrubbed argument region into top-level comma-separated chunks. */
+function splitTopLevelArgs(text: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of text) {
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    if (ch === "," && depth === 0) {
+      args.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0 || args.length > 0) args.push(current);
+  return args.map((a) => a.trim()).filter((a) => a.length > 0);
+}
+
+/**
+ * True when a middleware argument expression is an auth guard: the whole
+ * expression must be an identifier from the guard set, or a call/property
+ * chain whose callee / final segment is one.
+ */
+function isAuthMiddlewareArg(arg: string, guards: ReadonlySet<string>): string | null {
+  const cleaned = arg.trim();
+  if (cleaned.length === 0) return null;
+  // strip a call suffix: requireAuth(...) -> requireAuth
+  const callMatch = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(/.exec(cleaned);
+  const base = callMatch ? callMatch[1]! : cleaned.replace(/\s+$/, "");
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(base)) return null;
+  const segments = base.split(".");
+  const last = segments[segments.length - 1]!;
+  if (guards.has(last)) return last;
+  // a.b.requireAuth — final segment wins; a.requireAuth also matches above.
+  return null;
+}
+
+/** Extracts the string literal at the start of an argument; returns its span. */
+function stringLiteralSpan(arg: string, argOffset: number): { start: number; end: number } | null {
+  const quote = arg[0];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  for (let i = 1; i < arg.length; i += 1) {
+    if (arg[i] === "\\") {
+      i += 1;
+      continue;
+    }
+    if (arg[i] === quote) {
+      // span in absolute coordinates, contents between the quotes
+      return { start: argOffset + 1, end: argOffset + i };
+    }
+  }
+  return null;
+}
+
+function isMutatingMethod(method: string): boolean {
+  return MUTATING_METHODS.has(method) || WILDCARD_METHODS.has(method);
+}
+
+interface ReceiverGuard {
+  prefix: string | null;
+  name: string;
+}
+
+interface FileExtraction {
+  entries: EntryPointRecord[];
+  /** Route-registration-shaped constructs the extractor could not fully parse. */
+  unparsedRouteConstructs: number;
+}
+
+/** Shared state for per-receiver, prefix-scoped `.use()` guards. */
+class GuardRegistry {
+  private readonly guards = new Map<string, ReceiverGuard[]>();
+
+  add(receiver: string, guard: ReceiverGuard): void {
+    const list = this.guards.get(receiver) ?? [];
+    list.push(guard);
+    this.guards.set(receiver, list);
+  }
+
+  guardFor(receiver: string, routePath: string): string | null {
+    for (const guard of this.guards.get(receiver) ?? []) {
+      if (guard.prefix === null || routePath.startsWith(guard.prefix)) return guard.name;
+    }
+    return null;
+  }
 }
 
 function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDocument | null): boolean {
@@ -68,127 +323,364 @@ function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDoc
   return threatModel.protectedPrefixes.some((prefix) => norm.startsWith(prefix.trim().toLowerCase()));
 }
 
-function extractTsJsRoutes(file: AuditSourceFile, threatModel: ThreatModelDocument | null): EntryPointRecord[] {
+const TS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
+const TS_ROUTE_RE = /\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\(/g;
+const TS_USE_RE = /\b([A-Za-z_$][\w$]*)\.use\s*\(/g;
+const TS_ROUTE_HINT_RE =
+  /\.\s*(?:get|post|put|patch|delete|all|route|handle|head)\s*\(\s*["'`]|\.use\s*\(\s*["'`]/;
+
+function extractTsJsRoutes(
+  file: AuditSourceFile,
+  threatModel: ThreatModelDocument | null,
+  guards: ReadonlySet<string>,
+): FileExtraction {
+  const original = file.content;
+  const scrubbed = scrubStringsAndComments(original);
+  const registry = new GuardRegistry();
   const entries: EntryPointRecord[] = [];
-  const lines = file.content.split(/\r?\n/);
-  // Matches: app.post("/admin/users", ...), router.delete('/api/items/:id', ...)
-  const routePattern =
-    /\b(?:app|router|server|api|fastify|hono)\.(get|post|put|patch|delete|all)\s*\(\s*["'`]([^"'`]+)["'`]\s*,([^\n;)]*)/gi;
+  let unparsed = 0;
 
-  // Detect file-level router.use(requireAuth) guard before routes
-  let routerGlobalAuth: string | null = null;
-
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx]!;
-    const useMatch = /\b(?:app|router|server|api)\.use\s*\(([^)]+)\)/.exec(line);
-    if (useMatch) {
-      const authHit = AUTH_MIDDLEWARE_PATTERN.exec(useMatch[1]!);
-      if (authHit) routerGlobalAuth = authHit[1]!;
+  // Pass 1: `.use()` mounts — record ONLY genuine auth middlewares, scoped to
+  // their receiver and (when present) their mount prefix. `app.use("/x", router)`
+  // records nothing: mounting a router is not an auth guard.
+  let useMatch: RegExpExecArray | null;
+  TS_USE_RE.lastIndex = 0;
+  while ((useMatch = TS_USE_RE.exec(scrubbed)) !== null) {
+    const receiver = useMatch[1]!;
+    const region = collectArgRegion(scrubbed, useMatch.index + useMatch[0].length - 1);
+    if (region === null) {
+      unparsed += 1;
+      continue;
     }
-
-    routePattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = routePattern.exec(line)) !== null) {
-      const method = match[1]!.toUpperCase();
-      const routePath = match[2]!;
-      // Auth guards are detected only within this registration's own argument
-      // body, including the part that continues on following lines.
-      const registrationBody = collectRegistrationBody(lines, idx, match.index);
-      const inlineAuth = AUTH_MIDDLEWARE_PATTERN.exec(registrationBody);
-      const authGuardName = inlineAuth?.[1] ?? routerGlobalAuth;
-
-      entries.push({
-        file: file.path,
-        line: idx + 1,
-        framework: "express-like",
-        method,
-        routePath,
-        hasAuthGuard: authGuardName !== null,
-        authGuardName,
-        isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
-        rawSnippet: lines.slice(Math.max(0, idx - 1), Math.min(lines.length, idx + 3)).join("\n"),
-      });
+    const args = splitTopLevelArgs(scrubbed.slice(region.start, region.end));
+    if (args.length === 0) {
+      continue;
+    }
+    const regionText = scrubbed.slice(region.start, region.end);
+    const leading = regionText.length - regionText.trimStart().length;
+    const firstArgOffset = region.start + leading;
+    let prefix: string | null = null;
+    const firstIsLiteral = stringLiteralSpan(args[0]!, firstArgOffset) !== null;
+    if (firstIsLiteral) {
+      const span = stringLiteralSpan(args[0]!, firstArgOffset)!;
+      prefix = original.slice(span.start, span.end);
+    }
+    const middlewareArgs = firstIsLiteral ? args.slice(1) : args;
+    for (const mw of middlewareArgs) {
+      const guardName = isAuthMiddlewareArg(mw, guards);
+      if (guardName !== null) {
+        registry.add(receiver, { prefix, name: guardName });
+      }
     }
   }
-  return entries;
-}
 
-function extractPythonRoutes(file: AuditSourceFile, threatModel: ThreatModelDocument | null): EntryPointRecord[] {
-  const entries: EntryPointRecord[] = [];
-  const lines = file.content.split(/\r?\n/);
-  const decoratorPattern = /@\w+\.(get|post|put|patch|delete|route)\s*\(\s*["']([^"']+)["'](.*)/i;
-
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx]!;
-    const match = decoratorPattern.exec(line);
-    if (!match) continue;
-
-    let method = match[1]!.toUpperCase();
-    const routePath = match[2]!;
-    const rest = match[3] ?? "";
-    if (method === "ROUTE") {
-      const methodsMatch = /methods\s*=\s*\[([^\]]+)\]/i.exec(rest);
-      method = methodsMatch ? methodsMatch[1]!.replace(/["'\s]/g, "").toUpperCase() : "GET";
+  // Pass 2: route registrations.
+  TS_ROUTE_RE.lastIndex = 0;
+  let routeMatch: RegExpExecArray | null;
+  while ((routeMatch = TS_ROUTE_RE.exec(scrubbed)) !== null) {
+    const receiver = routeMatch[1]!;
+    const verb = routeMatch[2]!.toLowerCase();
+    if (!TS_ROUTE_VERBS.has(verb)) continue;
+    const openParenOffset = routeMatch.index + routeMatch[0].length - 1;
+    const region = collectArgRegion(scrubbed, openParenOffset);
+    if (region === null) {
+      unparsed += 1;
+      continue;
     }
-
-    // Detect auth guards within THIS route registration only: the decorator
-    // itself, any stacked decorators, and the `def` signature line. A wider
-    // window would let a Depends(...) from a neighboring route (or from the
-    // previous function body) satisfy an unguarded route.
-    const windowLines: string[] = [line];
-    for (let j = idx + 1; j < Math.min(lines.length, idx + 10); j += 1) {
-      windowLines.push(lines[j]!);
-      if (/^\s*(?:async\s+)?def\s/.test(lines[j]!)) break;
+    const regionText = scrubbed.slice(region.start, region.end);
+    const args = splitTopLevelArgs(regionText);
+    if (args.length === 0) {
+      unparsed += 1;
+      continue;
     }
-    const surrounding = windowLines.join("\n");
-    const dependsMatch = /Depends\s*\(\s*([A-Za-z0-9_.]+)\s*\)/.exec(surrounding);
-    const authMatch = AUTH_MIDDLEWARE_PATTERN.exec(surrounding);
-    const authGuardName = dependsMatch?.[1] ?? authMatch?.[1] ?? null;
+    const leading = regionText.length - regionText.trimStart().length;
+    const firstArgOffset = region.start + leading;
+    const pathSpan = stringLiteralSpan(args[0]!, firstArgOffset);
+    if (pathSpan === null) {
+      // dynamic path (or non-literal): the route exists but we cannot
+      // evaluate it — count it as an unparsed construct.
+      unparsed += 1;
+      continue;
+    }
+    const routePath = sanitizeBeforeHash(original.slice(pathSpan.start, pathSpan.end));
+    if (routePath.length === 0 || !routePath.startsWith("/")) {
+      unparsed += 1;
+      continue;
+    }
+    const method = verb.toUpperCase();
+    // middleware = every argument between the path and the final handler
+    const middlewareArgs = args.length > 1 ? args.slice(1, -1) : [];
+    let inlineGuard: string | null = null;
+    for (const mw of middlewareArgs) {
+      inlineGuard = isAuthMiddlewareArg(mw, guards);
+      if (inlineGuard !== null) break;
+    }
+    // also accept a guard that IS the last arg for `.use`-less frameworks that
+    // pass only a guarded handler identifier
+    const handlerGuard = args.length > 1 ? isAuthMiddlewareArg(args[args.length - 1]!, guards) : null;
+    const authGuardName = inlineGuard ?? handlerGuard ?? registry.guardFor(receiver, routePath);
 
+    const line = lineOfOffset(original, routeMatch.index);
     entries.push({
       file: file.path,
-      line: idx + 1,
-      framework: "fastapi-flask",
+      line,
+      framework: "express-like",
       method,
       routePath,
       hasAuthGuard: authGuardName !== null,
       authGuardName,
       isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
-      rawSnippet: lines.slice(Math.max(0, idx - 1), Math.min(lines.length, idx + 5)).join("\n"),
+      rawSnippet: sanitizeBeforeHash(
+        original.slice(original.lastIndexOf("\n", routeMatch.index) + 1, original.indexOf("\n", routeMatch.index + 1) === -1 ? original.length : original.indexOf("\n", routeMatch.index + 1)),
+      ),
     });
   }
-  return entries;
+
+  return { entries, unparsedRouteConstructs: unparsed };
 }
 
-function extractGoRoutes(file: AuditSourceFile, threatModel: ThreatModelDocument | null): EntryPointRecord[] {
+const PY_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "route", "api_route"]);
+const PY_DECORATOR_RE = /^(\s*)@([A-Za-z_][\w.]*)\s*(\(?)/;
+const PY_DEPENDS_RE = /Depends\s*\(\s*([A-Za-z_][\w.]*)\s*\)/g;
+const PY_ROUTE_HINT_RE =
+  /@\s*(?:[A-Za-z_][\w.]*\.)?(?:get|post|put|patch|delete|route|api_route)\s*\(\s*["']|\b(?:path|re_path|url|add_url_rule)\s*\(\s*(?:r?["']|r\b)/;
+
+function extractPythonRoutes(
+  file: AuditSourceFile,
+  threatModel: ThreatModelDocument | null,
+  guards: ReadonlySet<string>,
+): FileExtraction {
+  const original = file.content;
+  const scrubbed = scrubStringsAndComments(original);
+  const lines = scrubbed.split(/\r?\n/);
+  const originalLines = original.split(/\r?\n/);
   const entries: EntryPointRecord[] = [];
-  const lines = file.content.split(/\r?\n/);
-  const handlePattern = /\b(?:http|mux|r)\.Handle(?:Func)?\s*\(\s*"([^"]+)"\s*,([^)]+)\)/;
+  let unparsed = 0;
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx]!;
-    const match = handlePattern.exec(line);
-    if (!match) continue;
-    const rawPattern = match[1]!;
-    const handlerExpr = match[2]!;
-    const parts = rawPattern.trim().split(/\s+/);
-    const method = parts.length >= 2 ? parts[0]!.toUpperCase() : "ANY";
-    const routePath = parts.length >= 2 ? parts[1]! : rawPattern;
-    const authMatch = AUTH_MIDDLEWARE_PATTERN.exec(handlerExpr);
+  let idx = 0;
+  while (idx < lines.length) {
+    const decMatch = PY_DECORATOR_RE.exec(lines[idx]!);
+    if (decMatch === null) {
+      idx += 1;
+      continue;
+    }
+    // collect the stacked decorator block and the following def signature
+    const decoratorLines: number[] = [idx];
+    let j = idx + 1;
+    while (j < lines.length && /^\s*@/.test(lines[j]!)) {
+      decoratorLines.push(j);
+      j += 1;
+    }
+    const defLineIdx = j < lines.length && /^\s*(?:async\s+)?def\s/.test(lines[j]!) ? j : -1;
+    if (defLineIdx === -1) {
+      idx = j;
+      continue;
+    }
 
+    // find the route decorator among the stack
+    let routeDecLine = -1;
+    let verb = "";
+    for (const lineIdx of decoratorLines) {
+      const m = /^(\s*)@([A-Za-z_][\w.]*)\s*\((.*)\)\s*$/.exec(lines[lineIdx]!);
+      if (m === null) continue;
+      const expr = m[2]!;
+      const segments = expr.split(".");
+      const candidateVerb = (segments[segments.length - 1] ?? "").toLowerCase();
+      if (PY_ROUTE_VERBS.has(candidateVerb)) {
+        routeDecLine = lineIdx;
+        verb = candidateVerb;
+        break;
+      }
+    }
+
+    if (routeDecLine !== -1) {
+      const m = /^(\s*)@([A-Za-z_][\w.]*)\s*\((.*)\)\s*$/.exec(lines[routeDecLine]!)!;
+      const argsText = m[3]!; // scrubbed: string contents blanked
+      const args = splitTopLevelArgs(argsText);
+      if (args.length === 0) {
+        unparsed += 1;
+      } else {
+        // map the first literal argument back to the original line to get the path
+        const leading = argsText.length - argsText.trimStart().length;
+        const argOffsetInLine = m[0]!.indexOf("(") + 1 + leading;
+        const originalLine = originalLines[routeDecLine]!;
+        const span = stringLiteralSpan(args[0]!, argOffsetInLine);
+        if (span === null) {
+          unparsed += 1;
+        } else {
+          const routePath = sanitizeBeforeHash(originalLine.slice(span.start, span.end));
+          if (!routePath.startsWith("/")) {
+            unparsed += 1;
+          } else {
+            // methods: parse from the ORIGINAL text (literals intact)
+            let methods: string[] = [];
+            const originalArgs = originalLine.slice(originalLine.indexOf("(", originalLine.indexOf("@")) + 1);
+            const methodsMatch = /methods\s*=\s*[\[(]([^\])]*)[\])]/.exec(originalArgs);
+            if (methodsMatch) {
+              methods = [...methodsMatch[1]!.matchAll(/["']([A-Za-z]+)["']/g)].map((x) => x[1]!.toUpperCase());
+            }
+            let method: string;
+            if (verb === "route" || verb === "api_route") {
+              method = methods.length > 0 ? [...new Set(methods)].join("|") : "GET";
+            } else {
+              method = verb.toUpperCase();
+            }
+
+            // auth guards: stacked decorators + Depends(...) in decorator args or def signature
+            let authGuardName: string | null = null;
+            for (const lineIdx of decoratorLines) {
+              if (lineIdx === routeDecLine) continue;
+              const bare = /^(\s*)@([A-Za-z_][\w.]*)\s*(?:\(\s*\))?\s*$/.exec(lines[lineIdx]!);
+              if (bare !== null) {
+                const expr = bare[2]!;
+                const last = expr.split(".").pop() ?? "";
+                if (guards.has(last)) authGuardName = last;
+              }
+            }
+            if (authGuardName === null) {
+              const searchRegion = [argsText, lines.slice(defLineIdx, defLineIdx + 3).join("\n")].join("\n");
+              PY_DEPENDS_RE.lastIndex = 0;
+              let depMatch: RegExpExecArray | null;
+              while ((depMatch = PY_DEPENDS_RE.exec(searchRegion)) !== null) {
+                const depName = (depMatch[1]!.split(".").pop() ?? "").trim();
+                if (guards.has(depName)) {
+                  authGuardName = depName;
+                  break;
+                }
+              }
+            }
+
+            entries.push({
+              file: file.path,
+              line: routeDecLine + 1,
+              framework: "fastapi-flask",
+              method,
+              routePath,
+              hasAuthGuard: authGuardName !== null,
+              authGuardName,
+              isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
+              rawSnippet: sanitizeBeforeHash(
+                originalLines.slice(Math.max(0, routeDecLine - 1), Math.min(originalLines.length, defLineIdx + 2)).join("\n"),
+              ),
+            });
+          }
+        }
+      }
+    }
+
+    idx = defLineIdx + 1;
+  }
+
+  return { entries, unparsedRouteConstructs: unparsed };
+}
+
+const GO_VERBS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "ANY", "Any", "Handle", "HandleFunc", "Use"]);
+const GO_ROUTE_RE = /\b([A-Za-z_][\w]*)\.([A-Z][A-Za-z]*)\s*\(/g;
+const GO_ROUTE_HINT_RE = /\.\s*(?:Handle|HandleFunc|GET|POST|PUT|PATCH|DELETE|Any|Use)\s*\(\s*"/;
+
+function extractGoRoutes(
+  file: AuditSourceFile,
+  threatModel: ThreatModelDocument | null,
+  guards: ReadonlySet<string>,
+): FileExtraction {
+  const original = file.content;
+  const scrubbed = scrubStringsAndComments(original);
+  const registry = new GuardRegistry();
+  const entries: EntryPointRecord[] = [];
+  let unparsed = 0;
+
+  let match: RegExpExecArray | null;
+  GO_ROUTE_RE.lastIndex = 0;
+  while ((match = GO_ROUTE_RE.exec(scrubbed)) !== null) {
+    const receiver = match[1]!;
+    const fn = match[2]!;
+    if (!GO_VERBS.has(fn)) continue;
+    const openParenOffset = match.index + match[0].length - 1;
+    const region = collectArgRegion(scrubbed, openParenOffset);
+    if (region === null) {
+      unparsed += 1;
+      continue;
+    }
+    const regionText = scrubbed.slice(region.start, region.end);
+    const args = splitTopLevelArgs(regionText);
+    if (args.length === 0) {
+      unparsed += 1;
+      continue;
+    }
+    const leading = regionText.length - regionText.trimStart().length;
+    const firstArgOffset = region.start + leading;
+    const span = stringLiteralSpan(args[0]!, firstArgOffset);
+
+    if (fn === "Use") {
+      // r.Use(authRequired()) — receiver-scoped global guard
+      for (const mw of args) {
+        const guardName = isAuthMiddlewareArg(mw, guards);
+        if (guardName !== null) registry.add(receiver, { prefix: null, name: guardName });
+      }
+      continue;
+    }
+
+    if (span === null) {
+      unparsed += 1;
+      continue;
+    }
+    const originalAt = original;
+    let routePath = sanitizeBeforeHash(originalAt.slice(span.start, span.end));
+    let method: string;
+    const upper = fn.toUpperCase();
+    if (fn === "HandleFunc") {
+      method = "ANY";
+    } else if (fn === "Handle") {
+      // gorilla style: "GET /path" in one literal
+      const raw = routePath;
+      const parts = raw.trim().split(/\s+/);
+      if (parts.length >= 2 && /^(GET|POST|PUT|PATCH|DELETE|HEAD)$/i.test(parts[0]!)) {
+        method = parts[0]!.toUpperCase();
+        routePath = parts.slice(1).join(" ");
+      } else {
+        method = "ANY";
+      }
+    } else {
+      method = upper === "ANY" ? "ANY" : upper;
+    }
+    if (routePath.length === 0) {
+      unparsed += 1;
+      continue;
+    }
+
+    const middlewareArgs = args.length > 1 ? args.slice(1, -1) : [];
+    let inlineGuard: string | null = null;
+    for (const mw of middlewareArgs) {
+      inlineGuard = isAuthMiddlewareArg(mw, guards);
+      if (inlineGuard !== null) break;
+    }
+    const handlerGuard = args.length > 1 ? isAuthMiddlewareArg(args[args.length - 1]!, guards) : null;
+    const authGuardName = inlineGuard ?? handlerGuard ?? registry.guardFor(receiver, routePath);
+
+    const line = lineOfOffset(original, match.index);
     entries.push({
       file: file.path,
-      line: idx + 1,
+      line,
       framework: "go-http",
       method,
       routePath,
-      hasAuthGuard: authMatch !== null,
-      authGuardName: authMatch?.[1] ?? null,
+      hasAuthGuard: authGuardName !== null,
+      authGuardName,
       isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
-      rawSnippet: lines.slice(Math.max(0, idx - 1), Math.min(lines.length, idx + 2)).join("\n"),
+      rawSnippet: sanitizeBeforeHash(
+        original.slice(original.lastIndexOf("\n", match.index) + 1, original.indexOf("\n", match.index + 1) === -1 ? original.length : original.indexOf("\n", match.index + 1)),
+      ),
     });
   }
-  return entries;
+
+  return { entries, unparsedRouteConstructs: unparsed };
+}
+
+/** File extensions the deterministic entry-point analyzer can process. */
+const SUPPORTED_SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|go)$/i;
+
+export function isSupportedSourceFile(path: string): boolean {
+  return SUPPORTED_SOURCE_EXTENSIONS.test(path);
 }
 
 export interface EntryPointPassOptions {
@@ -205,6 +697,14 @@ export interface EntryPointPassResult {
   findings: Finding[];
   evidence: EvidenceRecord[];
   coverage: CoverageEntry[];
+  /**
+   * Files that contain HTTP-route-registration-shaped constructs (per the
+   * route-hint patterns) but from which no complete route could be parsed:
+   * coverage is not_supported for them instead of pass.
+   */
+  unrecognizedFiles: string[];
+  /** Files whose language the analyzer does not support at all. */
+  unsupportedLanguageFiles: string[];
 }
 
 /**
@@ -215,28 +715,52 @@ export interface EntryPointPassResult {
 export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPassResult {
   const capturedAt = options.capturedAt ?? nowUtc();
   const guaranteeLevel = options.guaranteeLevel ?? "local-read-only";
+  const guards = authGuardSet(options.threatModel);
   const entryPoints: EntryPointRecord[] = [];
   const findings: Finding[] = [];
   const evidence: EvidenceRecord[] = [];
   const coverage: CoverageEntry[] = [];
+  const unrecognizedFiles: string[] = [];
+  const unsupportedLanguageFiles: string[] = [];
+
+  const hintChecks: Record<string, (scrubbed: string) => boolean> = {
+    ts: (s) => TS_ROUTE_HINT_RE.test(s),
+    py: (s) => PY_ROUTE_HINT_RE.test(s),
+    go: (s) => GO_ROUTE_HINT_RE.test(s),
+  };
 
   for (const file of options.files) {
     const lower = file.path.toLowerCase();
+    if (!SUPPORTED_SOURCE_EXTENSIONS.test(lower)) {
+      unsupportedLanguageFiles.push(file.path);
+      continue;
+    }
+    const scrubbed = scrubStringsAndComments(file.content);
+    let extraction: FileExtraction;
     if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(lower)) {
-      entryPoints.push(...extractTsJsRoutes(file, options.threatModel));
+      extraction = extractTsJsRoutes(file, options.threatModel, guards);
     } else if (/\.py$/.test(lower)) {
-      entryPoints.push(...extractPythonRoutes(file, options.threatModel));
-    } else if (/\.go$/.test(lower)) {
-      entryPoints.push(...extractGoRoutes(file, options.threatModel));
+      extraction = extractPythonRoutes(file, options.threatModel, guards);
+    } else {
+      extraction = extractGoRoutes(file, options.threatModel, guards);
+    }
+    entryPoints.push(...extraction.entries);
+
+    const kind = /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(lower) ? "ts" : /\.py$/.test(lower) ? "py" : "go";
+    const hasRouteHint = hintChecks[kind]!(scrubbed);
+    if ((hasRouteHint || extraction.unparsedRouteConstructs > 0) && extraction.entries.length === 0) {
+      // The file registers HTTP routes via constructs the analyzer cannot
+      // fully evaluate: coverage must say so instead of claiming a pass.
+      unrecognizedFiles.push(file.path);
     }
   }
 
   for (const ep of entryPoints) {
+    const mutating = ep.method.split("|").some((m) => isMutatingMethod(m));
+
     const needsAuth =
       !ep.isPublicByThreatModel &&
-      (SENSITIVE_ROUTE_PATTERN.test(ep.routePath) ||
-        MUTATING_METHODS.has(ep.method) ||
-        isProtectedByThreatModel(ep.routePath, options.threatModel));
+      (SENSITIVE_ROUTE_PATTERN.test(ep.routePath) || mutating || isProtectedByThreatModel(ep.routePath, options.threatModel));
 
     const routeRef = `route:${ep.method} ${sanitizeBeforeHash(ep.routePath)}`;
 
@@ -309,7 +833,10 @@ export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPas
           status: "fail",
           llm_status: null,
           guarantee_level: guaranteeLevel,
-          reason: `entry point ${ep.method} ${ep.routePath} lacks an authentication guard`,
+          reason: sanitizeField(
+            `entry point ${ep.method} ${sanitizeBeforeHash(ep.routePath)} lacks an authentication guard`,
+            512,
+          ),
           ts: capturedAt,
           evidence_id: evd.evidence_id,
         }),
@@ -332,5 +859,12 @@ export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPas
     }
   }
 
-  return { entryPoints, findings, evidence, coverage };
+  return {
+    entryPoints,
+    findings,
+    evidence,
+    coverage,
+    unrecognizedFiles,
+    unsupportedLanguageFiles,
+  };
 }

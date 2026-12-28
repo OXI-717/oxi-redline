@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, sep } from "node:path";
 import { ENV_NAMES, compareReleases, sanitizeBeforeHash } from "../../contracts/index";
 import { SastExecutionError, type CommandRunner, type ExecRequest, type ExecResult } from "./types";
+
+const pathSeparator = sep;
 
 const MAX_BINARY_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -74,6 +76,7 @@ export async function copyAndVerifyBinary(
 
 export function filterAllowedEnv(
   requested?: Readonly<Record<string, string>>,
+  trustedPathDirs?: readonly string[],
 ): Record<string, string> {
   const clean: Record<string, string> = {};
   for (const name of ENV_NAMES) {
@@ -85,6 +88,16 @@ export function filterAllowedEnv(
       if (ALLOWED_ENV_SET.has(key)) {
         clean[key] = value;
       }
+    }
+  }
+  // PATH is not part of the frozen env allowlist: the closed child env has no
+  // PATH at all. Tools that must exec another binary (gitleaks `git` mode)
+  // pass an explicit, vetted directory list here instead of inheriting the
+  // host PATH, which could resolve to attacker-controlled or unusual `git`.
+  if (trustedPathDirs !== undefined && trustedPathDirs.length > 0) {
+    const dirs = [...new Set(trustedPathDirs.filter((dir) => isAbsolute(dir)))];
+    if (dirs.length > 0) {
+      clean.PATH = dirs.join(pathSeparator);
     }
   }
   return clean;
@@ -136,7 +149,7 @@ export class SafeArgvRunner implements CommandRunner {
       const verifiedPath = await copyAndVerifyBinary(request.binaryPath, request.expectedSha256, stagingDir);
       const child = spawn(verifiedPath, [...request.argv], {
         cwd: request.cwd,
-        env: filterAllowedEnv(request.env),
+        env: filterAllowedEnv(request.env, request.trustedPathDirs),
         shell: false,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],

@@ -253,3 +253,88 @@ export const APP_CONFIG = {
     expect(result.coverage.every((c) => c.status === "pass")).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Track C1 review regression tests (N14): compose and DOCKER-USER constructs
+// that previously produced a false `pass`.
+// ---------------------------------------------------------------------------
+
+describe("Track C1 regression: docker-compose honest parsing (N14)", () => {
+  const vulnerableCompose = (yaml: string) => auditDockerCompose("docker-compose.yml", yaml, BASE_OPTS);
+
+  it("N14: a service name carrying a YAML anchor is still a service", () => {
+    const result = vulnerableCompose('services:\n  db: &db\n    ports:\n      - "5432:5432"\n  web:\n    image: x\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
+
+  it("N14: long-syntax ports starting with name: are parsed", () => {
+    const result = vulnerableCompose('services:\n  db:\n    ports:\n      - name: pg\n        target: 5432\n        published: 5432\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
+
+  it("N14: flow-mapping port items are parsed", () => {
+    const result = vulnerableCompose('services:\n  db:\n    ports:\n      - {target: 5432, published: 5432}\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-port-ufw-bypass")).toBe(true);
+  });
+
+  it("N14: a port range covering a sensitive port is flagged", () => {
+    const result = vulnerableCompose('services:\n  db:\n    ports:\n      - "5430-5440:5430-5440"\n');
+    const portFindings = result.findings.filter((f) => f.attack_class === "config/docker-port-ufw-bypass");
+    expect(portFindings.length).toBeGreaterThanOrEqual(1);
+    expect(portFindings[0]!.normalized_payload).toContain("5432");
+  });
+
+  it("N14: network_mode host is flagged (ports bypass ufw and port isolation)", () => {
+    const result = vulnerableCompose('services:\n  db:\n    image: postgres\n    network_mode: host\n');
+    expect(result.findings.some((f) => f.attack_class === "config/docker-network-mode-host")).toBe(true);
+  });
+
+  it("N14: long-syntax volume mounting docker.sock is flagged", () => {
+    const result = vulnerableCompose(
+      "services:\n  agent:\n    volumes:\n      - type: bind\n        source: /var/run/docker.sock\n        target: /var/run/docker.sock\n",
+    );
+    expect(result.findings.some((f) => f.attack_class === "config/docker-socket-mount")).toBe(true);
+  });
+
+  it("N14: anchor/alias references the parser cannot evaluate yield no_data, never pass", () => {
+    const result = vulnerableCompose('x-ports: &p\n  - "5432:5432"\nservices:\n  db:\n    ports: *p\n');
+    expect(result.findings).toHaveLength(0);
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("alias");
+  });
+});
+
+describe("Track C1 regression: DOCKER-USER broad ingress block (N14)", () => {
+  const auditRules = (text: string) => auditDockerUserRules("firewall/docker-user.rules", text, BASE_OPTS);
+
+  it("N14: a DROP scoped to one external IP does not count as blocking ingress", () => {
+    const result = auditRules("-N DOCKER-USER\n-A DOCKER-USER -s 203.0.113.5/32 -j DROP\n-A DOCKER-USER -j RETURN\n");
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]!.attack_class).toBe("config/docker-user-open-return");
+    expect(result.coverage[0]!.status).toBe("fail");
+  });
+
+  it("N14: a DROP scoped to one port/protocol does not count as blocking ingress", () => {
+    const result = auditRules("-N DOCKER-USER\n-A DOCKER-USER -p udp --dport 53 -j DROP\n-A DOCKER-USER -j RETURN\n");
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]!.attack_class).toBe("config/docker-user-open-return");
+  });
+
+  it("N14: a wide DROP on the external interface still counts (hardened case stays clean)", () => {
+    const result = auditRules(
+      "-N DOCKER-USER\n-A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n-A DOCKER-USER -s 10.0.0.0/8 -j RETURN\n-A DOCKER-USER -i eth0 -j DROP\n-A DOCKER-USER -j RETURN\n",
+    );
+    expect(result.findings).toHaveLength(0);
+    expect(result.coverage[0]!.status).toBe("pass");
+  });
+
+  it("N14: a broad nftables drop counts while a port-scoped drop does not", () => {
+    const broad = auditRules('chain DOCKER-USER {\n  ct state established,related accept\n  iifname "eth0" drop\n  return\n}\n');
+    expect(broad.findings).toHaveLength(0);
+    expect(broad.coverage[0]!.status).toBe("pass");
+
+    const portScoped = auditRules("chain DOCKER-USER {\n  udp dport 53 drop\n  return\n}\n");
+    expect(portScoped.findings).toHaveLength(1);
+    expect(portScoped.coverage[0]!.status).toBe("fail");
+  });
+});

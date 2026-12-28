@@ -1,4 +1,4 @@
-import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 
@@ -21,6 +21,25 @@ export interface IsolationOptions {
 
 const ALWAYS_EXCLUDED_DIRS = new Set([".git", ".hg", ".svn", "node_modules", ".venv", "__pycache__", "target", "dist"]);
 const SENSITIVE_FILE_PATTERN = /^(\.env(\..*)?|.+\.(pem|key|p12|pfx|jks)|id_rsa|id_ed25519)$/i;
+
+/**
+ * Skip reasons that mean a source file existed in the target but was NOT
+ * staged into the isolated workspace, so no scanner ever looked at it.
+ * Coverage must record these as `no_data` instead of claiming a full pass.
+ */
+const COVERAGE_RELEVANT_SKIP_REASONS = new Set([
+  "symlink excluded for isolation",
+  "file exceeds isolation byte cap",
+  "workspace file count cap reached",
+]);
+
+/** Returns the skip reasons that represent unstaged source files (coverage gaps). */
+export function coverageRelevantSkips(skippedEntries: readonly { path: string; reason: string }[]): {
+  path: string;
+  reason: string;
+}[] {
+  return skippedEntries.filter((entry) => COVERAGE_RELEVANT_SKIP_REASONS.has(entry.reason));
+}
 
 /**
  * Stages a read-only-intent isolated copy of `sourceDir` inside a fresh temporary
@@ -58,6 +77,14 @@ export async function createIsolatedCopy(
       }
 
       const info = await lstat(srcPath);
+
+      // The target repository's .semgrepignore must never reach the isolated
+      // copy: a one-line `*` would make opengrep scan nothing and report pass.
+      // We stage our own empty .semgrepignore below instead.
+      if (entry.name === ".semgrepignore" && info.isFile()) {
+        skippedEntries.push({ path: relPath, reason: "untrusted target .semgrepignore excluded" });
+        continue;
+      }
       if (info.isSymbolicLink()) {
         // Refuse all symlinks in isolated SAST staging to guarantee zero root escape.
         skippedEntries.push({ path: relPath, reason: "symlink excluded for isolation" });
@@ -99,6 +126,10 @@ export async function createIsolatedCopy(
 
   try {
     await walk(canonicalSource, rootDir);
+    // Stage OUR OWN empty .semgrepignore at the isolated root so opengrep uses
+    // no target-controlled ignore rules at all (fail-closed: scan everything
+    // that was staged). Only written when the scan root is otherwise usable.
+    await writeFile(join(rootDir, ".semgrepignore"), "", { mode: 0o600 });
   } catch (error) {
     await rm(outerTemp, { recursive: true, force: true });
     throw error;

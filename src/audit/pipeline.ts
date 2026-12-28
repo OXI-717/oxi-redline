@@ -22,7 +22,7 @@ import {
 } from "../models/index";
 import { diffAgainstBaseline } from "./baseline";
 import { qualifyCandidates } from "./candidates";
-import { runEntryPointPass } from "./entry-points";
+import { isSupportedSourceFile, runEntryPointPass } from "./entry-points";
 import { generateNegativePytestSuite } from "./pytest-generator";
 import { exportSarif210 } from "./sarif";
 import { loadBaseBranchThreatModel } from "./threat-model";
@@ -30,6 +30,7 @@ import type {
   AuditGateOutcome,
   AuditGateSummary,
   AuditPhaseName,
+  CandidateRejection,
   CodeAuditOptions,
   CodeAuditReport,
   ThreatModelDocument,
@@ -126,6 +127,8 @@ function evaluateAuditGate(
   activeFindings: readonly Finding[],
   coverage: readonly CoverageEntry[],
   blockingSeverities: ReadonlySet<Severity>,
+  hardRejections: readonly CandidateRejection[],
+  baselinedFindingsCount: number,
 ): AuditGateSummary {
   const coverageTotals = { pass: 0, fail: 0, no_data: 0, not_supported: 0 };
   const reviewFailedSources: string[] = [];
@@ -135,6 +138,13 @@ function evaluateAuditGate(
     if (entry.llm_status !== null && entry.llm_status !== "OK") {
       reviewFailedSources.push(`${entry.source}:${entry.coverage_ref}:${entry.llm_status}`);
     }
+  }
+
+  // Candidates the pipeline could not honestly process (contract violation,
+  // missing evidence, vague location) must fail the run: reporting `clean`
+  // while silently dropping them would hide findings.
+  for (const rejection of hardRejections) {
+    reviewFailedSources.push(`candidate-rules:${rejection.findingId}:${rejection.reason}`);
   }
 
   // Critical invariant: LLM refutation NEVER removes a finding from blocking consideration!
@@ -169,6 +179,13 @@ function evaluateAuditGate(
         `${llmDisputedBlockingIds.length} finding(s) disputed by LLM alone remain blocking pending human or deterministic verification`,
       );
     }
+  } else if (coverageTotals.fail > 0 && activeFindings.length === 0 && baselinedFindingsCount === 0) {
+    // Coverage says something failed, yet no active or baselined finding
+    // explains it: the run cannot be certified clean.
+    outcome = "review_failed";
+    reasons.push(
+      `coverage ledger reports ${coverageTotals.fail} failed check(s) with no finding (active or baselined) to explain them`,
+    );
   } else if (coverage.length === 0 || coverageTotals.no_data > 0 || coverageTotals.not_supported > 0) {
     outcome = "incomplete_coverage";
     reasons.push(
@@ -246,19 +263,28 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
   for (const evd of entryPass.evidence) evidenceMap.set(evd.evidence_id, evd);
   allCoverage.push(...entryPass.coverage);
 
-  // Record file coverage for every audited source file that didn't already get an entry-point coverage line.
+  // Record honest per-file coverage: a file only earns "pass" when the
+  // deterministic analyzer actually processed it. Unsupported languages and
+  // route constructs we cannot fully evaluate are "not_supported", never
+  // "pass".
   for (const file of options.files) {
     const norm = sanitizeBeforeHash(file.path).replace(/^\/+/, "");
+    const supported = isSupportedSourceFile(file.path);
+    const unrecognized = entryPass.unrecognizedFiles.includes(file.path);
     allCoverage.push(
       parseContract("coverage-ledger", {
         schema_version: SCHEMA_VERSION,
         run_id: options.runId,
         source: "code-audit-files",
         coverage_ref: `file:${norm}`,
-        status: "pass",
+        status: supported && !unrecognized ? "pass" : "not_supported",
         llm_status: null,
         guarantee_level: guaranteeLevel,
-        reason: null,
+        reason: supported
+          ? unrecognized
+            ? "file registers HTTP routes via constructs the analyzer cannot fully evaluate"
+            : null
+          : "file language is not supported by the deterministic entry-point analyzer",
         ts: capturedAt,
         evidence_id: null,
       }),
@@ -463,7 +489,13 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
   const activeFindings = [...baselineDiff.newFindings, ...baselineDiff.expiredWaiverFindings];
   const blockingSet = new Set<Severity>(options.blockingSeverities ?? DEFAULT_BLOCKING_SEVERITIES);
 
-  const gate = evaluateAuditGate(activeFindings, allCoverage, blockingSet);
+  const gate = evaluateAuditGate(
+    activeFindings,
+    allCoverage,
+    blockingSet,
+    qualified.rejected.filter((r) => r.kind === "hard"),
+    baselineDiff.baselinedFindings.length,
+  );
   const sarif = exportSarif210({
     findings: verifiedFindings,
     baselineDiff,

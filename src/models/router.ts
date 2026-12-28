@@ -27,6 +27,19 @@ function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, "");
 }
 
+/**
+ * Strict IPv4 loopback test: exactly four dot-separated decimal octets, first
+ * octet 127, every octet 0-255. Rejects lookalike hostnames such as
+ * `127.attacker.example` or `127.0.0.1.example.com` that merely START with
+ * "127.".
+ */
+export function isStrictIpv4Loopback(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  if (parts[0] !== "127") return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
 export function extractEndpointHost(endpoint: string): { host: string | null; isUnixSocket: boolean } {
   const trimmed = endpoint.trim();
   if (trimmed.startsWith("unix://") || trimmed.startsWith("unix:")) {
@@ -53,7 +66,7 @@ export function isLocalOnlyEndpoint(endpoint: string): boolean {
   const { host, isUnixSocket } = extractEndpointHost(endpoint);
   if (isUnixSocket) return true;
   if (host === null) return false;
-  return LOOPBACK_HOSTS.has(host) || host.startsWith("127.");
+  return LOOPBACK_HOSTS.has(host) || isStrictIpv4Loopback(host);
 }
 
 /**
@@ -209,8 +222,22 @@ export class ModelRouter {
       return reasons;
     }
 
+    // 0. Fail-closed on unknown privacy classes: an untrusted caller can pass
+    // any runtime value ("local_only", "Local-Only", undefined, …). An
+    // unknown class must refuse, never silently compare as a rank.
+    const ctxRank = PRIVACY_RANK[ctx.privacyClass];
+    if (ctxRank === undefined) {
+      reasons.push(`unknown privacy class ${JSON.stringify(ctx.privacyClass as string)}; refusing to admit any model`);
+      return reasons;
+    }
+    const modelRank = PRIVACY_RANK[model.privacyClass];
+    if (modelRank === undefined) {
+      reasons.push(`model ${model.id} declares unknown privacy class ${JSON.stringify(model.privacyClass as string)}`);
+      return reasons;
+    }
+
     // 1. No privacy downgrade invariant: model's privacy rank MUST be >= requested privacy rank.
-    if (PRIVACY_RANK[model.privacyClass] < PRIVACY_RANK[ctx.privacyClass]) {
+    if (modelRank < ctxRank) {
       reasons.push(
         `privacy downgrade refused: model tier ${model.privacyClass} is weaker than required ${ctx.privacyClass}`,
       );
@@ -292,6 +319,21 @@ export class ModelRouter {
         fallbackChain: [],
         rejected: [],
         reasons: ["deterministic-only privacy class permits zero LLM calls"],
+      };
+    }
+
+    // Fail-closed on unknown privacy classes (runtime value could be anything).
+    if (PRIVACY_RANK[ctx.privacyClass] === undefined) {
+      return {
+        admitted: false,
+        privacyClass: ctx.privacyClass,
+        role: ctx.role,
+        selectedModel: null,
+        fallbackChain: [],
+        rejected: [],
+        reasons: [
+          `unknown privacy class ${JSON.stringify(ctx.privacyClass as string)}; the router refuses to select any model`,
+        ],
       };
     }
 

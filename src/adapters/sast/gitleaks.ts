@@ -1,3 +1,7 @@
+import { constants } from "node:fs";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   SCHEMA_VERSION,
   findingIdentity,
@@ -20,6 +24,71 @@ import { SastExecutionError, type CommandRunner, type ExecResult, type SastAdapt
 export const GITLEAKS_MIN_VERSION = "8.24.0";
 export const GITLEAKS_DEFAULT_TIMEOUT_MS = 60_000;
 
+/** Fixed candidate locations for a trusted `git` binary (never a PATH lookup). */
+const TRUSTED_GIT_CANDIDATES = ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"] as const;
+
+/**
+ * Trusted gitleaks ruleset staged OUTSIDE every scanned target so a repository
+ * can never weaken secret detection through its own `.gitleaks.toml` (e.g. an
+ * allowlist of `.*`). Passed via `--config` on every invocation.
+ */
+const TRUSTED_GITLEAKS_CONFIG_TOML = `title = "OXI Redline trusted gitleaks ruleset"
+
+# Rules staged by the adapter from a constant string; the scanned repository
+# has no way to influence, replace, or allowlist them.
+
+[[rules]]
+id = "oxi-redline-github-pat"
+description = "GitHub Personal Access Token (classic)"
+regex = '''\\bghp_[0-9a-zA-Z]{36}\\b'''
+keywords = ["ghp_"]
+tags = ["secret", "github"]
+
+[[rules]]
+id = "oxi-redline-github-fine-grained-pat"
+description = "GitHub fine-grained personal access token"
+regex = '''\\bgithub_pat_[0-9A-Za-z_]{59,255}\\b'''
+keywords = ["github_pat_"]
+tags = ["secret", "github"]
+
+[[rules]]
+id = "oxi-redline-gitlab-pat"
+description = "GitLab personal access token"
+regex = '''\\bglpat-[0-9a-zA-Z\\-]{20,64}\\b'''
+keywords = ["glpat-"]
+tags = ["secret", "gitlab"]
+
+[[rules]]
+id = "oxi-redline-aws-access-key"
+description = "AWS access key identifier"
+regex = '''\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b'''
+keywords = ["AKIA", "ASIA"]
+tags = ["secret", "aws"]
+
+[[rules]]
+id = "oxi-redline-slack-token"
+description = "Slack bot/user/workspace token"
+regex = '''\\bxox[baprs]-[0-9a-zA-Z-]{10,250}\\b'''
+keywords = ["xox"]
+tags = ["secret", "slack"]
+
+[[rules]]
+id = "oxi-redline-private-key"
+description = "Private key material in source"
+regex = '''-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----'''
+keywords = ["PRIVATE KEY"]
+tags = ["secret", "key"]
+
+[[rules]]
+id = "oxi-redline-generic-api-key"
+description = "High-entropy generic API key or token assignment"
+regex = '''(?i)(?:api[_-]?key|apikey|secret|token|passwd|password)["']?\\s*(?:[:=]|=>)\\s*["']([0-9a-zA-Z_\\-]{24,64})["']'''
+entropy = 3.7
+secretGroup = 1
+keywords = ["api_key", "apikey", "secret", "token", "passwd", "password"]
+tags = ["secret", "generic"]
+`;
+
 export interface GitleaksOptions {
   runId: string;
   asset: string;
@@ -28,7 +97,10 @@ export interface GitleaksOptions {
   pin: ToolPin;
   /** Optional git log range for mode === "git" (e.g. "origin/main..HEAD"). */
   logOpts?: string;
-  /** Optional path to .gitleaks.toml config. */
+  /**
+   * Operator-supplied config path override. Must resolve OUTSIDE the target
+   * directory; a config inside the scanned tree is refused (fail-closed).
+   */
   configPath?: string;
   timeoutMs?: number;
   targetRevision?: string | null;
@@ -49,11 +121,62 @@ export interface SanitizedGitleaksMatch {
 
 const SAFE_LOG_OPTS = /^[A-Za-z0-9._/^~:-]+$/;
 
-export function buildGitleaksArgv(options: Pick<GitleaksOptions, "mode" | "targetDir" | "logOpts" | "configPath">): string[] {
-  const argv: string[] = [options.mode];
-  if (options.configPath) {
-    argv.push("--config", options.configPath);
+export interface GitleaksTrustedPaths {
+  /** Trusted ruleset file, always outside the scanned target. */
+  configPath: string;
+  /** Empty directory so the target's `.gitleaksignore` is never consulted. */
+  ignoreDirPath: string;
+  cleanup(): Promise<void>;
+}
+
+/**
+ * Stages the trusted gitleaks config and an empty ignore directory in a fresh
+ * temp dir outside every scanned target.
+ */
+export async function stageTrustedGitleaksPaths(): Promise<GitleaksTrustedPaths> {
+  const staging = await mkdtemp(join(tmpdir(), "redline-gitleaks-trusted-"));
+  let ok = false;
+  try {
+    const configPath = join(staging, "trusted-rules.toml");
+    await writeFile(configPath, TRUSTED_GITLEAKS_CONFIG_TOML, { mode: 0o600 });
+    const ignoreDirPath = join(staging, "empty-ignore");
+    await mkdir(ignoreDirPath, { mode: 0o700 });
+    ok = true;
+    return {
+      configPath,
+      ignoreDirPath,
+      async cleanup(): Promise<void> {
+        await rm(staging, { recursive: true, force: true });
+      },
+    };
+  } finally {
+    if (!ok) {
+      await rm(staging, { recursive: true, force: true });
+    }
   }
+}
+
+/** Resolves a fixed, trusted `git` binary without consulting the host PATH. */
+export async function findTrustedGitBinary(): Promise<string | null> {
+  for (const candidate of TRUSTED_GIT_CANDIDATES) {
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // try next fixed candidate
+    }
+  }
+  return null;
+}
+
+export function buildGitleaksArgv(
+  options: Pick<GitleaksOptions, "mode" | "targetDir" | "logOpts">,
+  trusted: Pick<GitleaksTrustedPaths, "configPath" | "ignoreDirPath">,
+): string[] {
+  const argv: string[] = [options.mode];
+  // Always scan under OUR trusted ruleset: the repository's own
+  // .gitleaks.toml (allowlists!) must never disable secret detection.
+  argv.push("--config", trusted.configPath);
   if (options.mode === "git" && options.logOpts) {
     if (!SAFE_LOG_OPTS.test(options.logOpts) || options.logOpts.startsWith("-")) {
       throw new SastExecutionError("invalid_path", "gitleaks logOpts contains disallowed characters");
@@ -61,11 +184,17 @@ export function buildGitleaksArgv(options: Pick<GitleaksOptions, "mode" | "targe
     argv.push("--log-opts", options.logOpts);
   }
   argv.push("--report-format", "json", "--report-path", "-", "--redact", "--no-banner", "--exit-code", "1");
+  // The scanned repository must not suppress findings either through
+  // "gitleaks:allow" comments or through a .gitleaksignore file: comments are
+  // ignored and the ignore path is redirected to an empty directory.
+  argv.push("--ignore-gitleaks-allow", "--gitleaks-ignore-path", trusted.ignoreDirPath);
   if (options.mode === "detect") {
-    argv.push("--no-git", "--source", options.targetDir);
-  } else {
-    argv.push(options.targetDir);
+    // Directory scan without git history.
+    argv.push("--no-git");
   }
+  // Scan "." with cwd = the scan root, so every reported File path is
+  // relative and the host's absolute target path never leaks into findings.
+  argv.push(".");
   return argv;
 }
 
@@ -90,7 +219,9 @@ export function parseAndSanitizeGitleaksOutput(rawJson: string): SanitizedGitlea
     const rec = item as Record<string, unknown>;
     const ruleId = sanitizeBeforeHash(typeof rec.RuleID === "string" ? rec.RuleID : "generic-secret");
     const description = sanitizeBeforeHash(typeof rec.Description === "string" ? rec.Description : ruleId);
-    const file = sanitizeBeforeHash(typeof rec.File === "string" ? rec.File : "unknown");
+    // Scans run with cwd = target and source ".", so File is relative already;
+    // normalize a possible "./" prefix defensively.
+    const file = sanitizeBeforeHash(typeof rec.File === "string" ? rec.File.replace(/^\.\//, "") : "unknown");
     const startLine = typeof rec.StartLine === "number" && rec.StartLine >= 1 ? Math.floor(rec.StartLine) : 1;
     const endLine = typeof rec.EndLine === "number" && rec.EndLine >= startLine ? Math.floor(rec.EndLine) : startLine;
     const commit = typeof rec.Commit === "string" && rec.Commit.length > 0 ? sanitizeBeforeHash(rec.Commit) : null;
@@ -175,35 +306,77 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
   const capturedAt = options.capturedAt ?? nowUtc();
   const runner = options.runner ?? new SafeArgvRunner();
   const timeoutMs = options.timeoutMs ?? GITLEAKS_DEFAULT_TIMEOUT_MS;
-  const guaranteeLevel = options.guaranteeLevel ?? "local-read-only";
 
+  // Resolve the scan root once; both the version probe and the scan run with
+  // cwd = this directory so every reported path is relative.
+  const scanRoot = resolve(options.targetDir);
+
+  // An operator config inside the scanned tree would let the repository
+  // control its own rules: refuse it up front (fail-closed).
+  if (options.configPath) {
+    const resolvedConfig = resolve(options.configPath);
+    if (!isAbsolute(resolvedConfig)) {
+      return gitleaksFailure(options, "no_data", "gitleaks configPath must be an absolute path", null, capturedAt);
+    }
+    if (resolvedConfig === scanRoot || resolvedConfig.startsWith(`${scanRoot}${sep}`)) {
+      return gitleaksFailure(
+        options,
+        "no_data",
+        "gitleaks configPath is inside the scanned target; a repository must not control its own secret-scanning rules",
+        null,
+        capturedAt,
+      );
+    }
+  }
+
+  // git mode shells out to `git` through the child PATH: resolve a fixed
+  // trusted binary and build the child PATH only from its directory.
+  let trustedPathDirs: readonly string[] | undefined;
+  if (options.mode === "git") {
+    const trustedGit = await findTrustedGitBinary();
+    if (trustedGit === null) {
+      return gitleaksFailure(
+        options,
+        "no_data",
+        "gitleaks git mode requires a trusted git binary; none of the fixed candidate paths was executable",
+        null,
+        capturedAt,
+      );
+    }
+    trustedPathDirs = [dirname(trustedGit)];
+  }
+
+  const trusted = await stageTrustedGitleaksPaths();
+  const effectiveConfig = options.configPath ?? trusted.configPath;
+
+  try {
+    return await runGitleaksWithTrustedPaths(options, runner, trusted, effectiveConfig, trustedPathDirs, scanRoot, capturedAt, timeoutMs);
+  } finally {
+    await trusted.cleanup();
+  }
+}
+
+async function runGitleaksWithTrustedPaths(
+  options: GitleaksOptions,
+  runner: CommandRunner,
+  trusted: GitleaksTrustedPaths,
+  effectiveConfig: string,
+  trustedPathDirs: readonly string[] | undefined,
+  scanRoot: string,
+  capturedAt: string,
+  timeoutMs: number,
+): Promise<SastAdapterResult> {
   let actualVersion = options.pin.expectedVersion;
   try {
     const verRes = await runner.run({
       binaryPath: options.pin.binaryPath,
       expectedSha256: options.pin.expectedSha256,
       argv: ["version"],
-      cwd: options.targetDir,
+      cwd: scanRoot,
       timeoutMs: Math.min(timeoutMs, 10_000),
     });
     if (verRes.timedOut || verRes.exitCode !== 0) {
-      return {
-        tool: "gitleaks",
-        toolVersion: options.pin.expectedVersion,
-        findings: [],
-        evidence: [],
-        coverage: [
-          makeCoverage(
-            options,
-            "no_data",
-            verRes.timedOut ? "gitleaks version timed out" : `gitleaks version exited with code ${verRes.exitCode ?? "signal"}`,
-            null,
-            capturedAt,
-          ),
-        ],
-        sarifLeads: [],
-        guaranteeLevel,
-      };
+      return gitleaksFailure(options, "no_data", verRes.timedOut ? "gitleaks version timed out" : `gitleaks version exited with code ${verRes.exitCode ?? "signal"}`, null, capturedAt);
     }
     const verMatch = /(\d+\.\d+\.\d+)/.exec(verRes.stdout.trim() || verRes.stderr.trim());
     actualVersion = verMatch?.[1] ?? verRes.stdout.trim();
@@ -211,32 +384,17 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
   } catch (error) {
     const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
     const reason = error instanceof Error ? error.message : "gitleaks preflight failed";
-    return {
-      tool: "gitleaks",
-      toolVersion: options.pin.expectedVersion,
-      findings: [],
-      evidence: [],
-      coverage: [makeCoverage(options, status, reason, null, capturedAt)],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(options, status, reason, null, capturedAt);
   }
 
   let argv: string[];
   try {
-    argv = buildGitleaksArgv(options);
+    argv = buildGitleaksArgv(
+      { mode: options.mode, targetDir: scanRoot, logOpts: options.logOpts },
+      { configPath: effectiveConfig, ignoreDirPath: trusted.ignoreDirPath },
+    );
   } catch (error) {
-    return {
-      tool: "gitleaks",
-      toolVersion: actualVersion,
-      findings: [],
-      evidence: [],
-      coverage: [
-        makeCoverage(options, "no_data", error instanceof Error ? error.message : "invalid gitleaks arguments", null, capturedAt),
-      ],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(options, "no_data", error instanceof Error ? error.message : "invalid gitleaks arguments", null, capturedAt);
   }
 
   let res: ExecResult;
@@ -245,80 +403,52 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
       binaryPath: options.pin.binaryPath,
       expectedSha256: options.pin.expectedSha256,
       argv,
-      cwd: options.targetDir,
+      cwd: scanRoot,
       timeoutMs,
+      trustedPathDirs,
     });
   } catch (error) {
     const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
-    return {
-      tool: "gitleaks",
-      toolVersion: actualVersion,
-      findings: [],
-      evidence: [],
-      coverage: [
-        makeCoverage(options, status, error instanceof Error ? error.message : "gitleaks execution failed", null, capturedAt),
-      ],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(
+      options,
+      status,
+      error instanceof Error ? error.message : "gitleaks execution failed",
+      null,
+      capturedAt,
+    );
   }
 
   if (res.timedOut) {
-    return {
-      tool: "gitleaks",
-      toolVersion: actualVersion,
-      findings: [],
-      evidence: [],
-      coverage: [makeCoverage(options, "no_data", `gitleaks exceeded hard timeout of ${timeoutMs}ms`, null, capturedAt)],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(options, "no_data", `gitleaks exceeded hard timeout of ${timeoutMs}ms`, null, capturedAt);
   }
 
   if (res.exitCode !== 0 && res.exitCode !== 1) {
-    return {
-      tool: "gitleaks",
-      toolVersion: actualVersion,
-      findings: [],
-      evidence: [],
-      coverage: [
-        makeCoverage(
-          options,
-          "no_data",
-          `gitleaks failed with exit code ${res.exitCode ?? "signal"}: ${sanitizeField(res.stderr, 256)}`,
-          null,
-          capturedAt,
-        ),
-      ],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(options, "no_data", `gitleaks failed with exit code ${res.exitCode ?? "signal"}: ${sanitizeField(res.stderr, 256)}`, null, capturedAt);
+  }
+
+  // A clean gitleaks run always writes a JSON array (at minimum "[]") to
+  // --report-path -. Empty stdout means the tool died before producing a
+  // report — e.g. git mode on a host where git cannot be executed. Exit code
+  // 1 with no report must never be read as "zero leaks".
+  if (res.stdout.trim() === "") {
+    return gitleaksFailure(options, "no_data", `gitleaks produced no JSON report on stdout (exit code ${res.exitCode ?? "signal"}): ${sanitizeField(res.stderr, 256)}`, null, capturedAt);
   }
 
   let matches: SanitizedGitleaksMatch[];
   try {
     matches = parseAndSanitizeGitleaksOutput(res.stdout);
   } catch (error) {
-    return {
-      tool: "gitleaks",
-      toolVersion: actualVersion,
-      findings: [],
-      evidence: [],
-      coverage: [
-        makeCoverage(
-          options,
-          "no_data",
-          `gitleaks output could not be parsed: ${error instanceof Error ? error.message : "invalid JSON"}`,
-          null,
-          capturedAt,
-        ),
-      ],
-      sarifLeads: [],
-      guaranteeLevel,
-    };
+    return gitleaksFailure(options, "no_data", `gitleaks output could not be parsed: ${error instanceof Error ? error.message : "invalid JSON"}`, null, capturedAt);
   }
 
-  const sanitizedCommandArgv = argv.map((arg) => (arg === options.targetDir ? "<target-dir>" : arg));
+  // Normalize host-specific argv values before recording evidence: the scan
+  // root, the trusted config and the ignore dir are all machine-local.
+  const sanitizedCommandArgv = argv.map((arg) => {
+    if (arg === scanRoot) return "<scan-root>";
+    if (arg === effectiveConfig) return "<trusted-gitleaks-config>";
+    if (arg === trusted.ignoreDirPath) return "<empty-gitleaks-ignore-dir>";
+    return arg;
+  });
   const findings: Finding[] = [];
   const evidence: EvidenceRecord[] = [];
   const seenEvidence = new Set<string>();
@@ -388,6 +518,24 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
       ),
     ],
     sarifLeads: [],
-    guaranteeLevel,
+    guaranteeLevel: options.guaranteeLevel ?? "local-read-only",
+  };
+}
+
+function gitleaksFailure(
+  options: GitleaksOptions,
+  status: CoverageEntry["status"],
+  reason: string,
+  evidenceId: string | null,
+  capturedAt: string,
+): SastAdapterResult {
+  return {
+    tool: "gitleaks",
+    toolVersion: options.pin.expectedVersion,
+    findings: [],
+    evidence: [],
+    coverage: [makeCoverage(options, status, reason, evidenceId, capturedAt)],
+    sarifLeads: [],
+    guaranteeLevel: options.guaranteeLevel ?? "local-read-only",
   };
 }

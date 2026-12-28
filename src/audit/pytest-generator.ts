@@ -45,9 +45,11 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `def ${testFnName}(regression_client):`,
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
-      `    response = regression_client.request(${method}, ${route}, headers={"X-Redline-Test": "unauthenticated-check"})`,
+      `    method_under_test = ${method}`,
+      `    route_under_test = ${route}`,
+      `    response = regression_client.request(method_under_test, route_under_test, headers={"X-Redline-Test": "unauthenticated-check"})`,
       `    assert response.status_code in (401, 403), (`,
-      `        f"Expected unauthenticated request to {${route}} to be rejected (401/403), got {response.status_code}"`,
+      `        f"Expected unauthenticated request to {route_under_test} to be rejected (401/403), got {response.status_code}"`,
       `    )`,
     ].join("\n");
   }
@@ -61,9 +63,10 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
       `    # Uses link-local metadata address constructed in parts; never hits real external services.`,
+      `    route_under_test = ${route}`,
       `    ssrf_target = "http://" + "169.254.169.254" + "/latest/meta-data/"`,
       `    response = regression_client.post(`,
-      `        ${route},`,
+      `        route_under_test,`,
       `        json={"url": ssrf_target},`,
       `    )`,
       `    assert response.status_code in (400, 403, 422), (`,
@@ -80,8 +83,9 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `def ${testFnName}(regression_client):`,
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
+      `    route_under_test = ${route}`,
       `    response = regression_client.patch(`,
-      `        ${route},`,
+      `        route_under_test,`,
       `        json={"displayName": "synthetic-user", "role": "admin", "isAdmin": True},`,
       `    )`,
       `    assert response.status_code in (400, 403, 422) or (`,
@@ -116,9 +120,10 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `def ${testFnName}(regression_client):`,
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
-      `    response = regression_client.get(${route})`,
+      `    route_under_test = ${route}`,
+      `    response = regression_client.get(route_under_test)`,
       `    assert response.status_code in (401, 403, 404), (`,
-      `        f"Public API documentation endpoint {${route}} must not be exposed, got {response.status_code}"`,
+      `        f"Public API documentation endpoint {route_under_test} must not be exposed, got {response.status_code}"`,
       `    )`,
     ].join("\n");
   }
@@ -131,22 +136,29 @@ function renderTestBody(finding: Finding, testFnName: string): string {
       `def ${testFnName}(regression_client):`,
       `    """Negative regression test for ${title} (${loc})."""`,
       `    # Finding ID: ${fid}`,
+      `    route_under_test = ${route}`,
       `    statuses = [`,
-      `        regression_client.post(${route}, json={"identifier": "synthetic@example.invalid"}).status_code`,
+      `        regression_client.post(route_under_test, json={"identifier": "synthetic@example.invalid"}).status_code`,
       `        for _ in range(15)`,
       `    ]`,
-      `    assert 429 in statuses, f"Expected rate limit (429) on {${route}}, observed statuses={statuses}"`,
+      `    assert 429 in statuses, (`,
+      `        f"Expected rate limit (429) on {route_under_test}, observed statuses={statuses}"`,
+      `    )`,
     ].join("\n");
   }
 
+  const attackClass = pyStr(finding.attack_class);
   return [
     `@pytest.mark.security_regression`,
     `@pytest.mark.requires_human_review`,
     `def ${testFnName}(regression_client):`,
     `    """Negative regression test stub for ${title} (${loc})."""`,
     `    # Finding ID: ${fid}`,
-    `    # TODO(human-reviewer): tailor request payload and assertion for ${pyStr(finding.attack_class)} before enabling in CI.`,
-    `    assert regression_client is not None`,
+    `    # TODO(human-reviewer): tailor request payload and assertion for ${attackClass} before enabling in CI.`,
+    `    finding_under_test = ${fid}`,
+    `    pytest.skip(`,
+    `        f"Negative regression test for finding {finding_under_test} requires human-authored assertions"`,
+    `    )`,
   ].join("\n");
 }
 
@@ -190,16 +202,32 @@ import httpx
 import pytest
 
 
-ALLOWED_TEST_HOST_SUFFIXES = ("localhost", "127.0.0.1", ".example.invalid", ".test", ".local")
+ALLOWED_TEST_HOSTS = ("localhost", "127.0.0.1", "::1")
+ALLOWED_TEST_HOST_SUFFIXES = (".localhost", ".example.invalid", ".test")
+
+
+def _is_strict_loopback(host: str) -> bool:
+    parts = host.split(".")
+    if len(parts) != 4:
+        return False
+    if parts[0] != "127":
+        return False
+    return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
 
 
 def _assert_non_production_target(base_url: str) -> None:
     parsed = urlparse(base_url)
     host = (parsed.hostname or "").lower()
-    if not host or not (host in ("localhost", "127.0.0.1") or any(host.endswith(s) for s in ALLOWED_TEST_HOST_SUFFIXES)):
+    allowed = (
+        host in ALLOWED_TEST_HOSTS
+        or _is_strict_loopback(host)
+        or any(host.endswith(suffix) for suffix in ALLOWED_TEST_HOST_SUFFIXES)
+    )
+    if not allowed:
         raise RuntimeError(
             "Refusing to run generated security regression tests against a non-lab host. "
-            "Point REDLINE_TEST_BASE_URL to localhost, 127.0.0.1, or *.example.invalid."
+            "Point REDLINE_TEST_BASE_URL to localhost, loopback, *.localhost, "
+            "*.example.invalid, or *.test."
         )
 
 

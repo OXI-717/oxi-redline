@@ -27,6 +27,12 @@ export interface ThreatModelDocument {
   criticalAssets: string[];
   trustBoundaries: string[];
   outOfScopePaths: string[];
+  /**
+   * Middleware/dependency names the base-branch threat model explicitly
+   * declares as authentication guards (e.g. `requireAuth`). Route analysis
+   * only accepts these plus the built-in allowlist as auth guards.
+   */
+  authGuardNames: string[];
 }
 
 export interface EntryPointRecord {
@@ -68,6 +74,14 @@ export interface CandidateRejection {
   findingId: string;
   location: string;
   reason: string;
+  /**
+   * "hard": the pipeline could not honestly process the candidate (contract
+   * violation, missing evidence, vague location) — the gate must never claim
+   * clean while such rejections exist.
+   * "out_of_scope": a policy filter (test/doc path, threat-model scope) —
+   * acceptable to exclude without failing the run.
+   */
+  kind: "hard" | "out_of_scope";
 }
 
 export interface VerifierInvocation {

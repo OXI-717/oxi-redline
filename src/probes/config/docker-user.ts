@@ -15,9 +15,20 @@ export interface DockerUserRule {
   isUnconditional: boolean;
   isEstablished: boolean;
   isPrivateSourceOrInternal: boolean;
+  /**
+   * True only for a WIDE DROP/REJECT of external ingress: not scoped to a
+   * specific source address, not scoped to specific ports, and not on an
+   * internal interface. Dropping one attacker IP or one port does not block
+   * unsolicited external ingress to published container ports.
+   */
+  isBroadIngressBlock: boolean;
 }
 
 const UNSUPPORTED_RUNTIME_PATTERN = /\b(rootless|podman|containerd|k8s-cni|no\s+DOCKER-USER\s+chain\s+\(rootless\))/i;
+const IPTABLES_PORT_RESTRICTION = /(?:^|\s)(?:--dports?|--sports?)\b/i;
+const IPTABLES_SOURCE_RESTRICTION = /(?:^|\s)(?:-s|--source|--src)\b/i;
+const NFT_PORT_RESTRICTION = /\b(?:tcp|udp|th|sctp)\s+(?:dport|sport)\b/i;
+const NFT_SOURCE_RESTRICTION = /\b(?:ip|ip6)\s+saddr\b/i;
 
 export function parseDockerUserRules(content: string): {
   chainPresent: boolean;
@@ -61,8 +72,13 @@ export function parseDockerUserRules(content: string): {
       const isPrivateSourceOrInternal =
         /-s\s+(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|100\.64\.)/.test(body) ||
         /-i\s+(docker0|br-[a-z0-9]+|lo|tailscale0|wg\d+)/i.test(body);
+      const isBroadIngressBlock =
+        (action === "DROP" || action === "REJECT") &&
+        !isPrivateSourceOrInternal &&
+        !IPTABLES_PORT_RESTRICTION.test(body) &&
+        !IPTABLES_SOURCE_RESTRICTION.test(body);
 
-      rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal });
+      rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
       continue;
     }
 
@@ -89,8 +105,13 @@ export function parseDockerUserRules(content: string): {
       const isEstablished = /ct\s+state\s+.*(established|related)/i.test(trimmed);
       const isPrivateSourceOrInternal =
         /(ip\s+saddr\s+\{?\s*(10\.|172\.16\.|192\.168\.|127\.))|(iifname\s+"?(docker0|br-|lo|wg))/.test(trimmed);
+      const isBroadIngressBlock =
+        (action === "DROP" || action === "REJECT") &&
+        !isPrivateSourceOrInternal &&
+        !NFT_PORT_RESTRICTION.test(trimmed) &&
+        !NFT_SOURCE_RESTRICTION.test(trimmed);
 
-      rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal });
+      rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
     }
   }
 
@@ -155,12 +176,16 @@ export function auditDockerUserRules(
 
   const drafts: FindingDraft[] = [];
 
-  // Find the first unconditional RETURN and any DROP/REJECT rule before it.
+  // Find the first unconditional RETURN and evaluate the rules before it.
   const firstUnconditionalReturnIdx = parsed.rules.findIndex((r) => r.action === "RETURN" && r.isUnconditional);
   const effectiveRules =
     firstUnconditionalReturnIdx === -1 ? parsed.rules : parsed.rules.slice(0, firstUnconditionalReturnIdx);
 
-  const hasIngressBlockBeforeReturn = effectiveRules.some((r) => r.action === "DROP" || r.action === "REJECT");
+  // Only a WIDE DROP/REJECT (no source/port scoping, external or any
+  // interface) counts as blocking unsolicited external ingress. A rule that
+  // drops a single IP or a single port leaves every other external source
+  // able to reach the published container ports.
+  const hasIngressBlockBeforeReturn = effectiveRules.some((r) => r.isBroadIngressBlock);
 
   if (!hasIngressBlockBeforeReturn) {
     const anchorLine =

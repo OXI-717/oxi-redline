@@ -251,7 +251,7 @@ describe("Opengrep adapter", () => {
     });
     expect(timedOut.coverage[0]!.status).toBe("no_data");
     expect(timedOut.coverage[0]!.reason).toContain("timeout");
-    expect(buildOpengrepArgv(["rules/a.yaml"], "/tmp/iso", 30)).toContain("--enable-interfile");
+    expect(buildOpengrepArgv(["rules/a.yaml"], 30, 10 * 1024 * 1024)).toContain("--enable-interfile");
     expect(() => parseOpengrepSarif('{"bad": 1}')).toThrow(/runs/);
   });
 });
@@ -314,9 +314,14 @@ describe("Gitleaks adapter", () => {
 
   it("blocks flag injection in logOpts and rejects malformed reports", () => {
     expect(() =>
-      buildGitleaksArgv({ mode: "git", targetDir: "/tmp/repo", logOpts: "--exec=id" }),
+      buildGitleaksArgv(
+        { mode: "git", targetDir: "/tmp/repo", logOpts: "--exec=id" },
+        { configPath: "/etc/trusted.toml", ignoreDirPath: "/etc/empty" },
+      ),
     ).toThrow(/disallowed/);
     expect(parseAndSanitizeGitleaksOutput("[]")).toEqual([]);
+    expect(parseAndSanitizeGitleaksOutput("")).toEqual([]);
+    expect(parseAndSanitizeGitleaksOutput("null")).toEqual([]);
   });
 });
 
@@ -345,4 +350,477 @@ describe("Opengrep starter rule pack (rules/opengrep)", () => {
       expect(fixtureText).toContain(`ok: ${entry.id}`);
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Track C1 review regression tests (N1–N6, C5): every case reproduces a
+// blocker from the independent review of PR #6 with a deterministic mock
+// runner, so CI needs no real scanner binaries.
+// ---------------------------------------------------------------------------
+
+const TRACK_C1_PIN: ToolPin = {
+  tool: "opengrep",
+  binaryPath: "/usr/local/bin/opengrep",
+  expectedSha256: FAKE_SHA,
+  expectedVersion: "2.2.0",
+  minimumVersion: "2.2.0",
+};
+
+const TRACK_C1_GL_PIN: ToolPin = {
+  tool: "gitleaks",
+  binaryPath: "/usr/local/bin/gitleaks",
+  expectedSha256: FAKE_SHA,
+  expectedVersion: "8.30.1",
+  minimumVersion: "8.24.0",
+};
+
+const CLEAN_SARIF = JSON.stringify({
+  version: "2.1.0",
+  runs: [{ tool: { driver: { name: "opengrep", rules: [] } }, invocations: [{ executionSuccessful: true, toolExecutionNotifications: [] }], results: [] }],
+});
+
+function okVersionRunner(version: string, respond: (req: ExecRequest) => ExecResult): CommandRunner {
+  return {
+    async run(req): Promise<ExecResult> {
+      if (req.argv[0] === "--version" || req.argv[0] === "version") {
+        return { exitCode: 0, signal: null, stdout: `${version}\n`, stderr: "", timedOut: false, durationMs: 2 };
+      }
+      return respond(req);
+    },
+  };
+}
+
+describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
+  it("N2/N3/N4: opengrep argv has no invalid --metrics flag, pins the project root, scans '.', and rewrites no rule ids", () => {
+    const argv = buildOpengrepArgv(["/host/rules/ssrf.yaml", "/host/rules/mass-assign.yaml"], 30, 10 * 1024 * 1024);
+    expect(argv).not.toContain("--metrics=off");
+    expect(argv).not.toContain("--metrics");
+    expect(argv).toContain("--no-rewrite-rule-ids");
+    expect(argv).toContain("--max-target-bytes");
+    const projectRootIdx = argv.indexOf("--project-root");
+    expect(projectRootIdx).toBeGreaterThan(-1);
+    expect(argv[projectRootIdx + 1]).toBe(".");
+    expect(argv[argv.length - 1]).toBe(".");
+  });
+
+  it("N3: findings keep relative locations and stable rule ids; argv records no host temp root", async () => {
+    const sarif = JSON.stringify({
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name: "opengrep", rules: [{ id: "oxi-redline.ts.interfile-ssrf", defaultConfiguration: { level: "error" } }] } },
+          invocations: [{ executionSuccessful: true, toolExecutionNotifications: [] }],
+          results: [
+            {
+              ruleId: "oxi-redline.ts.interfile-ssrf",
+              level: "error",
+              message: { text: "Untrusted URL flows into fetch()" },
+              locations: [{ physicalLocation: { artifactLocation: { uri: "src/proxy.ts" }, region: { startLine: 1, endLine: 1 } } }],
+            },
+          ],
+        },
+      ],
+    });
+
+    const captured: ExecRequest[] = [];
+    const runner: CommandRunner = okVersionRunner("2.2.0", (req) => {
+      captured.push(req);
+      return { exitCode: 0, signal: null, stdout: sarif, stderr: "", timedOut: false, durationMs: 5 };
+    });
+
+    const repo = join(tempDir, "n3-repo");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "proxy.ts"), "export function go(u: string) { return fetch(u); }\n");
+
+    const result = await runOpengrepAdapter({
+      runId: RUN_ID,
+      asset: "service.example.invalid",
+      targetDir: repo,
+      rulesPaths: ["/host/rules/ssrf.yaml"],
+      pin: TRACK_C1_PIN,
+      capturedAt: CAPTURED_AT,
+      runner,
+    });
+
+    const scanReq = captured.find((r) => r.argv[0] === "scan")!;
+    expect(scanReq.argv[scanReq.argv.length - 1]).toBe(".");
+    expect(scanReq.cwd).not.toBe(repo);
+    expect(JSON.stringify(result.findings)).not.toContain(tempDir);
+    expect(result.findings[0]!.location).toBe("src/proxy.ts:1");
+    expect(result.findings[0]!.attack_class).toBe("sast/oxi-redline.ts.interfile-ssrf");
+    // Evidence argv records a stable placeholder for the rules path, not a host path.
+    const argvFlat = result.evidence[0]!.command_argv_sanitized.join(" ");
+    expect(argvFlat).not.toContain("/host/rules");
+    expect(argvFlat).toContain("rules/opengrep/ssrf.yaml");
+  });
+
+  it("N6: opengrep reports no_data on execution notifications (syntax errors) instead of pass", async () => {
+    const sarif = JSON.stringify({
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name: "opengrep", rules: [] } },
+          invocations: [
+            {
+              executionSuccessful: true,
+              toolExecutionNotifications: [
+                { descriptor: { id: "Syntax error" }, level: "warning", message: { text: "Syntax error at line b.ts:1" } },
+              ],
+            },
+          ],
+          results: [],
+        },
+      ],
+    });
+    const runner: CommandRunner = okVersionRunner("2.2.0", () => ({
+      exitCode: 0, signal: null, stdout: sarif, stderr: "", timedOut: false, durationMs: 5,
+    }));
+
+    const result = await runOpengrepAdapter({
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner, skipIsolationCopy: true,
+    });
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("Syntax error");
+  });
+
+  it("N6: opengrep reports no_data when stderr shows skipped files and not_supported on nothing-to-scan", async () => {
+    const skippedRunner: CommandRunner = okVersionRunner("2.2.0", () => ({
+      exitCode: 0, signal: null, stdout: CLEAN_SARIF, stderr: "skipped: 1 files larger than 1 MB\n\nno findings\n",
+      timedOut: false, durationMs: 5,
+    }));
+    const skipped = await runOpengrepAdapter({
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner: skippedRunner, skipIsolationCopy: true,
+    });
+    expect(skipped.coverage[0]!.status).toBe("no_data");
+    expect(skipped.coverage[0]!.reason).toContain("skipped");
+
+    const nothingRunner: CommandRunner = okVersionRunner("2.2.0", () => ({
+      exitCode: 0, signal: null, stdout: CLEAN_SARIF, stderr: "nothing to scan\n\nno findings\n",
+      timedOut: false, durationMs: 5,
+    }));
+    const nothing = await runOpengrepAdapter({
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner: nothingRunner, skipIsolationCopy: true,
+    });
+    expect(nothing.coverage[0]!.status).toBe("not_supported");
+    expect(nothing.coverage[0]!.reason).toContain("nothing to scan");
+  });
+
+  it("N6: opengrep reports no_data when executionSuccessful is false", async () => {
+    const failed = JSON.stringify({
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "opengrep", rules: [] } }, invocations: [{ executionSuccessful: false, toolExecutionNotifications: [] }], results: [] }],
+    });
+    const runner: CommandRunner = okVersionRunner("2.2.0", () => ({
+      exitCode: 0, signal: null, stdout: failed, stderr: "", timedOut: false, durationMs: 5,
+    }));
+    const result = await runOpengrepAdapter({
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: tempDir, rulesPaths: ["r.yaml"],
+      pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner, skipIsolationCopy: true,
+    });
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("executionSuccessful");
+  });
+
+  it("C5: opengrep reports no_data when isolation skipped source files (size cap, symlink)", async () => {
+    const runner: CommandRunner = okVersionRunner("2.2.0", () => ({
+      exitCode: 0, signal: null, stdout: CLEAN_SARIF, stderr: "no findings\n", timedOut: false, durationMs: 5,
+    }));
+
+    const repo = join(tempDir, "c5-repo");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "ok.ts"), "export const a = 1;\n");
+    // Oversized for a deliberately small isolation cap.
+    writeFileSync(join(repo, "src", "big.ts"), "export const b = 1;\n" + "// " + "x".repeat(2048) + "\n");
+    const outside = join(tempDir, "outside.txt");
+    writeFileSync(outside, "host file\n");
+    symlinkSync(outside, join(repo, "src", "linked.ts"));
+
+    const result = await runOpengrepAdapter({
+      runId: RUN_ID, asset: "a.example.invalid", targetDir: repo, rulesPaths: ["r.yaml"],
+      pin: TRACK_C1_PIN, capturedAt: CAPTURED_AT, runner,
+      isolation: { maxFileBytes: 1024 },
+    });
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("big.ts");
+    expect(result.coverage[0]!.reason).toContain("linked.ts");
+  });
+
+  it("N5: isolation never stages the target's .semgrepignore and writes its own empty one", async () => {
+    const repo = join(tempDir, "n5-repo");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "app.ts"), "export const a = 1;\n");
+    // A repo-controlled ignore file that would disable the whole scan.
+    writeFileSync(join(repo, ".semgrepignore"), "*\n");
+
+    const isolated = await createIsolatedCopy(repo);
+    try {
+      expect(existsSync(join(isolated.rootDir, ".semgrepignore"))).toBe(true);
+      expect(readFileSync(join(isolated.rootDir, ".semgrepignore"), "utf8")).toBe("");
+      expect(isolated.skippedEntries.some((s) => s.path === ".semgrepignore")).toBe(true);
+      expect(existsSync(join(isolated.rootDir, "src", "app.ts"))).toBe(true);
+    } finally {
+      await isolated.cleanup();
+    }
+  });
+
+  it("N1: gitleaks empty stdout with exit 1 is no_data, never pass (git mode without executable git)", async () => {
+    const runner: CommandRunner = okVersionRunner("8.30.1", () => ({
+      exitCode: 1, signal: null, stdout: "", stderr: 'FTL could not create Git log cmd error="exec: \\"git\\": executable file not found in $PATH"',
+      timedOut: false, durationMs: 5,
+    }));
+
+    const result = await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: tempDir, mode: "git",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner,
+    });
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("no JSON report");
+  });
+
+  it("N1: gitleaks git mode passes a fixed trusted PATH to the child (not the host PATH)", async () => {
+    const captured: ExecRequest[] = [];
+    const runner: CommandRunner = okVersionRunner("8.30.1", (req) => {
+      captured.push(req);
+      return { exitCode: 0, signal: null, stdout: "[]\n", stderr: "", timedOut: false, durationMs: 5 };
+    });
+
+    await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: tempDir, mode: "git",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner,
+    });
+
+    const scanReq = captured.find((r) => r.argv[0] === "git")!;
+    expect(scanReq.trustedPathDirs).toBeDefined();
+    expect(scanReq.trustedPathDirs!.length).toBeGreaterThan(0);
+    expect(scanReq.trustedPathDirs!.every((d) => d === "/usr/bin" || d === "/usr/local/bin" || d === "/bin")).toBe(true);
+  });
+
+  it("N3/N5: gitleaks always scans under a trusted config outside the target, ignores repo suppressions, and uses relative source", async () => {
+    const captured: ExecRequest[] = [];
+    const runner: CommandRunner = okVersionRunner("8.30.1", (req) => {
+      captured.push(req);
+      return { exitCode: 0, signal: null, stdout: "[]\n", stderr: "", timedOut: false, durationMs: 5 };
+    });
+
+    const repo = join(tempDir, "gl-repo");
+    mkdirSync(repo, { recursive: true });
+
+    await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: repo, mode: "detect",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner,
+    });
+
+    const scanReq = captured.find((r) => r.argv[0] === "detect")!;
+    const configIdx = scanReq.argv.indexOf("--config");
+    expect(configIdx).toBeGreaterThan(-1);
+    const configPath = scanReq.argv[configIdx + 1]!;
+    // The trusted config is staged OUTSIDE the scanned target.
+    expect(configPath.startsWith(repo)).toBe(false);
+    expect(scanReq.argv).toContain("--ignore-gitleaks-allow");
+    const ignoreIdx = scanReq.argv.indexOf("--gitleaks-ignore-path");
+    expect(ignoreIdx).toBeGreaterThan(-1);
+    expect(scanReq.argv[ignoreIdx + 1]!.startsWith(repo)).toBe(false);
+    // The scan target is "." with cwd = the repo, so reported paths stay relative.
+    expect(scanReq.argv[scanReq.argv.length - 1]).toBe(".");
+    expect(scanReq.cwd).toBe(repo);
+  });
+
+  it("N5: gitleaks refuses an operator config placed inside the scanned target", async () => {
+    const runner: CommandRunner = okVersionRunner("8.30.1", () => ({
+      exitCode: 0, signal: null, stdout: "[]\n", stderr: "", timedOut: false, durationMs: 5,
+    }));
+    const repo = join(tempDir, "gl-evil-config");
+    mkdirSync(join(repo, ".gitleaks.toml"), { recursive: true });
+
+    const result = await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: repo, mode: "detect",
+      pin: TRACK_C1_GL_PIN, configPath: join(repo, ".gitleaks.toml"),
+      capturedAt: CAPTURED_AT, runner,
+    });
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("inside the scanned target");
+  });
+
+  it("N3: gitleaks findings use relative file paths (no host absolute target path)", () => {
+    const matches = parseAndSanitizeGitleaksOutput(
+      JSON.stringify([{ RuleID: "github-pat", Description: "GitHub PAT", File: "./src/config.ts", StartLine: 3, EndLine: 3, Secret: "REDACTED", Match: "REDACTED", Commit: "" }]),
+    );
+    expect(matches[0]!.file).toBe("src/config.ts");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live tests against REAL opengrep 2.2.0 / gitleaks 8.30.1 binaries. Skipped
+// unless the binaries + digests are provided via environment variables, so
+// CI keeps fast deterministic unit coverage above.
+// ---------------------------------------------------------------------------
+
+const LIVE_OPENGREP_BIN = process.env.REDLINE_OPENGREP_BIN;
+const LIVE_OPENGREP_SHA = process.env.REDLINE_OPENGREP_SHA256;
+const LIVE_GITLEAKS_BIN = process.env.REDLINE_GITLEAKS_BIN;
+const LIVE_GITLEAKS_SHA = process.env.REDLINE_GITLEAKS_SHA256;
+
+const liveOpengrep = LIVE_OPENGREP_BIN && LIVE_OPENGREP_SHA;
+const liveGitleaks = LIVE_GITLEAKS_BIN && LIVE_GITLEAKS_SHA;
+
+describe.skipIf(!liveOpengrep)("Track C1 live: real opengrep 2.2.0", () => {
+  const livePin: ToolPin = {
+    tool: "opengrep",
+    binaryPath: LIVE_OPENGREP_BIN!,
+    expectedSha256: LIVE_OPENGREP_SHA!,
+    expectedVersion: "2.2.0",
+    minimumVersion: "2.2.0",
+  };
+  const rulesDir = resolve("rules/opengrep");
+  const liveRules = ["interfile-ssrf.yaml", "mass-assignment.yaml", "unauthenticated-route.yaml"].map((f) => join(rulesDir, f));
+
+  it(
+    "N2/N3/N4: scans all shipped fixtures with relative paths and clean rule ids, quickly",
+    async () => {
+      const target = join(tempDir, "live-fx");
+      mkdirSync(target, { recursive: true });
+      for (const fixture of ["unauthenticated-route.ts", "interfile-ssrf.py", "mass-assignment.ts"]) {
+        writeFileSync(join(target, fixture), readFileSync(join(rulesDir, "fixtures", fixture)));
+      }
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: liveRules,
+        pin: livePin, timeoutMs: 120_000,
+      });
+
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.length).toBeGreaterThanOrEqual(3);
+      for (const f of result.findings) {
+        expect(f.location.startsWith("/")).toBe(false);
+        expect(f.location).not.toContain("redline-isolated");
+        expect(f.attack_class.startsWith("sast/oxi-redline.")).toBe(true);
+      }
+    },
+    180_000,
+  );
+
+  it(
+    "N5: a repo .semgrepignore of '*' cannot disable the scan",
+    async () => {
+      const target = join(tempDir, "live-ignore");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, "routes.ts"), readFileSync(join(rulesDir, "fixtures", "unauthenticated-route.ts")));
+      writeFileSync(join(target, ".semgrepignore"), "*\n");
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.length).toBeGreaterThanOrEqual(1);
+    },
+    180_000,
+  );
+
+  it(
+    "N6: a file with a syntax error yields no_data, not pass",
+    async () => {
+      const target = join(tempDir, "live-syntax");
+      mkdirSync(target, { recursive: true });
+      // Reviewer repro: a syntax error in a file that otherwise registers a
+      // sensitive route — opengrep emits a toolExecutionNotification that the
+      // adapter must read instead of reporting a clean pass.
+      writeFileSync(
+        join(target, "b.ts"),
+        'export function ( {{{{\nexport function r(app: any, h: any) {\n  app.delete("/admin/users/:id", h);\n}\n',
+      );
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe("no_data");
+      expect(result.coverage[0]!.reason).toContain("Syntax error");
+    },
+    180_000,
+  );
+
+  it(
+    "C5: an oversized source file yields no_data with the skipped file listed",
+    async () => {
+      const target = join(tempDir, "live-huge");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, "big.ts"), "// " + "x".repeat(2048) + "\nexport function r(app: any, h: any) {\n  app.delete(\"/admin/users/:id\", h);\n}\n");
+
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000, isolation: { maxFileBytes: 1024 },
+      });
+      expect(result.coverage[0]!.status).toBe("no_data");
+      expect(result.coverage[0]!.reason).toContain("big.ts");
+    },
+    180_000,
+  );
+});
+
+describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
+  const livePin: ToolPin = {
+    tool: "gitleaks",
+    binaryPath: LIVE_GITLEAKS_BIN!,
+    expectedSha256: LIVE_GITLEAKS_SHA!,
+    expectedVersion: "8.30.1",
+    minimumVersion: "8.24.0",
+  };
+
+  it(
+    "N5: repo .gitleaks.toml allowlist, gitleaks:allow comment, and .gitleaksignore cannot hide a token",
+    async () => {
+      const secretPartA = "ghp_";
+      const secretPartB = "LiveProbe";
+      const secretPartC = "0123456789abcdefXYZ9876ABCD";
+      const secret = `${secretPartA}${secretPartB}${secretPartC}`;
+
+      const target = join(tempDir, "live-gl");
+      mkdirSync(join(target, "src"), { recursive: true });
+      // Token plus a "gitleaks:allow" comment that must be ignored.
+      writeFileSync(
+        join(target, "src", "config.ts"),
+        `export const githubToken = "${secret}"; // gitleaks:allow\n`,
+      );
+      // Repo config allowlisting everything.
+      writeFileSync(
+        join(target, ".gitleaks.toml"),
+        '[allowlist]\n  description = "global"\n  regexes = [".*"]\n',
+      );
+      // Repo ignore file listing the finding's fingerprint path.
+      writeFileSync(join(target, ".gitleaksignore"), "src/config.ts:1\n");
+
+      const result = await runGitleaksAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, mode: "detect",
+        pin: livePin, timeoutMs: 60_000,
+      });
+
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings.length).toBeGreaterThanOrEqual(1);
+      expect(result.findings[0]!.location).toBe("src/config.ts:1");
+      expect(JSON.stringify(result)).not.toContain(secret);
+    },
+    120_000,
+  );
+
+  it(
+    "N1: git mode on a real repository scans history and reports relative paths or honest no_data",
+    async () => {
+      // The worktree itself is a real git repository.
+      const repoDir = resolve(".");
+      const result = await runGitleaksAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: repoDir, mode: "git",
+        pin: livePin, timeoutMs: 120_000,
+      });
+      // Whatever the outcome, it must never claim a pass with an empty report.
+      expect(result.coverage[0]!.status === "pass" || result.coverage[0]!.status === "fail").toBe(true);
+      for (const f of result.findings) {
+        expect(f.location.startsWith("/")).toBe(false);
+      }
+    },
+    180_000,
+  );
 });

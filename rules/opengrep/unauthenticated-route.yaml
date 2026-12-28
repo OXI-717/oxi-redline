@@ -4,7 +4,7 @@ rules:
     severity: ERROR
     message: >-
       Sensitive administrative, billing, or account-mutation route is registered
-      directly with a handler and no authentication middleware (CWE-306).
+      with a handler and no authentication middleware (CWE-306).
     metadata:
       cwe:
         - "CWE-306: Missing Authentication for Critical Function"
@@ -17,12 +17,23 @@ rules:
           - pattern: $APP.put($PATH, $HANDLER)
           - pattern: $APP.patch($PATH, $HANDLER)
           - pattern: $APP.delete($PATH, $HANDLER)
+          - pattern: $APP.post($PATH, $MIDDLEWARE, $HANDLER)
+          - pattern: $APP.put($PATH, $MIDDLEWARE, $HANDLER)
+          - pattern: $APP.patch($PATH, $MIDDLEWARE, $HANDLER)
+          - pattern: $APP.delete($PATH, $MIDDLEWARE, $HANDLER)
       - metavariable-regex:
           metavariable: $PATH
           regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export|webhooks)([/\"'].*)?$"
       - pattern-not: $APP.$METHOD($PATH, requireAuth, ...)
+      - pattern-not: $APP.$METHOD($PATH, requireAdmin, ...)
+      - pattern-not: $APP.$METHOD($PATH, requireRole, ...)
       - pattern-not: $APP.$METHOD($PATH, authenticate, ...)
       - pattern-not: $APP.$METHOD($PATH, authMiddleware, ...)
+      - pattern-not: $APP.$METHOD($PATH, verifyJwt, ...)
+      - pattern-not: $APP.$METHOD($PATH, verifyToken, ...)
+      - pattern-not: $APP.$METHOD($PATH, checkAuth, ...)
+      - pattern-not: $APP.$METHOD($PATH, ensureAuth, ...)
+      - pattern-not: $APP.$METHOD($PATH, withAuth, ...)
 
   - id: oxi-redline.py.unauthenticated-sensitive-route
     languages: [python]
@@ -47,10 +58,9 @@ rules:
       - metavariable-regex:
           metavariable: $PATH
           regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export)([/\"'].*)?$"
-      - pattern-not: |
-          @$APP.$METHOD($PATH, dependencies=[..., Depends($AUTH), ...])
-          def $FUNC(...):
-              ...
+      # Only an explicitly named auth dependency exempts the route: a generic
+      # dependency like Depends(get_db) must NOT hide the finding.
+      - pattern-not-regex: "Depends\\(\\s*(?:require_auth|require_admin|get_current_user|verify_jwt|verify_token|check_auth|ensure_auth|auth_guard|require_role)\\s*\\)"
       - pattern-not: |
           @login_required
           @$APP.$METHOD($PATH, ...)
