@@ -31,6 +31,7 @@ use super::{
     Check,
     config::Plan,
     metrics::Failure::{self, Proxy as ProxyError, Target, Timeout},
+    vu::Budget,
 };
 
 const RUN: &str = "x-oxi-redline-run";
@@ -158,6 +159,9 @@ fn sensitive(value: &SecretString) -> Result<HeaderValue, Failure> {
 }
 
 pub struct Call<'a> {
+    /// The proxy this call goes through, and the request cap of the run.
+    pub proxy: SocketAddr,
+    pub budget: &'a Budget,
     pub method: HttpMethod,
     pub path: &'a str,
     pub authorization: Option<&'a SecretString>,
@@ -180,7 +184,20 @@ pub async fn request(
     if let Some(body) = call.body {
         request = request.body(body.expose_secret().to_owned());
     }
-    let mut response = request.send().await.map_err(classify)?;
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        // A refused tunnel reaches reqwest without the status of the proxy.
+        Err(error) => {
+            let refused = error.is_connect() && !error.is_timeout();
+            return Err(match classify(error) {
+                ProxyError if refused => {
+                    call.budget.acquire().await;
+                    refusal(plan, call.proxy).await
+                }
+                failure => failure,
+            });
+        }
+    };
     let status = response.status();
     if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
         return Err(Failure::TransientTarget);
@@ -258,9 +275,26 @@ async fn tunnel(plan: &Plan, proxy: SocketAddr) -> Result<TcpStream, Failure> {
         response.push(stream.read_u8().await.map_err(|_| ProxyError)?);
     }
     if !response.starts_with(b"HTTP/1.1 200 ") && !response.starts_with(b"HTTP/1.0 200 ") {
-        return Err(ProxyError);
+        // 502 and 504: the proxy works, the target does not answer it. That is
+        // the degradation a load run has to measure.
+        let unreachable = matches!(response.get(8..13), Some(b" 502 " | b" 504 "));
+        return Err(if unreachable {
+            Failure::TransientTarget
+        } else {
+            ProxyError
+        });
     }
     Ok(stream)
+}
+
+/// Asks the route why no tunnel came up, with one more CONNECT.
+async fn refusal(plan: &Plan, proxy: SocketAddr) -> Failure {
+    match timeout(plan.timeout(), tunnel(plan, proxy)).await {
+        // The proxy answers with a tunnel, so the target side failed.
+        Ok(Ok(_)) => Failure::TransientTarget,
+        Ok(Err(failure)) => failure,
+        Err(_) => ProxyError,
+    }
 }
 
 pub async fn websocket(

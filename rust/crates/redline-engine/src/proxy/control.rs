@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
@@ -97,8 +97,9 @@ impl ControlState {
     }
 }
 
-/// Creates the socket with owner-only permissions. An existing socket file is
-/// replaced, so a stale run cannot keep the path busy.
+/// Creates the socket with owner-only permissions. The socket file of a finished
+/// run is replaced, so it cannot keep the path busy; one that still accepts
+/// connections belongs to a running proxy and is never taken over.
 pub fn bind_control(path: &Path) -> Result<UnixListener, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -109,6 +110,11 @@ pub fn bind_control(path: &Path) -> Result<UnixListener, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
         if !metadata.file_type().is_socket() {
             return Err("the control path exists and is not a socket".to_owned());
+        }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => return Err("another proxy is using the control socket".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(error) => return Err(format!("cannot probe the control socket: {error}")),
         }
         std::fs::remove_file(path).map_err(|error| error.to_string())?;
     }
@@ -150,7 +156,9 @@ async fn handle_control(stream: UnixStream, state: Arc<ControlState>) -> Result<
     let mut reader = AsyncBufReader::new(read);
     loop {
         let mut line = String::new();
-        let read = reader
+        // One byte past the limit is enough to know the line is too long.
+        let read = (&mut reader)
+            .take(CONTROL_LINE_LIMIT as u64 + 1)
             .read_line(&mut line)
             .await
             .map_err(|error| error.to_string())?;
@@ -179,13 +187,9 @@ async fn handle_control(stream: UnixStream, state: Arc<ControlState>) -> Result<
             }
         };
         match request {
-            ControlRequest::Ping => {
-                let response = state.response();
-                write_line(&mut write, &response).await?;
-            }
-            ControlRequest::Status => {
-                let response = state.response();
-                write_line(&mut write, &response).await?;
+            ControlRequest::Ping | ControlRequest::Status => {
+                // A lost reply must not drop the commands that follow it.
+                let _ = write_line(&mut write, &state.response()).await;
             }
             ControlRequest::Kill => {
                 let response = ControlResponse {
@@ -193,8 +197,9 @@ async fn handle_control(stream: UnixStream, state: Arc<ControlState>) -> Result<
                     state: "aborted".to_owned(),
                     reason: Some("kill-switch".to_owned()),
                 };
-                // The reply goes out before the sockets are torn down.
-                write_line(&mut write, &response).await?;
+                // The reply goes out before the sockets are torn down, and the
+                // kill happens whether or not anybody is left to read it.
+                let _ = write_line(&mut write, &response).await;
                 state.kill("kill-switch");
                 return Ok(());
             }
@@ -298,6 +303,85 @@ mod tests {
         assert!(state.is_aborted());
         assert!(state.reason() == "kill-switch");
         task.await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn socket_dir() -> std::path::PathBuf {
+        let base = if std::path::Path::new("/tmp").is_dir() {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let directory = base.join(format!(
+            "rl-ctl2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[tokio::test]
+    async fn a_kill_survives_a_client_that_leaves_before_the_reply() {
+        let directory = socket_dir();
+        let path = directory.join("control.sock");
+        let listener = bind_control(&path).unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = ControlState::new(shutdown_tx);
+        let task = tokio::spawn(serve_control(listener, Arc::clone(&state), shutdown_rx));
+        // Written and closed before the server task gets to run.
+        {
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client
+                .write_all(b"{\"cmd\":\"ping\"}\n{\"cmd\":\"kill\"}\n")
+                .unwrap();
+        }
+        let stopped = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(stopped.is_ok(), "the kill-switch was lost");
+        assert!(state.is_aborted());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_endless_line_is_cut_off_at_the_limit() {
+        let directory = socket_dir();
+        let path = directory.join("control.sock");
+        let listener = bind_control(&path).unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = ControlState::new(shutdown_tx);
+        let _task = tokio::spawn(serve_control(listener, Arc::clone(&state), shutdown_rx));
+        let path_clone = path.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut client = std::os::unix::net::UnixStream::connect(&path_clone).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // No newline, and the connection stays open.
+            client
+                .write_all(&vec![b'a'; CONTROL_LINE_LIMIT * 2])
+                .unwrap();
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).map(|_| reply)
+        })
+        .await
+        .unwrap();
+        assert!(reply.unwrap().contains("line too long"));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_control_socket_is_never_taken_over() {
+        let directory = socket_dir();
+        let path = directory.join("control.sock");
+        let first = bind_control(&path).unwrap();
+        assert!(bind_control(&path).is_err(), "a live proxy lost its socket");
+        // A stale socket file of a finished run is still replaced.
+        drop(first);
+        assert!(path.exists());
+        assert!(bind_control(&path).is_ok());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

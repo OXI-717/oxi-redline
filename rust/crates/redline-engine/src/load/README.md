@@ -2,7 +2,7 @@
 
 Run `redline-engine load --manifest approved.json --scenario scenario.yml --proxy 127.0.0.1:18080 --virtual-users 2` inside the approved lab. The CLI has no direct route to the target. Each user gets one HTTP pool and optionally one simultaneous WebSocket. Both go through the same fixed CONNECT route. Use a load-profile proxy that enforces the manifest's address policy and proof of ownership. It must not intercept TLS.
 
-The example uses a synthetic lab host. Supply an approved load manifest with an exact host, port, methods, an open time window and a current ownership check for that host. Allow enough time for warm-up, measurement and one second of shutdown. The proxy must pin the upstream IP. The full scenario and any credentials belong outside the repository.
+The example uses a synthetic lab host. Supply an approved load manifest with an exact host, port, methods and an open time window. `load` and `proxy` apply one authorization rule: every contour except `local-lab` needs a current ownership check for the host, and an external contour needs a pinned-IP check for load. A `local-lab` host needs no check, but a declared one must be current for the whole run. Allow enough time for warm-up, measurement and one second of shutdown. The proxy must pin the upstream IP. The full scenario and any credentials belong outside the repository.
 
 ```yaml
 run_id: run_local001

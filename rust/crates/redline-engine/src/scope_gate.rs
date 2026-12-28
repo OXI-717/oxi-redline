@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redline_core::contracts::{
     Contour, Contract, Level, NetworkProfile, OwnershipCheck, OwnershipMethod, TargetManifest,
@@ -369,9 +369,9 @@ impl TargetGate {
         if !self.manifest.allowed_ports.contains(&port) {
             return Err(GateError::PortNotAllowed(port));
         }
-        // B1: on an external contour the host that is dialed needs a proof of
-        // its own, also when a wildcard entry of the manifest matches it.
-        if self.is_external() && !self.ownership_covers(&host) {
+        // B1: outside a lab the host that is dialed needs a proof of its own,
+        // also when a wildcard entry of the manifest matches it.
+        if self.needs_ownership_check() && !self.ownership_covers(&host) {
             return Err(self.missing_proof(&host));
         }
         Ok(())
@@ -391,16 +391,71 @@ impl TargetGate {
             || self.manifest.network_profile == NetworkProfile::Load
     }
 
+    /// The one exception of the authorization rule: in a `local-lab` the signed
+    /// authorization and the address allowlist bind the run, so a host needs no
+    /// ownership check. Every other contour needs one per host.
+    fn needs_ownership_check(&self) -> bool {
+        self.manifest.contour != Contour::LocalLab
+    }
+
+    /// Whether a check of this kind can open a host on this contour.
+    fn method_accepted(&self, method: OwnershipMethod) -> bool {
+        !self.is_external()
+            || match method {
+                OwnershipMethod::WellKnownPinnedIp => true,
+                OwnershipMethod::DnsTxt => !self.needs_pinned_proof(),
+                OwnershipMethod::LabAttestation => false,
+            }
+    }
+
     fn ownership_covers(&self, host: &str) -> bool {
-        let pinned_only = self.needs_pinned_proof();
         self.manifest.ownership_proof.checks.iter().any(|check| {
-            check.subject.eq_ignore_ascii_case(host)
-                && match check.method {
-                    OwnershipMethod::WellKnownPinnedIp => true,
-                    OwnershipMethod::DnsTxt => !pinned_only,
-                    OwnershipMethod::LabAttestation => false,
-                }
+            check.subject.eq_ignore_ascii_case(host) && self.method_accepted(check.method)
         })
+    }
+
+    /// Authorization of one run as far as the manifest alone can tell. `proxy`
+    /// and `load` both ask here: the run window must cover `now..=until`, the
+    /// authorization must be approved, and every host in `hosts` must be backed
+    /// by checks that stay current until `until`. The network side of a check is
+    /// verified by [`TargetGate::verify_ownership_pinned`].
+    pub fn authorize(
+        &self,
+        hosts: &[&str],
+        now: UtcInstant,
+        until: UtcInstant,
+    ) -> Result<(), GateError> {
+        self.check_window(now)?;
+        let time = |value: &str| {
+            parse_utc(value).ok_or_else(|| GateError::Contract("invalid timestamp".to_owned()))
+        };
+        if until > time(&self.manifest.window_utc.end)? {
+            return Err(GateError::Window(
+                "the run would outlast the run window".to_owned(),
+            ));
+        }
+        if time(&self.manifest.ownership_proof.approved_at)? > now {
+            return Err(GateError::Window(
+                "the authorization is not approved yet".to_owned(),
+            ));
+        }
+        for host in hosts {
+            let mut declared = false;
+            let mut current = false;
+            for check in &self.manifest.ownership_proof.checks {
+                if check.subject.eq_ignore_ascii_case(host) {
+                    declared = true;
+                    current |= self.method_accepted(check.method)
+                        && time(&check.verified_at)? <= now
+                        && time(&check.expires_at)? >= until;
+                }
+            }
+            // A lab host may have no check at all, but never only a stale one.
+            if !current && (declared || self.needs_ownership_check()) {
+                return Err(self.missing_proof(host));
+            }
+        }
+        Ok(())
     }
 
     fn missing_proof(&self, host: &str) -> GateError {
@@ -471,12 +526,12 @@ impl TargetGate {
         let external = self.is_external();
         let checks = &self.manifest.ownership_proof.checks;
 
-        if external && checks.is_empty() {
+        if self.needs_ownership_check() && checks.is_empty() {
             return Err(GateError::Ownership(
-                "an external contour needs at least one ownership check".to_owned(),
+                "this contour needs at least one ownership check".to_owned(),
             ));
         }
-        if external {
+        if self.needs_ownership_check() {
             // B1: one proof never opens another host of the manifest. A
             // wildcard entry names no host; the concrete names it covers are
             // checked one by one before every connection.
@@ -992,24 +1047,44 @@ impl NetworkVerifier {
     }
 
     fn query_txt(&self, name: &str) -> Result<Vec<String>, String> {
-        let id: u16 = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.subsec_nanos())
-            .unwrap_or(0)
-            & 0xffff) as u16;
+        let mut id = [0u8; 2];
+        crate::tls::provider()
+            .secure_random
+            .fill(&mut id)
+            .map_err(|_| "no randomness for the DNS query".to_owned())?;
+        let id = u16::from_be_bytes(id);
         let query = build_txt_query(id, name)?;
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
+        let socket =
+            UdpSocket::bind(unspecified_for(self.dns)).map_err(|error| error.to_string())?;
+        // A connected socket drops datagrams of every other source.
+        socket
+            .connect(self.dns)
+            .map_err(|error| error.to_string())?;
         socket
             .set_read_timeout(Some(self.timeout))
             .map_err(|error| error.to_string())?;
-        socket
-            .send_to(&query, self.dns)
-            .map_err(|error| error.to_string())?;
+        socket.send(&query).map_err(|error| error.to_string())?;
         let mut buffer = vec![0u8; 4096];
-        let (read, _) = socket
-            .recv_from(&mut buffer)
+        let read = socket
+            .recv(&mut buffer)
             .map_err(|error| format!("no DNS answer: {error}"))?;
+        check_question(&buffer[..read], &query)?;
         parse_txt_response(&buffer[..read], id)
+    }
+}
+
+/// A response has to repeat the one question that was asked. Names compare
+/// without case, the type and class bytes are unaffected by that.
+fn check_question(reply: &[u8], query: &[u8]) -> Result<(), String> {
+    let question = &query[12..];
+    let answers_it = reply.len() >= query.len()
+        && reply[2] & 0x80 != 0
+        && reply[4..6] == [0, 1]
+        && reply[12..query.len()].eq_ignore_ascii_case(question);
+    if answers_it {
+        Ok(())
+    } else {
+        Err("DNS response does not answer the question".to_owned())
     }
 }
 
@@ -1183,7 +1258,46 @@ fn parse_txt_response(packet: &[u8], expected_id: u16) -> Result<Vec<String>, St
     Ok(records)
 }
 
+/// A TCP stream on which every read and write shares one deadline, so a peer
+/// that trickles bytes cannot stretch the operation.
+struct Deadline {
+    stream: TcpStream,
+    at: Instant,
+}
+
+impl Deadline {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTPS deadline exceeded",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Synchronous HTTPS GET with certificate verification and a pinned address.
+/// `timeout` bounds the whole exchange, from the connect to the last byte.
 pub fn fetch_https_sync(
     roots: &RootCertStore,
     host: &str,
@@ -1202,15 +1316,10 @@ pub fn fetch_https_sync(
         .map_err(|error| format!("invalid server name: {error}"))?;
     let connection =
         ClientConnection::new(Arc::new(config), server_name).map_err(|error| error.to_string())?;
+    let at = Instant::now() + timeout;
     let stream = TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
         .map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| error.to_string())?;
-    let mut stream = StreamOwned::new(connection, stream);
+    let mut stream = StreamOwned::new(connection, Deadline { stream, at });
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: oxi-redline-verifier\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
@@ -2212,5 +2321,125 @@ mod tests {
             assert!(is_shared_hosting(host), "{host}");
         }
         assert!(!is_shared_hosting("shop.example.com"));
+    }
+
+    fn txt_answer(query: &[u8], text: &str) -> Vec<u8> {
+        let mut reply = query.to_vec();
+        reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(&u16::try_from(text.len() + 1).unwrap().to_be_bytes());
+        reply.push(u8::try_from(text.len()).unwrap());
+        reply.extend_from_slice(text.as_bytes());
+        reply
+    }
+
+    /// One DNS server on `bind` that answers a single query with `answer`.
+    fn dns_stand(
+        bind: &str,
+        answer: impl FnOnce(&UdpSocket, SocketAddr, Vec<u8>) + Send + 'static,
+    ) -> NetworkVerifier {
+        let server = UdpSocket::bind(bind).unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            let (read, peer) = server.recv_from(&mut buffer).unwrap();
+            answer(&server, peer, buffer[..read].to_vec());
+        });
+        let mut verifier =
+            NetworkVerifier::with_dns_and_roots(address, RootCertStore::empty(), 443);
+        verifier.timeout = Duration::from_secs(1);
+        verifier
+    }
+
+    #[test]
+    fn txt_records_are_read_from_an_ipv6_resolver() {
+        if UdpSocket::bind("[::1]:0").is_err() {
+            eprintln!("skipped: this host has no IPv6 loopback");
+            return;
+        }
+        let mut verifier = dns_stand("[::1]:0", |server, peer, query| {
+            server.send_to(&txt_answer(&query, "six"), peer).unwrap();
+        });
+        assert_eq!(
+            verifier.lookup_txt("_oxi-redline-verify.shop.example.com"),
+            Ok(vec!["six".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_txt_answer_from_another_address_is_ignored() {
+        let mut verifier = dns_stand("127.0.0.1:0", |server, peer, query| {
+            let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+            stranger
+                .send_to(&txt_answer(&query, "forged"), peer)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            server.send_to(&txt_answer(&query, "true"), peer).unwrap();
+        });
+        assert_eq!(
+            verifier.lookup_txt("_oxi-redline-verify.shop.example.com"),
+            Ok(vec!["true".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_txt_answer_to_another_question_is_refused() {
+        type Tamper = fn(&mut Vec<u8>);
+        let tampers: [(&str, Tamper); 3] = [
+            // The first letter of the first label of the question.
+            ("another name", |reply| reply[13] = b'x'),
+            ("not a response", |reply| reply[2] = 0x01),
+            ("no question", |reply| reply[5] = 0),
+        ];
+        for (label, tamper) in tampers {
+            let mut verifier = dns_stand("127.0.0.1:0", move |server, peer, query| {
+                let mut reply = txt_answer(&query, "record");
+                tamper(&mut reply);
+                server.send_to(&reply, peer).unwrap();
+            });
+            assert!(
+                verifier
+                    .lookup_txt("_oxi-redline-verify.shop.example.com")
+                    .is_err(),
+                "{label}"
+            );
+        }
+    }
+
+    /// A server that keeps every single read just inside the timeout.
+    #[test]
+    fn the_https_proof_has_one_deadline_for_the_whole_download() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // A TLS handshake record that announces 16 KiB and trickles them.
+            if stream.write_all(&[22, 3, 3, 0x40, 0x00]).is_err() {
+                return;
+            }
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = fetch_https_sync(
+            &RootCertStore::empty(),
+            "shop.example.com",
+            address.ip(),
+            address.port(),
+            "/",
+            Duration::from_millis(500),
+            1024,
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

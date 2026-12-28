@@ -129,6 +129,8 @@ async fn rate(lab: &Lab, proxy: Option<SocketAddr>, duration: Duration) -> f64 {
             .build()
             .unwrap(),
     };
+    // Not a cap of this measurement: the budget is only used on a refusal.
+    let budget = vu::Budget::new(1);
     let mut total = 0;
     let start = Instant::now();
     while start.elapsed() < duration {
@@ -136,6 +138,8 @@ async fn rate(lab: &Lab, proxy: Option<SocketAddr>, duration: Duration) -> f64 {
             &client,
             &input.plan,
             transport::Call {
+                proxy: proxy.unwrap_or(lab.proxy),
+                budget: &budget,
                 method: HttpMethod::Get,
                 path: "/item",
                 authorization: None,

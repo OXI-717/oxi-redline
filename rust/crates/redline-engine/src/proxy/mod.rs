@@ -38,6 +38,7 @@ use hyper_util::rt::TokioIo;
 use redline_core::contracts::patterns::Pattern;
 use redline_core::contracts::{NetworkProfile, TargetManifest};
 use redline_core::net::parse_ip;
+use redline_core::time::parse_utc;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Serialize;
@@ -59,9 +60,12 @@ const MAX_HEAD_BYTES: usize = 32 * 1024;
 const MAX_HEAD_TIME: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_LIFETIME_DAST: Duration = Duration::from_secs(300);
-const TUNNEL_LIFETIME_LOAD: Duration = Duration::from_secs(600);
 const TUNNEL_BYTES_DAST: u64 = 64 * 1024 * 1024;
-const TUNNEL_BYTES_LOAD: u64 = 512 * 1024 * 1024;
+/// An intercepted tunnel without a request in flight and without a byte for
+/// this long is closed, so it cannot keep one of the connection slots.
+const TUNNEL_IDLE: Duration = Duration::from_secs(30);
+/// Most HTTP/2 streams one intercepted tunnel may run at once.
+const MAX_TUNNEL_STREAMS: u32 = 128;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound of one plain-HTTP request body.
 const MAX_PLAIN_BODY_BYTES: u64 = 64 * 1024 * 1024;
@@ -139,6 +143,10 @@ pub struct ServerOptions {
     pub skip_ownership_verification: bool,
     #[cfg(test)]
     pub skip_periodic_recheck: bool,
+    #[cfg(test)]
+    pub tunnel_idle: Option<Duration>,
+    #[cfg(test)]
+    pub tunnel_bytes: Option<u64>,
     /// Replaces the network verifier, so a test can prove ownership of a
     /// name that does not exist.
     #[cfg(test)]
@@ -157,6 +165,10 @@ impl ServerOptions {
             skip_ownership_verification: false,
             #[cfg(test)]
             skip_periodic_recheck: false,
+            #[cfg(test)]
+            tunnel_idle: None,
+            #[cfg(test)]
+            tunnel_bytes: None,
             #[cfg(test)]
             verifier: None,
         }
@@ -215,6 +227,11 @@ pub(crate) struct ProxyState {
     pub(crate) run_id: String,
     pub(crate) resolver: Arc<dyn HostResolver>,
     pub(crate) connections: Arc<Semaphore>,
+    /// Intercepted requests that hold a connection to the target.
+    pub(crate) upstream: Arc<Semaphore>,
+    pub(crate) tunnel_idle: Duration,
+    /// Replaces the byte cap of the profile, so a test can meet it.
+    pub(crate) tunnel_byte_cap: Option<u64>,
     pub(crate) connection_limiter: Option<Arc<DefaultDirectRateLimiter>>,
     pub(crate) request_limiter: Option<Arc<DefaultDirectRateLimiter>>,
     pub(crate) ca: Option<Arc<EphemeralCa>>,
@@ -230,20 +247,22 @@ impl ProxyState {
         (!self.is_load()).then(|| self.run_id.clone())
     }
 
-    fn tunnel_lifetime(&self) -> Duration {
-        if self.is_load() {
-            TUNNEL_LIFETIME_LOAD
-        } else {
-            TUNNEL_LIFETIME_DAST
-        }
+    fn window_left(&self) -> Duration {
+        let end = parse_utc(&self.gate.manifest().window_utc.end).map_or(0, |end| end.seconds);
+        Duration::from_secs(u64::try_from(end - now_instant().seconds).unwrap_or(0))
     }
 
-    fn tunnel_bytes(&self) -> u64 {
-        if self.is_load() {
-            TUNNEL_BYTES_LOAD
-        } else {
-            TUNNEL_BYTES_DAST
-        }
+    pub(crate) fn tunnel_lifetime(&self) -> Duration {
+        tunnel_limits(self.profile, self.window_left()).0
+    }
+
+    pub(crate) fn tunnel_bytes(&self) -> u64 {
+        self.tunnel_byte_cap
+            .unwrap_or_else(|| tunnel_limits(self.profile, self.window_left()).1)
+    }
+
+    pub(crate) fn tunnel_streams(&self) -> u32 {
+        self.gate.manifest().max_concurrency.min(MAX_TUNNEL_STREAMS)
     }
 
     fn check_connection_rate(&self) -> Result<(), ProxyError> {
@@ -262,6 +281,17 @@ impl ProxyState {
             return Err(ProxyError::before(429, "request rate limit exceeded"));
         }
         Ok(())
+    }
+}
+
+/// Lifetime and byte cap of one tunnel. A load run holds its connections for the
+/// whole soak and moves as much as it is asked to, so only the rest of the run
+/// window bounds it; the request cap of the manifest is enforced by `load`.
+fn tunnel_limits(profile: NetworkProfile, window_left: Duration) -> (Duration, u64) {
+    if profile == NetworkProfile::Load {
+        (window_left, u64::MAX)
+    } else {
+        (TUNNEL_LIFETIME_DAST, TUNNEL_BYTES_DAST)
     }
 }
 
@@ -389,10 +419,20 @@ pub async fn start_proxy(
     }
 
     // B4: a run outside its window never starts, not even with a valid proof.
-    gate.check_window(now_instant())
+    // Hosts are authorized one by one, before every connection.
+    let now = now_instant();
+    gate.authorize(&[], now, now)
         .map_err(|error| error.to_string())?;
     // B4: when the running proxy must stop on its own.
     let stop_deadline = gate.stop_deadline();
+
+    #[cfg(test)]
+    let (tunnel_idle, tunnel_byte_cap) = (
+        options.tunnel_idle.unwrap_or(TUNNEL_IDLE),
+        options.tunnel_bytes,
+    );
+    #[cfg(not(test))]
+    let (tunnel_idle, tunnel_byte_cap) = (TUNNEL_IDLE, None);
 
     #[cfg(test)]
     let skip_verification = options.skip_ownership_verification;
@@ -438,7 +478,11 @@ pub async fn start_proxy(
     let mut ca_cert_pem = None;
     let mut ca_cert_der = None;
     let ca = if profile == NetworkProfile::DastMitm {
-        let ca = EphemeralCa::new(&manifest.allowed_hosts).map_err(|error| error.to_string())?;
+        let window_end = parse_utc(&manifest.window_utc.end)
+            .and_then(|end| u64::try_from(end.seconds).ok())
+            .ok_or_else(|| "invalid window_utc.end".to_owned())?;
+        let ca = EphemeralCa::new(&manifest.allowed_hosts, window_end)
+            .map_err(|error| error.to_string())?;
         let pem = ca.pem().to_owned();
         ca_cert_der = Some(ca.der().clone());
         if let Some(path) = &config.ca_file {
@@ -483,6 +527,9 @@ pub async fn start_proxy(
         run_id: config.run_id.clone(),
         resolver,
         connections: Arc::new(Semaphore::new(manifest.max_concurrency as usize)),
+        upstream: Arc::new(Semaphore::new(manifest.max_concurrency as usize)),
+        tunnel_idle,
+        tunnel_byte_cap,
         connection_limiter,
         request_limiter,
         ca,
@@ -1220,7 +1267,8 @@ impl AsyncWrite for Rewind {
 
 fn proxy_target(head: &Head) -> Result<(String, u16, String), ProxyError> {
     if let Some(rest) = head.target.strip_prefix("http://") {
-        if rest.contains('@') {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
             return Err(ProxyError::before(400, "userinfo in the request target"));
         }
         let (authority, path) = match rest.find(['/', '?', '#']) {

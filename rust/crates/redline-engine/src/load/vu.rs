@@ -30,7 +30,7 @@ impl Budget {
             times: Mutex::new(VecDeque::new()),
         }
     }
-    async fn acquire(&self) {
+    pub(super) async fn acquire(&self) {
         let mut times = self.times.lock().await;
         if times.len() == self.cap {
             let at = times.pop_front().expect("nonzero cap") + Duration::from_secs(1);
@@ -123,6 +123,10 @@ fn draw(seed: &mut u64) -> u64 {
 }
 
 impl User<'_> {
+    fn proxy(&self) -> SocketAddr {
+        self.run.plan.proxy_for(self.run.proxy, self.id)
+    }
+
     async fn refresh(&self, token: watch::Sender<Option<SecretString>>) -> Result<(), Failure> {
         let Some(jwt) = &self.run.plan.jwt else {
             return std::future::pending().await;
@@ -141,6 +145,8 @@ impl User<'_> {
                 &self.client,
                 &self.run.plan,
                 Call {
+                    proxy: self.proxy(),
+                    budget: &self.run.budget,
                     method: HttpMethod::Post,
                     path: path.expose_secret(),
                     authorization: Some(&jwt.authorization),
@@ -209,6 +215,8 @@ impl User<'_> {
                 &self.client,
                 &run.plan,
                 Call {
+                    proxy: self.proxy(),
+                    budget: &run.budget,
                     method: step.method,
                     path: path.expose_secret(),
                     authorization: auth.as_ref(),
