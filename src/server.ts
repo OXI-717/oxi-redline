@@ -18,6 +18,7 @@ import {
   type FindingView,
 } from "./api";
 import { CHANGED } from "./changed";
+import { verifyOfficialArtifact } from "./orchestrator/release";
 import {
   BUILT_IN_CAPABILITIES,
   RUN_PHASES,
@@ -192,6 +193,29 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
               ...found.problems.map((problem) => `  ignored ${problem.entry}: ${problem.reason}`),
             ];
             return { exitCode: 0, stdout: lines.join("\n") };
+          },
+        }),
+        "verify-release": cliCommand({
+          summary: "Check an official release file without running or approving it",
+          options: {
+            json,
+            file: { type: "string", required: true, description: "Absolute artifact path on the plugin host" },
+            minimum: { type: "string", description: "Additional minimum release X.Y.Z" },
+          },
+          run: async ({ options }) => {
+            try {
+              const receipt = await verifyOfficialArtifact(options.file, options.minimum);
+              return {
+                exitCode: 0,
+                stdout: options.json ? JSON.stringify({ ok: true, ...receipt }) :
+                  `Verified ${receipt.file} from ${receipt.release} (SHA-256 ${receipt.sha256})`,
+              };
+            } catch {
+              throw new PluginCliError("Official release verification failed", {
+                code: "release_unverified",
+                hint: "Check Cosign, the signed manifest, the version floor and the artifact.",
+              });
+            }
           },
         }),
         "verify-contracts": cliCommand({

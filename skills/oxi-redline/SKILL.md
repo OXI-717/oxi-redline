@@ -13,10 +13,17 @@ and what was not checked.
 | Command | Effect |
 | --- | --- |
 | `bb redline status` | Show runs by state, providers and their approval keys. |
+| `bb redline verify-release --file <absolute-path> [--minimum X.Y.Z]` | Verify one official file on the plugin host without executing it. |
 | `bb redline verify-contracts` | Check this build against the golden vectors of the contracts. |
 
 Add `--json` when the output drives code. The `redline_findings` tool returns the
 findings and the coverage verdict of one run. Without `run_id` it reads the newest.
+
+Release verification requires Cosign on the host and the matching
+`binaries.json` and `binaries.json.sigstore.json` beside the artifact.
+The installed plugin version is the minimum accepted release. The optional
+minimum can raise that floor. Verification applies only to the bytes checked.
+It never approves a provider. Local approval cannot establish release provenance.
 
 ## Reading a result
 
