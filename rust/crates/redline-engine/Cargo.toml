@@ -9,15 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 bytes.workspace = true
 clap.workspace = true
+futures-util = { version = "0.3", features = ["sink"] }
 governor.workspace = true
+hdrhistogram = { version = "7", default-features = false }
 http-body-util.workspace = true
+httpdate = "1"
 hyper.workspace = true
 hyper-util.workspace = true
 nix.workspace = true
 rcgen.workspace = true
 redline-core.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -25,11 +30,16 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 webpki-roots.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+h2 = "0.4"
+http = "1"
+rcgen = "0.14"
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -1,5 +1,8 @@
 //! `redline-engine`: one binary for the proxy, load, TLS probe and watchdog.
 
+mod load;
+
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,12 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use redline_core::Contract;
-use redline_core::contracts::CapabilityState::{Available, ContractOnly};
+use redline_core::contracts::CapabilityState::Available;
 use redline_core::contracts::{NetworkProfile, TargetManifest, capability};
 use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
 use redline_engine::proxy::{ProxyConfig, ServerOptions, start_proxy};
-use redline_engine::scope_gate::{TargetGate, now_instant};
 use redline_engine::tls_probe::run_cli as run_tls_probe;
 use redline_engine::watchdog::{WatchdogConfig, run_watchdog_until};
 use serde::Serialize;
@@ -32,8 +34,8 @@ const PROVIDER: Provider<'static> = Provider {
         (capability::PROXY_DAST_PASSTHROUGH, Available),
         (capability::PROXY_DAST_MITM, Available),
         (capability::PROXY_LOAD, Available),
-        (capability::LOAD_HTTP2, ContractOnly),
-        (capability::LOAD_WEBSOCKET, ContractOnly),
+        (capability::LOAD_HTTP2, Available),
+        (capability::LOAD_WEBSOCKET, Available),
         (capability::TLS_PROBE, Available),
         (capability::WATCHDOG, Available),
     ],
@@ -163,13 +165,6 @@ struct WatchdogArgs {
     send_kill: bool,
 }
 
-#[derive(Serialize)]
-struct LoadAccepted {
-    target_id: String,
-    proxy: SocketAddr,
-    virtual_users: u32,
-}
-
 fn read_bounded(path: &Path) -> Result<String, String> {
     let mut text = String::new();
     let file = std::fs::File::open(path).map_err(|error| format!("cannot open file: {error}"))?;
@@ -218,38 +213,10 @@ fn rejected(command: &'static str, reason: String) -> ExitCode {
     }
 }
 
-fn load(args: &LoadArgs) -> Result<LoadAccepted, String> {
-    let manifest = load_manifest(&args.manifest)?;
-    let gate = TargetGate::new(manifest.clone()).map_err(|error| error.to_string())?;
-    gate.check_window(now_instant())
-        .map_err(|error| error.to_string())?;
-    require(
-        manifest.network_profile == NetworkProfile::Load,
-        "the manifest does not allow the load profile",
-    )?;
-    require(
-        args.virtual_users <= manifest.max_concurrency,
-        "virtual_users exceeds max_concurrency of the manifest",
-    )?;
-    require(args.proxy.ip().is_loopback(), "proxy must be loopback")?;
-    read_bounded(&args.scenario).map_err(|error| format!("scenario: {error}"))?;
-    Ok(LoadAccepted {
-        target_id: manifest.target_id,
-        proxy: args.proxy,
-        virtual_users: args.virtual_users,
-    })
-}
-
-fn load_command(args: &LoadArgs) -> ExitCode {
-    let readiness = match load(args) {
-        Ok(arguments) => Readiness::contract_only(NAME, VERSION, "load", arguments),
-        Err(reason) => Readiness::rejected(NAME, VERSION, "load", reason),
-    };
-    let code = readiness.exit_code();
-    match redline_core::encode_frame(&readiness) {
-        Ok(line) if std::io::stdout().lock().write_all(&line).is_ok() => ExitCode::from(code),
-        _ => ExitCode::FAILURE,
-    }
+/// How the load module reports a refusal.
+fn report(command: &'static str, result: Result<Infallible, String>) -> ExitCode {
+    let Err(reason) = result;
+    rejected(command, reason)
 }
 
 fn proxy_command(args: &ProxyArgs) -> ExitCode {
@@ -434,7 +401,7 @@ fn main() -> ExitCode {
             }
         },
         Command::Proxy(args) => proxy_command(&args),
-        Command::Load(args) => load_command(&args),
+        Command::Load(args) => load::command(args),
         Command::TlsProbe(args) => tls_probe_command(&args),
         Command::Watchdog(args) => watchdog_command(&args),
     }

@@ -26,6 +26,8 @@ const AVAILABLE: Record<string, readonly string[]> = {
     "proxy-dast-passthrough",
     "proxy-dast-mitm",
     "proxy-load",
+    "load-http2",
+    "load-websocket",
     "tls-probe",
     "watchdog",
   ],
@@ -78,15 +80,15 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
       );
       expect(session.welcome.capability_bitmap).toBe(expectedBitmap);
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
-      expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
+      expect(unfinished.length > 0, "unfinished features are announced as such").toBe(name === "outpost-agent");
     } finally {
       await session.close();
     }
   });
 
-  it.runIf(path !== undefined)("refuses a capability it does not have yet", async () => {
-    const missing = name === "redline-engine" ? "load-http2" : "outpost-check";
-    await expect(ProviderSession.open(descriptor([missing]), IDENTITY)).rejects.toMatchObject({
+  it.runIf(path !== undefined)("refuses a capability it does not have", async () => {
+    // The engine never does the work of the agent, and the agent cannot do it yet.
+    await expect(ProviderSession.open(descriptor(["outpost-check"]), IDENTITY)).rejects.toMatchObject({
       name: "ProviderFailure",
       code: "missing-capability",
     });
