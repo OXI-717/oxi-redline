@@ -44,7 +44,18 @@ export function registerRunTools(bb: BbPluginApi, services: Services): void {
       }
       const detail = runDetail(store, orchestrator, run_id, 10);
       if (detail === null) return failure("The run does not exist.");
-      return bounded("", [JSON.stringify({ notice: UNTRUSTED, ...detail })]);
+      // Reserve the entire verdict and counters, then fit the newest whole events.
+      const status = { notice: UNTRUSTED, ...detail, events: [], truncated: false };
+      let free = MAX_TOOL_BYTES - Buffer.byteLength(JSON.stringify(status));
+      const { events } = detail;
+      let first = events.length;
+      while (first > 0) {
+        const bytes = Buffer.byteLength(JSON.stringify(events[first - 1])) + (first === events.length ? 0 : 1);
+        if (bytes > free) break;
+        free -= bytes;
+        first -= 1;
+      }
+      return JSON.stringify({ ...status, events: events.slice(first), truncated: first > 0 });
     },
   });
 

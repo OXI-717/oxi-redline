@@ -4,12 +4,12 @@ OXI Redline checks the security, load capacity and resilience of systems you own
 or are authorized in writing to test. It is a plugin for
 [BB](https://github.com/get-bb/bb) with native engines written in Rust.
 
-Two rules shape everything here:
+A `candidate` can have no evidence. Only a deterministic re-executor can mark
+a finding `reproduced`, and it must cite stored, sanitized evidence. Every
+evidence reference must resolve before a run can complete.
 
-- **Evidence for every finding.** A finding points to a sanitized slice of tool
-  output. Only a deterministic re-executor can mark it as reproduced.
-- **Honest coverage.** What was not checked is recorded as not checked. "No
-  findings" is a clean result only when the coverage ledger says so.
+A clean result requires a completed run, no open findings and at least one
+coverage entry. The latest result for each source and reference must pass.
 
 > [!WARNING]
 > Test only systems you own or have written permission to test. Start with
@@ -17,35 +17,28 @@ Two rules shape everything here:
 
 ## Status
 
-This is the foundation release plus the first collection wave. The plugin,
-the contracts and `redline-engine` are covered by tests; `outpost-agent`
-collects read-only host evidence (baseline, Active Directory, Docker, backups,
-vulnerabilities, osquery) and reports through sealed envelopes, while the
-engine still loads no evidence.
+The BB plugin stores runs in SQLite, manages approved providers and exports
+results. A new installation has no providers. A plan needs an installed,
+approved provider that implements the full stdio session through `commit`.
 
-| Part | State |
+The two Rust binaries also work as standalone command-line programs.
+
+| Binary | Standalone commands |
 | --- | --- |
-| Contracts in `schemas/v1` with golden fixtures | Ready, frozen |
-| Plugin store, provider host, panel, CLI and agent tool | Ready |
-| `redline-engine hello`, `outpost-agent hello` | Ready |
-| Egress proxy, TLS probe, load engine, watchdog | Contract only |
-| Host checks, heartbeat and self-test of `outpost-agent` | Ready |
+| `redline-engine` | `proxy`, `load`, `tls-probe`, `watchdog` |
+| `outpost-agent` | `check`, `self-test`, `heartbeat` |
 
-A contract-only command validates its arguments, says that it is not available
-and exits with code 3. It never reports a result.
+Both binaries support `hello --stdio`. The live test confirms the
+`hello` / `welcome` handshake. Both programs exit after the reply, so their
+capability lists do not establish that they can run a BB plan.
+Full `serve --stdio` sessions for these binaries are planned for Wave 2.
 
 ## How it fits together
 
-```text
-BB plugin (TypeScript)                       native binaries (Rust)
-  panel, CLI, agent tool                       redline-engine
-  store: runs, findings,       NDJSON over     outpost-agent
-         evidence, coverage  <-- stdio -->     any provider in providers.d/
-  provider host
-```
-
-Both sides implement `schemas/v1` and run the same fixtures and test vectors, so
-a message, a hash or a redaction means the same in either language.
+The plugin exchanges NDJSON with external providers over stdio. The TypeScript
+host and Rust binaries share the frozen [v1 contracts](schemas/v1), fixtures
+and test vectors. A command marked `contract-only` exits with code 3 without
+producing a result.
 
 ## Install
 
@@ -60,17 +53,26 @@ bb redline verify-contracts
 
 ## Use
 
-```bash
-bb redline status             # runs, providers and approval keys
-bb redline verify-contracts   # check this build against the golden vectors
-```
+The [command and tool reference](skills/oxi-redline/SKILL.md) covers plan
+requirements, approvals and stop reasons.
 
-The Redline panel in the BB sidebar shows runs, findings and coverage. Agents read
-the same data with the `redline_findings` tool.
+- Use `bb redline status` and `bb redline providers` to inspect runs and providers.
+- Use `bb redline run`, `bb redline resume` and `bb redline stop` to manage runs.
+  A background receipt confirms startup only.
+- Use `bb redline report` to export results, `bb redline verify-release` to
+  verify a release file and `bb redline verify-contracts` to check fixtures.
+
+The **Redline** panel has four tabs. **Runs** shows progress and lets you stop
+a run. **Findings** shows findings and evidence. **Coverage** shows the latest
+results with optional history. **Providers** manages provider approvals.
+
+Agents can read results through `redline_findings`, `oxi_redline_status` and
+`oxi_redline_report`. They can start, resume or stop runs with
+`oxi_redline_control`. None of the tools grants approval.
 
 ### Providers
 
-A provider is a program that speaks the
+This example describes a separate external provider that implements the
 [provider protocol](schemas/v1/provider-protocol.schema.json). Install one by
 adding `providers.d/<id>/plugin.toml` to the plugin's data directory:
 

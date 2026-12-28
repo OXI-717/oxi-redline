@@ -120,7 +120,7 @@ export function Findings({ runId }: { runId: string }) {
           run_id: runId,
           ...(severity === "" ? {} : { severity }),
           ...(status === "" ? {} : { status }),
-          limit: PAGE,
+          limit: PAGE + 1,
           offset,
         }),
       [runId, severity, status, offset],
@@ -164,12 +164,12 @@ export function Findings({ runId }: { runId: string }) {
               </Note>
             ) : (
               <ul className="space-y-2">
-                {findings.map((finding) => (
+                {findings.slice(0, PAGE).map((finding) => (
                   <Finding key={finding.finding_id} runId={runId} finding={finding} />
                 ))}
               </ul>
             )}
-            <Pager offset={offset} shown={findings.length} onChange={setOffset} />
+            <Pager offset={offset} hasNext={findings.length > PAGE} onChange={setOffset} />
           </>
         )}
       </Loaded>

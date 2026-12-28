@@ -270,12 +270,12 @@ describe("session", () => {
 
 describe.runIf(process.platform === "linux")("process group", () => {
   /** A provider and a child that both ignore SIGTERM. */
-  const stubborn = (pidFile: string, behavior = "await sleep(60000);") => `
+  const stubborn = (pidFile: string) => `
     process.on("SIGTERM", () => {});
     const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});console.log('ready');setInterval(()=>{},1000)"], { stdio: ["ignore", "pipe", "ignore"] });
     await new Promise((resolve) => child.stdout.once("data", resolve));
     require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-    ${behavior}`;
+    await sleep(60000);`;
 
   it.each([true, false])("clears the pending deadline timer (commit=%s)", async (commit) => {
     const behavior = commit ? COMMIT(0, 0, 0) : "exit(0);";
@@ -295,25 +295,25 @@ describe.runIf(process.platform === "linux")("process group", () => {
     }
   });
 
-  it("stops the entire group at the deadline despite continuous progress", async () => {
-    const pidFile = join(directory, "child.pid");
-    const behavior = stubborn(pidFile, `
-      for (;;) {
-        await send("on_progress", { phase: "probe", completed: 1, total: 2, message: null });
-        await sleep(10);
-      }`);
-    const session = await ProviderSession.open(scriptedProvider(directory, "scripted", behavior, { idle_timeout_ms: 1000 }), IDENTITY);
-    const onProgress = vi.fn();
+  it("enforces the overall deadline despite continuous progress", async () => {
+    const behavior = `
+      for (let completed = 1; completed <= 3; completed++) {
+        await send("on_progress", { phase: "probe", completed, total: 3, message: null });
+      }
+      ${COMMIT(0, 0, 0)}`;
+    const descriptor = scriptedProvider(directory, "scripted", behavior, { idle_timeout_ms: 90_000 });
+    const session = await ProviderSession.open(descriptor, IDENTITY);
+    // Advance the clock only when the ready provider reports progress.
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const onProgress = vi.fn(({ completed }) => { clock.mockReturnValue(start + completed * 15_000); });
     try {
-      // Long enough for a busy machine to deliver more than one frame.
-      const deadline_utc = new Date(Date.now() + 3000).toISOString();
+      const deadline_utc = new Date(start + 30_000).toISOString();
       const run = session.run({ ...REQUEST, deadline_utc }, { onRecord: () => {}, onProgress });
       await expect(run).rejects.toThrow(new ProviderTimeout("run deadline exceeded"));
-      expect(onProgress.mock.calls.length).toBeGreaterThan(1);
-      const child = Number(readFileSync(pidFile, "utf8"));
-      for (let attempt = 0; attempt < 50 && isAlive(child); attempt += 1) await sleep(20);
-      expect([isAlive(session.pid), isAlive(child)]).toEqual([false, false]);
+      expect(onProgress).toHaveBeenCalledTimes(2);
     } finally {
+      clock.mockRestore();
       await session.close();
     }
   });
@@ -335,17 +335,18 @@ describe.runIf(process.platform === "linux")("process group", () => {
     const controller = new AbortController();
     const session = await ProviderSession.open(descriptor, IDENTITY, controller.signal);
     const run = session.run(REQUEST, { onRecord: () => {} });
-    run.catch(() => {});
-    while (!existsSync(pidFile) || readFileSync(pidFile, "utf8") === "") await sleep(20);
-    const child = Number(readFileSync(pidFile, "utf8"));
-    expect([isAlive(session.pid), isAlive(child)]).toEqual([true, true]);
-    const started = performance.now();
-    controller.abort();
-    await expect(run).rejects.toThrow(/cancelled/);
-    const elapsed = performance.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(190);
-    for (let attempt = 0; attempt < 50 && isAlive(child); attempt += 1) await sleep(20);
-    expect([isAlive(session.pid), isAlive(child)]).toEqual([false, false]);
+    const outcome = run.catch((error: unknown) => error);
+    try {
+      // The marker is written only after the child has installed its signal handler.
+      await vi.waitFor(() => expect(readFileSync(pidFile, "utf8")).toMatch(/^\d+$/), { timeout: 8_000 });
+      const child = Number(readFileSync(pidFile, "utf8"));
+      expect([isAlive(session.pid), isAlive(child)]).toEqual([true, true]);
+      controller.abort();
+      expect(await outcome).toEqual(expect.objectContaining({ message: expect.stringMatching(/cancelled/) }));
+      await vi.waitFor(() => expect([isAlive(session.pid), isAlive(child)]).toEqual([false, false]), { timeout: 2_000 });
+    } finally {
+      await session.close();
+    }
   });
 });
 

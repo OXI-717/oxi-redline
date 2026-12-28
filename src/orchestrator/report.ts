@@ -50,7 +50,7 @@ export function assess(store: RedlineStore, runId: string): Assessment {
   const complete =
     store.getRun(runId)?.state === "completed" && recorded > 0 && counts.no_data + counts.not_supported === 0;
   const statement = {
-    clean: "Clean: the run completed, every recorded check passed and there are no open findings.",
+    clean: "Clean: the run completed, the latest result of every check passed and there are no open findings.",
     findings: `There are findings or failed checks.${complete ? "" : " Coverage is also incomplete."}`,
     incomplete: "Incomplete coverage: this is not a clean result.",
     no_coverage: "Nothing was checked: this is not a clean result.",
@@ -263,12 +263,13 @@ function* toSarif(from: Source): Generator<string> {
       message: { text: "Coverage is incomplete. An empty result list is not a clean result." },
     });
   }
-  const gaps = notifications.length + MAX_SARIF_GAPS;
+  let reportedGaps = 0;
   for (const entry of from.entries()) {
     if (entry.status !== "no_data" && entry.status !== "not_supported") continue;
     const text = `${entry.status}: ${entry.coverage_ref} (${entry.source}): ${entry.reason ?? "no reason"}`;
     notifications.push({ level: "warning", message: { text } });
-    if (notifications.length === gaps) break;
+    reportedGaps += 1;
+    if (reportedGaps === MAX_SARIF_GAPS) break;
   }
   const head = {
     automationDetails: { id: `oxi-redline/${run.target_id}/${run.run_id}` },
@@ -284,7 +285,11 @@ function* toSarif(from: Source): Generator<string> {
       coverage: from.coverage,
       guaranteeLevels: from.breakdown.guarantee_levels,
       modelOutcomes: from.breakdown.llm,
-      omitted: { entries: from.omitted.entries, findings: from.omitted.findings },
+      omitted: {
+        entries: from.omitted.entries,
+        findings: from.omitted.findings,
+        gapNotifications: from.coverage.no_data + from.coverage.not_supported - reportedGaps,
+      },
     },
   };
   const schema = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";

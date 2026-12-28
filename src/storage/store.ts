@@ -6,6 +6,7 @@ import {
   findingIdentity,
   nowUtc,
   parseContract,
+  parseUtc,
   sanitizeArgv,
   sanitizeBeforeHash,
   sanitizeField,
@@ -37,6 +38,7 @@ export class StoreError extends Error {
       | "missing_evidence"
       | "record_limit",
     message: string,
+    readonly sources: readonly string[] = [],
   ) {
     super(message);
   }
@@ -196,7 +198,7 @@ function mergeFinding(existing: Finding, incoming: Finding): Finding {
     remediation: winner.remediation ?? existing.remediation ?? incoming.remediation,
     regression_test_ref: winner.regression_test_ref ?? existing.regression_test_ref ?? incoming.regression_test_ref,
     created_at: existing.created_at,
-    updated_at: incoming.updated_at > existing.updated_at ? incoming.updated_at : existing.updated_at,
+    updated_at: parseUtc(incoming.updated_at)! > parseUtc(existing.updated_at)! ? incoming.updated_at : existing.updated_at,
   };
 }
 
@@ -216,6 +218,20 @@ export class RedlineStore {
   }
 
   // --- runs
+
+  startPlannedRun(
+    input: Parameters<RedlineStore["createRun"]>[0],
+    digest: string,
+    progress: unknown,
+    event: Omit<RunEvent, "ts">,
+  ): void {
+    inTransaction(this.db, () => {
+      this.createRun(input);
+      this.createPlan(input.run_id, digest, progress);
+      this.startRun(input.run_id);
+      this.appendEvent(input.run_id, event);
+    });
+  }
 
   createRun(input: { run_id: string; target_id: string; code_revision: string; token_budget_usd: number }): RunState {
     const now = this.clock();
@@ -298,17 +314,23 @@ export class RedlineStore {
   /** After a restart no provider is alive, so active runs were interrupted. */
   recoverInterruptedRuns(): string[] {
     return inTransaction(this.db, () => {
-      const rows = this.db.prepare("SELECT run_id FROM runs WHERE state IN ('running','draining') ORDER BY run_id").all();
-      const ids = (rows as { run_id: string }[]).map((row) => row.run_id);
-      for (const id of ids) this.crashRun(id);
-      return ids;
+      const rows = this.db.prepare(
+        "SELECT run_id, state FROM runs WHERE state IN ('scheduled','running','draining') ORDER BY run_id",
+      ).all() as { run_id: string; state: RunPhase }[];
+      for (const { run_id, state } of rows) {
+        // Older versions could leave a scheduled row without a token.
+        if (state === "scheduled") this.startRun(run_id);
+        this.crashRun(run_id);
+      }
+      return rows.map(({ run_id }) => run_id);
     });
   }
 
-  addSpend(runId: string, usd: number): void {
+  applySpend(runId: string, source: string, seq: number, usd: number): { applied: boolean } {
     if (!Number.isFinite(usd) || usd < 0) throw new RangeError("Spend must be a non-negative number");
-    this.requireActive(runId);
-    this.db.prepare("UPDATE runs SET spent_usd = spent_usd + ? WHERE run_id = ?").run(usd, runId);
+    return this.applyOnce(runId, source, seq, () => {
+      this.db.prepare("UPDATE runs SET spent_usd = spent_usd + ? WHERE run_id = ?").run(usd, runId);
+    });
   }
 
   /**
@@ -356,15 +378,21 @@ export class RedlineStore {
     record: ProviderRecord,
     { frameLimit }: { frameLimit?: number | undefined } = {},
   ): { applied: boolean } {
+    return this.applyOnce(runId, source, seq, () => {
+      if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
+        throw new StoreError("record_limit", `Run ${runId} has used its record limit`);
+      }
+      this.writeProviderRecord(runId, source, record);
+    });
+  }
+
+  private applyOnce(runId: string, source: string, seq: number, write: () => void): { applied: boolean } {
     if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError("seq must be a positive integer");
     requireSanitized(source, "source");
     return inTransaction(this.db, () => {
       this.requireActive(runId);
       if (seq <= this.cursor(runId, source)) return { applied: false };
-      if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
-        throw new StoreError("record_limit", `Run ${runId} has used its record limit`);
-      }
-      this.writeProviderRecord(runId, source, record);
+      write();
       this.db
         .prepare(
           `INSERT INTO run_cursors (run_id, source, last_seq) VALUES (?, ?, ?)
@@ -394,6 +422,11 @@ export class RedlineStore {
           throw new StoreError("trust_violation", "A provider cannot speak for a human or a deterministic check");
         }
         this.upsertFinding(record.finding);
+        for (const id of record.finding.evidence_ids) {
+          this.db.prepare(
+            "INSERT INTO finding_evidence_sources VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+          ).run(runId, id, source);
+        }
         return;
       case "coverage":
         if (record.coverage.source !== source) {
@@ -705,23 +738,31 @@ export class RedlineStore {
     return Number((this.db.prepare(sql).get(runId) as { n: number }).n);
   }
 
+  // Keep the full set of responsible steps even when the diagnostic is abbreviated.
+  // Legacy finding references may have no known source.
+  missingEvidence(runId: string): { source: string | null; evidence_id: string }[] {
+    return this.db.prepare(
+      `WITH refs AS (
+         SELECT item.value AS evidence_id, owners.source AS source
+         FROM findings JOIN json_each(findings.document, '$.evidence_ids') AS item
+         LEFT JOIN finding_evidence_sources AS owners
+           ON owners.run_id = findings.run_id AND owners.evidence_id = item.value
+         WHERE findings.run_id = @run
+         UNION ALL
+         SELECT json_extract(document, '$.evidence_id'), source FROM coverage_ledger WHERE run_id = @run
+       )
+       SELECT source, MIN(evidence_id) AS evidence_id FROM refs
+       WHERE evidence_id IS NOT NULL AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
+       GROUP BY source ORDER BY evidence_id`,
+    ).all({ run: runId }) as { source: string | null; evidence_id: string }[];
+  }
+
   private requireEvidence(runId: string): void {
-    const missing = this.db
-      .prepare(
-        `SELECT evidence_id FROM (
-           SELECT item.value AS evidence_id FROM findings, json_each(findings.document, '$.evidence_ids') AS item
-             WHERE findings.run_id = @run
-           UNION
-           SELECT json_extract(document, '$.evidence_id') FROM coverage_ledger WHERE run_id = @run
-         ) WHERE evidence_id IS NOT NULL
-           AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
-         ORDER BY evidence_id LIMIT 6`,
-      )
-      .all({ run: runId }) as { evidence_id: string }[];
+    const missing = this.missingEvidence(runId);
     if (missing.length === 0) return;
-    const names = missing.slice(0, 5).map((row) => row.evidence_id);
-    const list = names.join(", ") + (missing.length > names.length ? " and more" : "");
-    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${list}`);
+    const list = missing.slice(0, 5).map((row) => row.evidence_id).join(", ");
+    const sources = missing.flatMap(({ source }) => source === null ? [] : [source]);
+    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${list}`, sources);
   }
 
   private toRun({ spent_usd: _spent, final_balances: balances, ...row }: RunRow): RunState {

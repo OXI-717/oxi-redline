@@ -104,11 +104,18 @@ async function follow(
     };
   }
   // Like a foreground command: when its caller goes away, the run stops.
-  const stop = () => void orchestrator.stop(id).catch(() => {});
-  ctx.signal?.addEventListener("abort", stop, { once: true });
-  if (ctx.signal?.aborted === true) stop();
-  const receipt = await started.done;
-  ctx.signal?.removeEventListener("abort", stop);
+  const signal = ctx.signal;
+  const receipt = await new Promise<Awaited<Started["done"]>>((resolve, reject) => {
+    const stop = () => {
+      // Adopt the stop result immediately, even if done settles before stop returns.
+      resolve(orchestrator.stop(id).catch(() => {
+        throw new PluginCliError("Could not confirm the run stopped", { code: "stop_failed" });
+      }));
+    };
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+    started.done.then(resolve, reject).finally(() => signal?.removeEventListener("abort", stop));
+  });
   const assessment = assess(store, id);
   const ok = receipt.state === "completed";
   return {

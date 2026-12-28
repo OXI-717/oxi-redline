@@ -57,6 +57,16 @@ const markdown = () => render("markdown");
 const sarif = () => (JSON.parse(render("sarif")) as { version: string; runs: any[] }).runs[0];
 
 describe("verdict", () => {
+  it.each([200, 201])("reports omitted SARIF warnings for %i gaps", (count) => {
+    db.transaction(() => {
+      for (let index = 0; index < count; index++) cover("no_data", "module:check-" + index);
+    })();
+    const run = sarif();
+    const notices = run.invocations[0].toolExecutionNotifications;
+    expect(notices.filter((entry: { level: string }) => entry.level === "warning")).toHaveLength(200);
+    expect(run.properties.omitted.gapNotifications).toBe(count - 200);
+  });
+
   it("is clean only for a completed run with passing coverage", () => {
     cover("pass");
     expect(assess(store, RUN)).toMatchObject({ verdict: "incomplete", clean: false, open_findings: null });

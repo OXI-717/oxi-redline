@@ -95,4 +95,12 @@ export const MIGRATIONS: string[] = [
   // databases kept the count in `progress`.
   `ALTER TABLE run_plans ADD COLUMN frames INTEGER NOT NULL DEFAULT 0`,
   `UPDATE run_plans SET frames = COALESCE(json_extract(progress, '$.frames'), 0)`,
+  // Findings merge across providers. Remember who supplied each reference,
+  // even when a later update replaces the finding's other fields.
+  `CREATE TABLE finding_evidence_sources (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    evidence_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (run_id, evidence_id, source)
+  ) STRICT, WITHOUT ROWID`,
 ];

@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
 import { RedlineStore } from "../storage/index";
+import { Orchestrator } from "./orchestrator";
 import { parsePlan } from "./plan";
 import { candidate, commit, installProvider, passing, planDocument, progress, sends, targetKey } from "./testing";
 
@@ -78,6 +79,16 @@ const FULL = [
 const WAITS = `if (start.resume_token === null) { ${progress("wait")} await sleep(60_000); }
 ${passing("probe")}`;
 
+it.each(["README.md", "PLUGIN_OVERVIEW.md", "skills/oxi-redline/SKILL.md"])("documents the plugin surface in %s", (file) => {
+  const guide = readFileSync(file, "utf8");
+  if (file === "PLUGIN_OVERVIEW.md") expect(guide.length).toBeLessThanOrEqual(4000);
+  for (const name of [
+    "status", "run", "resume", "stop", "report", "providers", "verify-release", "verify-contracts",
+    "redline_findings", "oxi_redline_control", "oxi_redline_report", "oxi_redline_status",
+    "Runs", "Findings", "Coverage", "Providers", "hello", "serve --stdio", "Wave 2", "candidate", "reproduced",
+  ]) expect(guide, name).toMatch(new RegExp("\\b" + name + "\\b"));
+});
+
 describe("cli", () => {
   it("refuses a manifest no human approved and names the key", async () => {
     const { approval } = install("probe", FULL);
@@ -88,6 +99,37 @@ describe("cli", () => {
     expect(result.data()).toMatchObject({ ok: false, error: { code: "target_not_approved" } });
     expect(result.stderr).toContain(target);
     expect(store().listRuns()).toEqual([]);
+  });
+
+  it.each([
+    [Object.fromEntries(Array.from({ length: 65 }, (_, i) => ["p" + i, i])), "steps.0.parameters"],
+    [{ samples: 2 ** 53 }, "steps.0.parameters.samples"],
+  ] as const)("rejects invalid parameters before creating a run (%s)", async (parameters, field) => {
+    const { path } = await approve(FULL);
+    const plan = planDocument(["probe"], { steps: [{ provider: "probe", parameters }] });
+    writeFileSync(path, JSON.stringify(plan));
+    const result = await cli("run", "--plan", path, "--json");
+    expect(result.data()).toMatchObject({ error: { code: "invalid_plan" } });
+    expect(result.stderr).toContain(field);
+    expect(store().listRuns()).toEqual([]);
+  });
+
+  it("reports a failed disconnect stop to a waiting caller", async () => {
+    const { path } = await approve(WAITS);
+    const caller = new AbortController();
+    const original = Orchestrator.prototype.stop;
+    const stop = vi.spyOn(Orchestrator.prototype, "stop").mockImplementationOnce(async function (this: Orchestrator, id) {
+      await original.call(this, id);
+      throw new Error("failed to confirm stop");
+    });
+    try {
+      const result = host.harness.behavior.runCli(["run", "--plan", path, "--wait", "--json"], { signal: caller.signal });
+      await until(async () => (await rpc("runs_list", {})).runs.length === 1);
+      caller.abort();
+      expect(JSON.parse((await result).stdout)).toMatchObject({ error: { code: "stop_failed" } });
+    } finally {
+      stop.mockRestore();
+    }
   });
 
   it("reports unreadable and invalid plans", async () => {
@@ -191,6 +233,23 @@ describe("agent tools", () => {
     expect((await tool("oxi_redline_status", { run_id: "run_missing0" })).isError).toBe(true);
   });
 
+  it("keeps status JSON and counters when multibyte events exceed 20 KiB", async () => {
+    const { path } = await approve(passing("probe"));
+    const run_id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id as string;
+    const db = store();
+    for (let i = 0; i < 10; i++) {
+      db.appendEvent(run_id, { source: "probe", span_id: null, type: "event" + i, detail: "🌊".repeat(510) });
+    }
+    expect(Buffer.byteLength(JSON.stringify(db.listEvents(run_id, 10)))).toBeGreaterThan(20 * 1024);
+    const { text } = await tool("oxi_redline_status", { run_id });
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16 * 1024);
+    const status = JSON.parse(text);
+    expect(status).toMatchObject({
+      run: { state: "completed" }, truncated: true, assessment: { clean: true }, coverage: { pass: 1 }, events_dropped: 0,
+    });
+    expect(status.events.at(-1).type).toBe("event9");
+  });
+
   it("cuts a long report and keeps the verdict", async () => {
     const many = Array.from({ length: 80 }, (_, index) => candidate(`GET /items/${index}`, "t".repeat(256)));
     const { path } = await approve([sends("probe", { evidence: true, findings: many }), commit(1, 80, 0)].join("\n"));
@@ -204,6 +263,26 @@ describe("agent tools", () => {
 });
 
 describe("panel rpc", () => {
+  it("shows the latest coverage by default and keeps earlier outcomes in history", async () => {
+    const coverage = [{ ref: "module:one", status: "no_data" }, { ref: "module:one", status: "pass" }];
+    const { path } = await approve([sends("probe", { coverage }), commit(0, 0, 2)].join("\n"));
+    const run_id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id as string;
+    expect(await rpc("coverage_list", { run_id })).toMatchObject({
+      entries: [{ status: "pass" }], summary: { counts: { pass: 1, no_data: 0 }, verdict: "clean" },
+    });
+    expect((await rpc("coverage_list", { run_id, latest: false })).entries).toMatchObject([
+      { status: "pass" }, { status: "no_data" },
+    ]);
+  });
+
+  it("marks an interrupted legacy start as crashed on load", async () => {
+    const run_id = "run_00000000demo";
+    store().createRun({ run_id, target_id: "demo-shop", code_revision: "0123456", token_budget_usd: 1 });
+    host = await host.harness.lifecycle.reload(plugin);
+    expect(store().getRun(run_id)!.state).toBe("crashed");
+    expect(store().listEvents(run_id)).toMatchObject([{ type: "run_interrupted" }]);
+  });
+
   it("shows details, evidence, filters and coverage counters", async () => {
     const { path } = await approve(
       [

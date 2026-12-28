@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { panelContract } from "../api";
 import { CHANGED } from "../changed";
@@ -18,21 +18,36 @@ export const message = (cause: unknown, fallback: string) => (cause instanceof E
 export function useLoad<T>(load: (rpc: Rpc) => Promise<T>): Load<T> {
   const rpc = useRpc<typeof panelContract>();
   const [state, setState] = useState<Load<T> & { load: unknown }>({ data: null, error: null, load });
-  const [version, setVersion] = useState(0);
-  useRealtime(
-    CHANGED,
-    useCallback(() => setVersion((current) => current + 1), []),
-  );
+  const refresh = useRef<(() => void) | null>(null);
+  useRealtime(CHANGED, useCallback(() => refresh.current?.(), []));
   useEffect(() => {
     let current = true;
-    load(rpc).then(
-      (data) => current && setState({ data, error: null, load }),
-      (cause: unknown) => current && setState({ data: null, error: message(cause, "Loading failed"), load }),
-    );
+    let busy = false;
+    let queued = false;
+    const request = async () => {
+      if (busy) {
+        queued = true;
+        return;
+      }
+      busy = true;
+      do {
+        queued = false;
+        try {
+          const data = await load(rpc);
+          if (current) setState({ data, error: null, load });
+        } catch (cause) {
+          if (current) setState({ data: null, error: message(cause, "Loading failed"), load });
+        }
+      } while (current && queued);
+      busy = false;
+    };
+    refresh.current = request;
+    void request();
     return () => {
       current = false;
+      refresh.current = null;
     };
-  }, [rpc, load, version]);
+  }, [rpc, load]);
   return state.load === load ? state : { data: null, error: null };
 }
 
@@ -60,14 +75,14 @@ export function Loaded<T>({ state, children }: { state: Load<T>; children: (data
   return state.data === null ? <Note>Loading…</Note> : children(state.data);
 }
 
-export function Pager({ offset, shown, onChange }: { offset: number; shown: number; onChange: (offset: number) => void }) {
-  if (offset === 0 && shown < PAGE) return null;
+export function Pager({ offset, hasNext, onChange }: { offset: number; hasNext: boolean; onChange: (offset: number) => void }) {
+  if (offset === 0 && !hasNext) return null;
   return (
     <div className="mt-3 flex justify-end gap-2">
       <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => onChange(offset - PAGE)}>
         Previous
       </Button>
-      <Button variant="outline" size="sm" disabled={shown < PAGE} onClick={() => onChange(offset + PAGE)}>
+      <Button variant="outline" size="sm" disabled={!hasNext} onClick={() => onChange(offset + PAGE)}>
         Next
       </Button>
     </div>

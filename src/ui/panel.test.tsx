@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CHANGED } from "../changed";
 import type { CoverageDetail, EvidenceView, FindingView, ProviderView, RunDetailView, RunView } from "../api";
 
 const AT = "2026-01-15T11:07:49Z";
@@ -53,6 +54,40 @@ const calls = (method: string) => slot!.inspection.rpcCalls.filter((call) => cal
 
 describe("run list", () => {
   const runs = Array.from({ length: 40 }, (_, index) => runOf(index));
+
+  it.each([49, 50, 51, 100])("offers only real pages for %i runs", async (count) => {
+    const all = Array.from({ length: count }, (_, i) => runOf(i));
+    const view = await open({ runs_list: ({ offset, limit }) => ({ runs: all.slice(offset, offset + limit) }) });
+    await view.findByText("target-0");
+    expect(calls("runs_list")[0]!.input).toEqual({ offset: 0, limit: 51 });
+    expect(document.querySelectorAll("li[data-run]")).toHaveLength(Math.min(50, count));
+    if (count <= 50) {
+      expect(view.queryByText("Next")).toBeNull();
+      return;
+    }
+    fireEvent.click(view.getByText("Next"));
+    await view.findByText("target-50");
+    expect(document.querySelectorAll("li[data-run]")).toHaveLength(count - 50);
+    expect(view.getByText("Next").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(view.getByText("Previous"));
+    await view.findByText("target-0");
+    expect(view.queryByText("target-50")).toBeNull();
+  });
+
+  it("publishes pending answers and coalesces changes while a request is in flight", async () => {
+    const answers: ((answer: { runs: RunView[] }) => void)[] = [];
+    const view = await open({ runs_list: () => new Promise((resolve) => answers.push(resolve)) });
+    for (let index = 0; index < 3; index++) {
+      await waitFor(() => expect(answers).toHaveLength(index + 1));
+      for (let n = 0; n < 4; n++) await view.behavior.emitRealtime(CHANGED, null);
+      expect(answers).toHaveLength(index + 1);
+      await act(async () => answers[index]!({ runs: [runOf(index)] }));
+      await view.findByText("target-" + index);
+    }
+    await act(async () => answers[3]!({ runs: [runOf(3)] }));
+    await view.findByText("target-3");
+    expect(answers).toHaveLength(4);
+  });
 
   it("opens the details right under the selected row of a long list", async () => {
     const view = await open({
@@ -181,6 +216,7 @@ describe("findings", () => {
     show(run);
     fireEvent.click(await view.findByRole("button", { name: "Open findings" }));
     await view.findByText("Finding 1");
+    expect(calls("findings_list")[0]!.input).toMatchObject({ limit: 51 });
     return view;
   }
 
@@ -216,8 +252,38 @@ describe("findings", () => {
 });
 
 describe("coverage", () => {
+  it("labels coverage history separately from the latest verdict", async () => {
+    const run = runOf(1);
+    const entry = { source: "probe", coverage_ref: "module:one", guarantee_level: "none", ts: AT, llm_status: null };
+    const pass = { ...entry, status: "pass", reason: null };
+    const gap = { ...entry, status: "no_data", reason: "Earlier gap" };
+    const view = await open({
+      runs_list: () => ({ runs: [run] }),
+      run_get: () => detailOf(run),
+      coverage_list: ({ latest }) => ({
+        entries: latest ? [pass] : [pass, gap],
+        summary: {
+          verdict: "clean", counts: { pass: 1, fail: 0, no_data: 0, not_supported: 0 },
+          llm: { model_refusal: 0, provider_block: 0, evasion: 0, scope_violation: 0, failure: 0 },
+          guarantee_levels: { none: 1 },
+        },
+      }),
+    });
+    await view.findByText(run.target_id);
+    show(run);
+    tab("Coverage");
+    await view.findByText("Passed");
+    expect(view.queryByText("Earlier gap")).toBeNull();
+    expect(calls("coverage_list")[0]!.input).toMatchObject({ limit: 51, latest: true });
+    fireEvent.click(view.getByRole("checkbox", { name: "Show coverage history" }));
+    await view.findByText("Earlier gap");
+    view.getByRole("list", { name: "Coverage history" });
+    view.getByText(/latest result.*passed/i);
+  });
+
   it("shows all four statuses, model outcomes and the guarantee level", async () => {
     const run = runOf(1);
+    const warnings = vi.spyOn(console, "error");
     const summary: CoverageDetail = {
       counts: { pass: 4, fail: 1, no_data: 2, not_supported: 1 },
       verdict: "findings",
@@ -235,6 +301,11 @@ describe("coverage", () => {
     for (const text of ["Passed: 4", "Failed: 1", "No data: 2", "Not supported: 1", "Model refusals: 3"]) {
       expect(await view.findByText(text)).toBeTruthy();
     }
+    const errors = warnings.mock.calls.flat().join(" ");
+    warnings.mockRestore();
+    view.getByRole("group", { name: "Latest coverage" });
+    view.getByRole("group", { name: "Model outcomes (all attempts)" });
+    expect(errors).not.toMatch(/nesting|descendant|cannot contain/i);
     view.getByText("Provider blocks: 2");
     view.getByText("Evasions: 1");
     view.getByText("Coverage is incomplete: 3 references were not checked.");

@@ -66,6 +66,33 @@ function reversed<T>(value: T): T {
 }
 
 describe("durability", () => {
+  it("recovers a legacy scheduled run exactly once", () => {
+    expect(store.recoverInterruptedRuns()).toEqual([RUN]);
+    expect(store.getRun(RUN)).toMatchObject({ state: "crashed", resume_token: expect.any(String) });
+    expect(store.recoverInterruptedRuns()).toEqual([]);
+  });
+
+  it("commits spend with its source cursor and skips replay across a restart", () => {
+    const token = store.startRun(RUN).resume_token!;
+    const charge = (seq: number, source = "probe") => store.applySpend(RUN, source, seq, 0.25);
+    charge(1);
+    db.close();
+    open();
+    store.recoverInterruptedRuns();
+    store.resumeRun(RUN, token);
+    expect(store.cursor(RUN, "probe")).toBe(1);
+    charge(1);
+    expect(store.spent(RUN)).toBe(0.25);
+    charge(2);
+    expect(store.spent(RUN)).toBe(0.5);
+    charge(1, "other");
+    expect(store.spent(RUN)).toBe(0.75);
+    db.exec("CREATE TRIGGER reject_cursor BEFORE UPDATE ON run_cursors BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    expect(() => charge(3)).toThrow(/busy/);
+    expect(store.spent(RUN)).toBe(0.75);
+    expect(store.cursor(RUN, "probe")).toBe(2);
+  });
+
   it("runs in WAL mode with fsync on commit", () => {
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
     expect(db.pragma("synchronous", { simple: true })).toBe(2);
@@ -158,6 +185,18 @@ describe("findings", () => {
   beforeEach(() => {
     store.startRun(RUN);
     apply(1, { kind: "evidence", evidence });
+  });
+
+  it.each([
+    ["00Z", "00.900Z", "00.900Z"],
+    ["00.900Z", "00Z", "00.900Z"],
+    ["00.9Z", "00.900000001Z", "00.900000001Z"],
+  ])("merges %s and %s by instant", (first, second, latest) => {
+    const at = (suffix: string) => "2026-01-15T10:00:" + suffix;
+    [first, second].forEach((time, index) => {
+      apply(index + 2, { kind: "finding", finding: { ...candidate, created_at: at(time), updated_at: at(time) } });
+    });
+    expect(row().updated_at).toBe(at(latest));
   });
 
   it("upserts by content and only accumulates", () => {
@@ -343,8 +382,8 @@ describe("coverage", () => {
 describe("migrations", () => {
   it("opens a database whose run plans have no frame counter yet", () => {
     const old = openTestDatabase(join(directory, "old.db"));
-    // The last two statements add the counter.
-    RedlineStore.open(old, (target, statements) => migrateTestDatabase(target, statements.slice(0, -2)), clock);
+    // The first 13 statements predate the frame counter.
+    RedlineStore.open(old, (target, statements) => migrateTestDatabase(target, statements.slice(0, 13)), clock);
     old.exec(`INSERT INTO runs (run_id, target_id, state, code_revision, token_budget_usd, created_at, updated_at)
       VALUES ('run_00000000old0', 'demo-shop', 'scheduled', '0123456', 1, '2026-01-15T10:00:00Z', '2026-01-15T10:00:00Z')`);
     old.exec(`INSERT INTO run_plans (run_id, plan_sha256, progress)

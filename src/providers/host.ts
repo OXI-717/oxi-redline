@@ -8,7 +8,7 @@ import {
   type DiscoveredProvider,
   type Discovery,
 } from "./descriptors";
-import { ProviderSession, type DataFrame, type RunHandlers, type RunRequest, type RunResult } from "./session";
+import { ProviderSession, SPEND_METRIC, type DataFrame, type RunHandlers, type RunRequest, type RunResult } from "./session";
 
 export class ProviderNotApproved extends Error {
   override readonly name = "ProviderNotApproved";
@@ -93,6 +93,13 @@ export class ProviderHost {
         { ...request, resume_from_seq: store.cursor(runId, descriptor.id) },
         {
           ...forwarded,
+          onMetric: (frame) => {
+            if (frame.name === SPEND_METRIC.name) {
+              const { applied } = store.applySpend(runId, frame.source, frame.seq, frame.value);
+              if (!applied) return;
+            }
+            forwarded.onMetric?.(frame);
+          },
           onRecord: (frame) => {
             const record = toRecord(frame);
             const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, { frameLimit });
