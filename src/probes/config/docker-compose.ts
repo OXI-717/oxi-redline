@@ -419,7 +419,11 @@ export function parseDockerCompose(content: string): ComposeParseResult {
   for (let idx = 0; idx < lines.length; idx += 1) {
     const literal = stripYamlComment(lines[idx]!);
     const stripped = applyInterpolationDefaults(literal);
-    if (stripped.trim() === "") continue;
+    if (stripped.trim() === "") {
+      // An empty default leaves nothing to parse, but the variable still counts.
+      noteVariable(openProperty, literal, idx + 1);
+      continue;
+    }
 
     const indent = stripped.search(/\S/);
     const trimmed = stripped.trim();
@@ -456,6 +460,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       flushLongVolume();
       inServices = false;
       currentService = null;
+      openProperty = null;
       activeListKey = null;
       continue;
     }
@@ -608,6 +613,11 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
         continue;
       }
+      // Folded and block values are not read, so they must not pass as unset.
+      const written = stripAnchor(propMatch[2]!);
+      if ((key === "privileged" || key === "network_mode") && indent === propertyIndent && (written === "" || /^[|>]/.test(written))) {
+        unsupportedConstructs.push(`${key} value not on its own line at line ${lineNum}`);
+      }
       if (key === "ports") {
         flushLongPort();
         flushLongVolume();
@@ -728,6 +738,8 @@ export function auditDockerCompose(
   const lines = sanitizePreservingLines(content).split(/\r?\n/);
   const { services, unsupportedConstructs, interpolatedSettings } = parseDockerCompose(content);
   const drafts: FindingDraft[] = [];
+  /** Findings that a variable could turn into something else. */
+  let unconfirmed = 0;
 
   for (const service of services) {
     for (const binding of service.ports) {
@@ -737,6 +749,11 @@ export function auditDockerCompose(
         .filter((hit) => hit.name !== null);
       if (sensitiveHits.length > 0 && isWildcardOrPublicHostIp(binding.hostIp) && !isPrivateNonLoopbackIp(binding.hostIp)) {
         const hit = sensitiveHits[0]!;
+        // A variable that may hold the host IP or the container port leaves the binding open.
+        const portKnown = binding.containerPort !== null || binding.containerPortRange !== undefined;
+        const hostKnown =
+          !hasUnresolvedVariable(binding.raw) || (binding.hostIp !== null && !hasUnresolvedVariable(binding.hostIp));
+        if (!portKnown || !hostKnown) unconfirmed += 1;
         const effectiveHost = binding.hostIp ?? "0.0.0.0";
         const rangeNote = binding.containerPortRange
           ? ` range ${binding.containerPortRange.start}-${binding.containerPortRange.end}`
@@ -832,24 +849,23 @@ export function auditDockerCompose(
   const findings = built.map((b) => b.finding);
   const evidence = built.map((b) => b.evidence);
 
-  // A finding on a default stays a failure; a safe default only proves nothing.
+  // fail > no_data > pass: an unknown setting never hides a confirmed finding.
+  const unchecked = [...unsupportedConstructs, ...interpolatedSettings];
+  const confirmed = drafts.length - unconfirmed;
   const coverageStatus =
-    services.length === 0 || unsupportedConstructs.length > 0
-      ? "no_data"
-      : findings.length > 0
-        ? "fail"
-        : interpolatedSettings.length > 0
-          ? "no_data"
-          : "pass";
+    services.length === 0 ? "no_data" : confirmed > 0 ? "fail" : unchecked.length > 0 ? "no_data" : findings.length > 0 ? "fail" : "pass";
+  const detected = `detected ${findings.length} docker-compose exposure issue(s)`;
   const coverageReason =
     services.length === 0
       ? "docker-compose file contained no parseable services"
-      : unsupportedConstructs.length > 0
-        ? `compose file uses constructs the deterministic parser cannot evaluate: ${unsupportedConstructs.join("; ")}`
-        : findings.length > 0
-          ? `detected ${findings.length} docker-compose exposure issue(s)`
-          : interpolatedSettings.length > 0
-            ? interpolatedSettings.join("; ")
+      : coverageStatus === "fail"
+        ? unchecked.length > 0
+          ? `${detected}; not fully checked: ${unchecked.join("; ")}`
+          : detected
+        : unsupportedConstructs.length > 0
+          ? `compose file uses constructs the deterministic parser cannot evaluate: ${unchecked.join("; ")}`
+          : unchecked.length > 0
+            ? unchecked.join("; ")
             : null;
 
   const coverage = [

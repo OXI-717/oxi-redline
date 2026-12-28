@@ -201,13 +201,50 @@ describe("F7: compose constructs that cannot be resolved are never a silent pass
     ["an unresolved port variable", db('"${DB_BIND}:5432:5432"')],
     ["a required port variable", db('"${DB_BIND:?set it}:5432:5432"')],
     ["a bare variable", db('"$DB_PORT:5432"')],
-    ["an unresolved long port", 'services:\n  db:\n    ports:\n      - target: 5432\n        published: ${P}\n'],
     ["an unresolved network mode", "services:\n  db:\n    network_mode: ${NET}\n"],
     ["extends", "services:\n  db:\n    extends:\n      file: base.yml\n      service: db\n"],
     ["a flow extends", "services:\n  db: {extends: {file: base.yml, service: db}}\n"],
     ["include before services", "include:\n  - base.yml\nservices:\n  web:\n    image: nginx:1.27\n"],
     ["include after services", "services:\n  web:\n    image: nginx:1.27\ninclude:\n  - base.yml\n"],
   ])("is no_data for %s", (_name, yaml) => {
+    expect(statuses(audit(yaml))).toEqual(["no_data"]);
+  });
+
+  it.each([
+    ["network_mode in a block scalar", service("    network_mode: >-\n      ${NET:-}\n")],
+    ["privileged in a block scalar", service("    privileged: >-\n      ${PRIV:-}\n")],
+    ["cap_add on its own line", service("    cap_add:\n      ${CAP:-}\n")],
+    ["a multiline port list", service('    ports: [\n      ${P:-}\n    ]\n')],
+  ])("is no_data for an empty default in %s", (_name, yaml) => {
+    const result = audit(yaml);
+    expect(statuses(result)).toEqual(["no_data"]);
+    expect(result.coverage[0]!.reason).toContain("deployment value");
+  });
+
+  it.each([
+    ["a folded network_mode", service("    network_mode: >-\n      host\n")],
+    ["a privileged value on the next line", service("    privileged:\n      true\n")],
+  ])("is no_data for %s", (_name, yaml) => {
+    expect(statuses(audit(yaml))).toEqual(["no_data"]);
+  });
+
+  it.each([
+    ["an unknown network mode", service("    privileged: true\n    network_mode: $NET\n")],
+    ["an unknown volume source", service('    privileged: ${PRIV:-true}\n    volumes: ["${DATA}:/data"]\n')],
+    ["an include", `include:\n  - base.yml\n${service("    privileged: true\n")}`],
+    ["a long port with a variable host port", "services:\n  db:\n    ports:\n      - target: 5432\n        published: ${P}\n"],
+    ["a short port with a variable host port", db('"0.0.0.0:${P}:5432"')],
+  ])("keeps a confirmed finding as fail next to %s", (_name, yaml) => {
+    const result = audit(yaml);
+    expect(statuses(result)).toEqual(["fail"]);
+    expect(result.coverage[0]!.reason).toMatch(/^detected \d+ /);
+  });
+
+  it.each([
+    ["the whole host part", db('"$BIND:5432"')],
+    ["the container port", db('"5432:${TARGET}"')],
+    ["the long target", "services:\n  db:\n    ports:\n      - published: 5432\n        target: ${T}\n"],
+  ])("does not confirm a finding when a variable decides %s", (_name, yaml) => {
     expect(statuses(audit(yaml))).toEqual(["no_data"]);
   });
 
