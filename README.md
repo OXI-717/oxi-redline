@@ -25,7 +25,7 @@ This is the foundation release. It does not scan or load anything yet.
 | Plugin store, provider host, panel, CLI and agent tool | Ready |
 | `redline-engine hello`, `outpost-agent hello` | Ready |
 | Egress proxy, TLS probe, load engine, watchdog | Contract only |
-| Host checks and self-test of `outpost-agent` | Contract only |
+| Host checks, heartbeat and self-test of `outpost-agent` | Ready |
 
 A contract-only command validates its arguments, says that it is not available
 and exits with code 3. It never reports a result.

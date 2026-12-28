@@ -8,10 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# Only redline-core. No HTTP client, proxy or load generator may ever be linked
-# here; tests/isolation.rs checks the resolved dependency tree.
+# No HTTP client, proxy or load generator may ever be linked here;
+# tests/isolation.rs checks the resolved dependency tree.
 [dependencies]
 redline-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

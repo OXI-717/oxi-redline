@@ -46,6 +46,7 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
   it.runIf(path !== undefined)("answers hello with a valid, correlated welcome", async () => {
     const session = await ProviderSession.open(descriptor(["handshake"]), IDENTITY);
     try {
+      const expectedBitmap = name === "outpost-agent" ? 769 : 1;
       expect(session.welcome).toMatchObject({
         type: "welcome",
         run_id: IDENTITY.run_id,
@@ -54,17 +55,40 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
         seq: 0,
         provider: { name, version: VERSION },
         accepted_schema_version: SCHEMA_VERSION,
-        capability_bitmap: 1,
+        capability_bitmap: expectedBitmap,
       });
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
-      expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
+      if (name === "outpost-agent") {
+        expect(unfinished.length, "outpost capabilities are available").toBe(0);
+        expect(session.welcome.capabilities).toEqual(
+          expect.arrayContaining([
+            { name: "handshake", state: "available" },
+            { name: "outpost-check", state: "available" },
+            { name: "outpost-self-test", state: "available" },
+          ]),
+        );
+      } else {
+        expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  it.runIf(path !== undefined && name === "outpost-agent")("accepts its available outpost capabilities", async () => {
+    const session = await ProviderSession.open(
+      descriptor(["handshake", "outpost-check", "outpost-self-test"]),
+      IDENTITY,
+    );
+    try {
+      expect(session.welcome.provider.name).toBe("outpost-agent");
     } finally {
       await session.close();
     }
   });
 
   it.runIf(path !== undefined)("refuses a capability it does not have yet", async () => {
-    const missing = name === "redline-engine" ? "proxy-load" : "outpost-check";
+    const missing = "proxy-load";
     await expect(ProviderSession.open(descriptor([missing]), IDENTITY)).rejects.toMatchObject({
       name: "ProviderFailure",
       code: "missing-capability",

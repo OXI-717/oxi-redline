@@ -144,6 +144,8 @@ name = "outpost-agent"
 version = "0.1.0"
 dependencies = [
  "redline-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

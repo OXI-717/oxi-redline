@@ -2,6 +2,10 @@
 //! Input has no free-form labels. Never include a field from it in a diagnostic.
 use std::collections::BTreeSet;
 
+use crate::report::{ModuleReport, RuleResult, Status};
+use crate::tools::valid_absolute_path;
+use crate::util::is_name;
+
 type Result<T> = std::result::Result<T, ()>;
 
 #[derive(PartialEq)]
@@ -130,6 +134,185 @@ pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
     ))
 }
 
+/// `pgbackrest verify` is read-only: it checks repositories and backups.
+pub fn pgbackrest_args(stanza: &str) -> Result<Vec<String>> {
+    if !is_name(stanza, 64) {
+        return Err(());
+    }
+    Ok(vec![
+        "--stanza".to_owned(),
+        stanza.to_owned(),
+        "verify".to_owned(),
+    ])
+}
+
+fn valid_subset(subset: &str) -> bool {
+    if let Some((part, whole)) = subset.split_once('/') {
+        let (Ok(part), Ok(whole)) = (number(part), number(whole)) else {
+            return false;
+        };
+        return part >= 1 && whole >= part;
+    }
+    if let Some(percent) = subset.strip_suffix('%') {
+        return number(percent).is_ok_and(|value| (1..=100).contains(&value));
+    }
+    if let Some((size, unit)) = subset.split_at_checked(subset.len().saturating_sub(1)) {
+        return number(size).is_ok_and(|value| value >= 1) && matches!(unit, "K" | "M" | "G" | "T");
+    }
+    false
+}
+
+/// `restic check` with `--no-lock` and a bounded `--read-data-subset`.
+pub fn restic_args(repo: &str, subset: &str) -> Result<Vec<String>> {
+    if !valid_absolute_path(repo) || repo.to_ascii_lowercase().contains("docker.sock") {
+        return Err(());
+    }
+    if !valid_subset(subset) {
+        return Err(());
+    }
+    Ok(vec![
+        "--no-lock".to_owned(),
+        "-r".to_owned(),
+        repo.to_owned(),
+        "check".to_owned(),
+        "--read-data-subset".to_owned(),
+        subset.to_owned(),
+    ])
+}
+
+/// `wal-g backup-list` only reads the repository listing.
+pub fn wal_g_args() -> Vec<String> {
+    vec!["backup-list".to_owned()]
+}
+
+fn valid_instance(instance: &str) -> bool {
+    !instance.is_empty()
+        && instance.len() <= 128
+        && instance
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'\\'))
+}
+
+/// Runs the read-only dbatools backup-history script with a fixed policy.
+pub fn dbatools_args(powershell: &str, script: &str, instance: &str) -> Result<Vec<String>> {
+    if !valid_absolute_path(powershell) || !valid_absolute_path(script) || !valid_instance(instance)
+    {
+        return Err(());
+    }
+    Ok(vec![
+        "-NoProfile".to_owned(),
+        "-NonInteractive".to_owned(),
+        "-ExecutionPolicy".to_owned(),
+        "AllSigned".to_owned(),
+        "-File".to_owned(),
+        script.to_owned(),
+        "-SqlInstance".to_owned(),
+        instance.to_owned(),
+    ])
+}
+
+fn text_has_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("error") || lower.contains("failed") || lower.contains("failure")
+}
+
+fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
+    if !success || text_has_failure(stdout) {
+        return (Status::Fail, "verify_failed");
+    }
+    if stdout.trim().is_empty() {
+        return (Status::NoData, "empty_output");
+    }
+    (Status::Pass, "verified")
+}
+
+fn parse_restic(stdout: &str, success: bool) -> (Status, &'static str) {
+    let lower = stdout.to_ascii_lowercase();
+    if success && lower.contains("no errors were found") {
+        return (Status::Pass, "verified");
+    }
+    if !success || lower.contains("error") || lower.contains("failed") {
+        return (Status::Fail, "check_failed");
+    }
+    if stdout.trim().is_empty() {
+        return (Status::NoData, "empty_output");
+    }
+    (Status::NoData, "unparsed_output")
+}
+
+fn parse_wal_g(stdout: &str, success: bool) -> (Status, &'static str) {
+    if !success {
+        return (Status::Fail, "list_failed");
+    }
+    let lines: Vec<_> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match lines.len() {
+        0 => (Status::NoData, "empty_output"),
+        1 => (Status::Fail, "no_backups"),
+        _ => (Status::Pass, "backups_listed"),
+    }
+}
+
+fn parse_dbatools(stdout: &str, success: bool) -> (Status, &'static str) {
+    if !success {
+        return (Status::Fail, "collection_failed");
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return (Status::NoData, "unparsed_output");
+    };
+    let Some(items) = value.as_array() else {
+        return (Status::NoData, "unparsed_output");
+    };
+    if items.is_empty() {
+        return (Status::Fail, "no_backups");
+    }
+    if items.iter().all(|item| {
+        item.as_object().is_some_and(|object| {
+            object
+                .get("Database")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+                && object
+                    .get("BackupFinishDate")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+        })
+    }) {
+        (Status::Pass, "backups_listed")
+    } else {
+        (Status::NoData, "unparsed_output")
+    }
+}
+
+pub fn adapter_report(source: &str, stdout: &str, success: bool, now: u64) -> Result<ModuleReport> {
+    let (rule, status, reason) = match source {
+        "pgbackrest" => {
+            let (status, reason) = parse_pgbackrest(stdout, success);
+            ("pgbackrest_verify", status, reason)
+        }
+        "restic" => {
+            let (status, reason) = parse_restic(stdout, success);
+            ("restic_check", status, reason)
+        }
+        "wal-g" => {
+            let (status, reason) = parse_wal_g(stdout, success);
+            ("wal_g_list", status, reason)
+        }
+        "dbatools" => {
+            let (status, reason) = parse_dbatools(stdout, success);
+            ("dbatools_history", status, reason)
+        }
+        _ => return Err(()),
+    };
+    Ok(ModuleReport::from_results(
+        "backups",
+        now,
+        vec![RuleResult::new(rule, status, reason)],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +361,66 @@ mod tests {
             let (json, ok) = check(&[line], 100).expect("missing");
             assert!(!ok && json.contains(status));
         }
+    }
+    #[test]
+    fn lab_restore_without_wipe_attestation_fails() {
+        let line = record().replace(" wiped=90", "");
+        let (json, ok) = check(&[line], 100).expect("valid restore");
+        assert!(!ok);
+        assert!(json.contains(r#""status":"fail""#));
+        assert!(json.contains("lab_controls"));
+        let missing = record().replace(" wiped=90", " protected");
+        let (json, ok) = check(&[missing], 100).expect("valid restore");
+        assert!(!ok && json.contains("wipe_missing"));
+        let zero = record().replace("wiped=90", "wiped=0");
+        let (json, ok) = check(&[zero], 100).expect("valid restore");
+        assert!(!ok && json.contains("wipe_time"));
+    }
+    #[test]
+    fn adapters_are_strictly_read_only() {
+        let restic = restic_args("/var/lib/restic", "1/4").expect("restic");
+        assert_eq!(restic[0], "--no-lock");
+        assert!(restic.contains(&"--read-data-subset".to_owned()));
+        assert!(restic.contains(&"1/4".to_owned()));
+        assert!(restic_args("/var/lib/restic", "").is_err());
+        assert!(restic_args("/var/lib/restic", "0/4").is_err());
+        assert!(restic_args("relative", "1/4").is_err());
+        let pgbackrest = pgbackrest_args("synthetic").expect("pgbackrest");
+        assert_eq!(pgbackrest, vec!["--stanza", "synthetic", "verify"]);
+        assert!(pgbackrest_args("bad stanza").is_err());
+        assert_eq!(wal_g_args(), vec!["backup-list"]);
+        let dbatools = dbatools_args(
+            "/usr/bin/pwsh",
+            "/opt/redline/backup-dbatools.ps1",
+            "db.example.invalid",
+        )
+        .expect("dbatools");
+        assert!(dbatools.contains(&"-NoProfile".to_owned()));
+        assert!(dbatools.contains(&"AllSigned".to_owned()));
+        assert!(!dbatools.iter().any(|arg| arg.contains("Restore")));
+    }
+    #[test]
+    fn adapter_parsers_do_not_echo_tool_output() {
+        let report = adapter_report("pgbackrest", "P00 INFO: verify backup: ok\n", true, 10)
+            .expect("report");
+        assert!(report.is_pass());
+        let report =
+            adapter_report("pgbackrest", "ERROR: secret-value\n", false, 10).expect("report");
+        assert_eq!(report.status, Status::Fail);
+        assert!(!report.to_json().expect("json").contains("secret-value"));
+        let report = adapter_report("restic", "no errors were found\n", true, 10).expect("report");
+        assert!(report.is_pass());
+        let report = adapter_report("wal-g", "name date\nb1 now\n", true, 10).expect("report");
+        assert!(report.is_pass());
+        let report = adapter_report(
+            "dbatools",
+            r#"[{"Database":"app","BackupFinishDate":"2026-01-01T00:00:00Z"}]"#,
+            true,
+            10,
+        )
+        .expect("report");
+        assert!(report.is_pass());
+        let report = adapter_report("dbatools", "[]", true, 10).expect("report");
+        assert_eq!(report.status, Status::Fail);
     }
 }
