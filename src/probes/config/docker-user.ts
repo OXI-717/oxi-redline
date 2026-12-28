@@ -16,26 +16,95 @@ export interface DockerUserRule {
   isEstablished: boolean;
   isPrivateSourceOrInternal: boolean;
   /**
-   * True only for a WIDE DROP/REJECT of external ingress: not scoped to a
-   * specific source or destination address, protocol, port, or connection
-   * state, and not on an internal interface. Dropping one attacker IP, one
-   * port, one protocol, or only INVALID-state packets leaves the rest of
-   * unsolicited external ingress to published container ports open.
+   * True only for a WIDE DROP/REJECT of external ingress: every condition on the
+   * rule is on an explicit allowlist (an external inbound interface, plus
+   * counters, logging and comments). Any other match — address, port, protocol,
+   * state, set, mark, rate limit, or one this parser does not know — may leave
+   * the rest of unsolicited external ingress open.
    */
   isBroadIngressBlock: boolean;
 }
 
 const UNSUPPORTED_RUNTIME_PATTERN = /\b(rootless|podman|containerd|k8s-cni|no\s+DOCKER-USER\s+chain\s+\(rootless\))/i;
-const IPTABLES_PORT_RESTRICTION = /(?:^|\s)(?:--dports?|--sports?)\b/i;
-const IPTABLES_SOURCE_RESTRICTION = /(?:^|\s)(?:-s|--source|--src)\b/i;
-const IPTABLES_DESTINATION_RESTRICTION = /(?:^|\s)(?:-d|--destination|--dst)\b/i;
-const IPTABLES_PROTOCOL_RESTRICTION = /(?:^|\s)(?:-p|--protocol)\b/i;
-const IPTABLES_STATE_RESTRICTION = /(?:^|\s)--ctstate\b|(?:^|\s)-m\s+conntrack\b/i;
-const NFT_PORT_RESTRICTION = /\b(?:tcp|udp|th|sctp)\s+(?:dport|sport)\b/i;
-const NFT_SOURCE_RESTRICTION = /\b(?:ip|ip6)\s+saddr\b/i;
-const NFT_DESTINATION_RESTRICTION = /\b(?:ip|ip6)\s+daddr\b/i;
-const NFT_PROTOCOL_RESTRICTION = /\bmeta\s+l4proto\b/i;
-const NFT_STATE_RESTRICTION = /\bct\s+state\b/i;
+const INTERNAL_INTERFACE = /^(?:docker|br[-+]|lo$|tailscale|wg\d|veth|virbr|cni)/i;
+
+interface IptablesRule {
+  target: string;
+  /** No match conditions at all (comments do not count). */
+  unconditional: boolean;
+  /** Every condition is one that still covers all external ingress. */
+  wide: boolean;
+}
+
+function parseIptablesRule(body: string): IptablesRule {
+  const tokens = body.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? [];
+  let target = "OTHER";
+  let unconditional = true;
+  let wide = true;
+  for (let k = 0; k < tokens.length; k += 1) {
+    const token = tokens[k]!;
+    const value = tokens[k + 1] ?? "";
+    if (token === "-j" || token === "--jump") {
+      target = value.toUpperCase();
+      k += 1;
+    } else if (token === "--comment" || token === "--reject-with") {
+      k += 1;
+    } else if ((token === "-m" || token === "--match") && value === "comment") {
+      k += 1;
+    } else if (token === "-i" || token === "--in-interface") {
+      unconditional = false;
+      if (value === "" || INTERNAL_INTERFACE.test(value)) wide = false;
+      k += 1;
+    } else {
+      unconditional = false;
+      wide = false;
+    }
+  }
+  return { target, unconditional, wide };
+}
+
+/** nftables statements that neither narrow a verdict nor decide it. */
+const NFT_NEUTRAL_STATEMENTS = [
+  /^counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?(?=\s|$)/,
+  /^log(?:\s+(?:prefix\s+"[^"]*"|level\s+\w+|group\s+\d+|flags\s+\w+))*(?=\s|$)/,
+  /^comment\s+"[^"]*"/,
+];
+const NFT_VERDICT = /^(?:drop|return|accept|reject(?:\s+with\s+(?:tcp\s+reset|icmp(?:v6|x)?\s+(?:type\s+)?[\w-]+))?)(?=\s|$)/;
+const NFT_INPUT_INTERFACE = /^iif(?:name)?\s+(!=\s*)?(\{[^}]*\}|"[^"]*"|[^\s{}"!=]+)/;
+const NFT_DROP_POLICY = /^(?:type\s+filter\s+hook\s+\w+\s+priority\s+[^;]+;\s*)?policy\s+drop$/;
+
+/** The first verdict word outside quoted strings. */
+function nftAction(text: string): DockerUserRule["action"] {
+  const word = /\b(drop|reject|return|accept)\b/i.exec(text.replace(/"[^"]*"/g, '""'));
+  return word ? (word[1]!.toUpperCase() as DockerUserRule["action"]) : "OTHER";
+}
+
+function parseNftRule(line: string): { action: DockerUserRule["action"]; unconditional: boolean; wide: boolean } {
+  let rest = line.replace(/\s#[^"]*$/, "").replace(/\s*;\s*$/, "").trim();
+  if (NFT_DROP_POLICY.test(rest)) return { action: "DROP", unconditional: true, wide: true };
+  let action: DockerUserRule["action"] = "OTHER";
+  let unconditional = true;
+  let wide = true;
+  while (rest.length > 0) {
+    const neutral = NFT_NEUTRAL_STATEMENTS.map((re) => re.exec(rest)).find((m) => m !== null);
+    const verdict = neutral ? null : NFT_VERDICT.exec(rest);
+    if (verdict && action === "OTHER") action = nftAction(verdict[0]);
+    const consumed = neutral ?? verdict;
+    if (consumed) {
+      rest = rest.slice(consumed[0].length).trim();
+      continue;
+    }
+    const iface = NFT_INPUT_INTERFACE.exec(rest);
+    if (iface === null) return { action: nftAction(line), unconditional: false, wide: false };
+    unconditional = false;
+    // `!= x` matches every OTHER interface: wide only when x is internal.
+    const negated = iface[1] !== undefined;
+    const names = iface[2]!.replace(/[{}"]/g, " ").split(/[\s,]+/).filter((name) => name.length > 0);
+    if (names.length === 0 || names.some((name) => INTERNAL_INTERFACE.test(name) !== negated)) wide = false;
+    rest = rest.slice(iface[0].length).trim();
+  }
+  return { action, unconditional, wide };
+}
 
 export function parseDockerUserRules(content: string): {
   chainPresent: boolean;
@@ -69,24 +138,16 @@ export function parseDockerUserRules(content: string): {
     if (/^-A\s+DOCKER-USER\b/.test(trimmed)) {
       chainPresent = true;
       const body = trimmed.replace(/^-A\s+DOCKER-USER\s*/, "");
-      const targetMatch = /-j\s+([A-Za-z0-9_-]+)/.exec(body);
-      const target = (targetMatch?.[1] ?? "OTHER").toUpperCase();
+      const rule = parseIptablesRule(body);
+      const target = rule.target;
       const action: DockerUserRule["action"] =
         target === "RETURN" || target === "DROP" || target === "REJECT" || target === "ACCEPT" ? target : "OTHER";
-      const withoutTarget = body.replace(/-j\s+[A-Za-z0-9_-]+/, "").trim();
-      const isUnconditional = withoutTarget === "" || /^--comment\b/.test(withoutTarget);
+      const isUnconditional = rule.unconditional;
       const isEstablished = /ESTABLISHED|RELATED/i.test(body);
       const isPrivateSourceOrInternal =
         /-s\s+(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|100\.64\.)/.test(body) ||
         /-i\s+(docker0|br-[a-z0-9]+|lo|tailscale0|wg\d+)/i.test(body);
-      const isBroadIngressBlock =
-        (action === "DROP" || action === "REJECT") &&
-        !isPrivateSourceOrInternal &&
-        !IPTABLES_PORT_RESTRICTION.test(body) &&
-        !IPTABLES_SOURCE_RESTRICTION.test(body) &&
-        !IPTABLES_DESTINATION_RESTRICTION.test(body) &&
-        !IPTABLES_PROTOCOL_RESTRICTION.test(body) &&
-        !IPTABLES_STATE_RESTRICTION.test(body);
+      const isBroadIngressBlock = (action === "DROP" || action === "REJECT") && rule.wide;
 
       rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
       continue;
@@ -104,25 +165,13 @@ export function parseDockerUserRules(content: string): {
         insideNftDockerUser = false;
         continue;
       }
-      const lower = trimmed.toLowerCase();
-      let action: DockerUserRule["action"] = "OTHER";
-      if (/\bdrop\b/.test(lower)) action = "DROP";
-      else if (/\breject\b/.test(lower)) action = "REJECT";
-      else if (/\breturn\b/.test(lower)) action = "RETURN";
-      else if (/\baccept\b/.test(lower)) action = "ACCEPT";
-
-      const isUnconditional = /^(drop|reject|return|accept)\s*;?$/.test(lower);
+      const rule = parseNftRule(trimmed);
+      const action = rule.action;
+      const isUnconditional = rule.unconditional && action !== "OTHER";
       const isEstablished = /ct\s+state\s+.*(established|related)/i.test(trimmed);
       const isPrivateSourceOrInternal =
         /(ip\s+saddr\s+\{?\s*(10\.|172\.16\.|192\.168\.|127\.))|(iifname\s+"?(docker0|br-|lo|wg))/.test(trimmed);
-      const isBroadIngressBlock =
-        (action === "DROP" || action === "REJECT") &&
-        !isPrivateSourceOrInternal &&
-        !NFT_PORT_RESTRICTION.test(trimmed) &&
-        !NFT_SOURCE_RESTRICTION.test(trimmed) &&
-        !NFT_DESTINATION_RESTRICTION.test(trimmed) &&
-        !NFT_PROTOCOL_RESTRICTION.test(trimmed) &&
-        !NFT_STATE_RESTRICTION.test(trimmed);
+      const isBroadIngressBlock = (action === "DROP" || action === "REJECT") && rule.wide;
 
       rules.push({ line, raw: trimmed, action, isUnconditional, isEstablished, isPrivateSourceOrInternal, isBroadIngressBlock });
     }

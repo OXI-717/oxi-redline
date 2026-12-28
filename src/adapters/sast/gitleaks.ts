@@ -19,7 +19,8 @@ import {
   type GuaranteeLevel,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
-import { coverageRelevantSkips, createIsolatedCopy, type IsolatedWorkspace } from "./isolation";
+import { GitHistoryError, stageGitHistory } from "./git-history";
+import { coverageRelevantSkips, createEmptyWorkspace, createIsolatedCopy, type IsolatedWorkspace } from "./isolation";
 import { SastExecutionError, type CommandRunner, type ExecResult, type SastAdapterResult, type ToolPin } from "./types";
 
 export const GITLEAKS_MIN_VERSION = "8.24.0";
@@ -347,9 +348,9 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
 
   // git mode shells out to `git` through the child PATH: resolve a fixed
   // trusted binary and build the child PATH only from its directory.
-  let trustedPathDirs: readonly string[] | undefined;
+  let trustedGit: string | null = null;
   if (options.mode === "git") {
-    const trustedGit = await findTrustedGitBinary();
+    trustedGit = await findTrustedGitBinary();
     if (trustedGit === null) {
       return gitleaksFailure(
         options,
@@ -359,25 +360,41 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
         capturedAt,
       );
     }
-    trustedPathDirs = [dirname(trustedGit)];
   }
+  const trustedPathDirs = trustedGit === null ? undefined : [dirname(trustedGit)];
 
-  // Isolated copy: without .gitleaksignore/.gitattributes/.gitleaks.toml.
-  // git mode keeps the .git history (wholesale copy, suppression files
-  // stripped); detect mode scans the plain tree. Credential-looking files
-  // (.env, keys) ARE staged — finding secrets in them is the point.
-  let workspace: IsolatedWorkspace;
+  // git mode reads history only: the scan root holds a staged object database
+  // and nothing else. detect mode scans an isolated copy of the tree without
+  // .gitleaksignore/.gitattributes/.gitleaks.toml. Credential-looking files
+  // (.env, keys) and build outputs ARE staged — finding secrets in them is the
+  // point.
+  let workspace: IsolatedWorkspace | null = null;
+  let historyGaps: string[] = [];
   try {
-    workspace = await createIsolatedCopy(options.targetDir, {
-      excludeFiles: GITLEAKS_EXCLUDED_FILES,
-      skipSensitiveFiles: false,
-      ...(options.mode === "git" ? { includeGitDir: true } : {}),
-    });
+    if (trustedGit === null) {
+      workspace = await createIsolatedCopy(options.targetDir, {
+        excludeFiles: GITLEAKS_EXCLUDED_FILES,
+        skipSensitiveFiles: false,
+        excludeBuildOutputs: false,
+      });
+    } else {
+      workspace = await createEmptyWorkspace();
+      const history = await stageGitHistory({ target: options.targetDir, destination: workspace.rootDir, gitBinary: trustedGit });
+      historyGaps = history.gaps;
+    }
   } catch (error) {
+    await workspace?.cleanup();
     return gitleaksFailure(
       options,
       "no_data",
-      `gitleaks scan copy could not be staged: ${error instanceof Error ? error.message : "isolation failed"}`,
+      // Raw filesystem errors from the history walk carry host paths.
+      `gitleaks scan copy could not be staged: ${
+        trustedGit !== null && !(error instanceof GitHistoryError)
+          ? `filesystem error ${(error as NodeJS.ErrnoException).code ?? "while reading the repository"}`
+          : error instanceof Error
+            ? error.message
+            : "isolation failed"
+      }`,
       null,
       capturedAt,
     );
@@ -394,6 +411,7 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
       effectiveConfig,
       trustedPathDirs,
       workspace,
+      historyGaps,
       capturedAt,
       timeoutMs,
     );
@@ -410,6 +428,7 @@ async function runGitleaksWithTrustedPaths(
   effectiveConfig: string,
   trustedPathDirs: readonly string[] | undefined,
   workspace: IsolatedWorkspace,
+  historyGaps: readonly string[],
   capturedAt: string,
   timeoutMs: number,
 ): Promise<SastAdapterResult> {
@@ -551,14 +570,10 @@ async function runGitleaksWithTrustedPaths(
     findings.push(finding);
   }
 
-  // Isolation honesty: source files that were never staged (size cap, file
-  // count cap, symlinks, oversized .git) were never scanned for secrets.
+  // Isolation honesty: source files and history that were never staged (size
+  // cap, file count cap, symlinks, shallow clone) were never scanned.
   const unstagedSources = coverageRelevantSkips(workspace.skippedEntries);
-  const gitDirSkipped = workspace.skippedEntries.some((s) => s.reason === "git directory exceeds isolation byte cap");
-  const coverageProblems: string[] = [];
-  if (gitDirSkipped) {
-    coverageProblems.push("git history could not be staged (repository .git exceeds the isolation byte cap)");
-  }
+  const coverageProblems: string[] = [...historyGaps];
   if (unstagedSources.length > 0) {
     const listed = unstagedSources
       .slice(0, 25)

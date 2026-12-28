@@ -125,211 +125,167 @@ const REGEX_PRECEDER_CHARS = new Set(["=", "(", ",", "[", ":", "!", "&", "|", "?
 const REGEX_PRECEDER_KEYWORDS = new Set([
   "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "case", "do", "else", "yield", "await", "throw",
 ]);
+/** Keywords that minified code glues to a string literal (`from'x'`). */
+const QUOTE_PRECEDER_KEYWORDS = new Set([...REGEX_PRECEDER_KEYWORDS, "as", "default", "extends", "from", "import"]);
 
 /**
  * Replaces comments and string-literal CONTENTS with spaces (quotes are
- * kept) while preserving every offset and newline, so a span found in the
+ * kept). Characters are only ever blanked IN PLACE, so the result has the
+ * same length and the same newlines as the input, and a span found in the
  * scrubbed text maps 1:1 onto the original. Guard detection runs only on
  * scrubbed text: an auth name inside a comment, a route path, or a response
  * body can never satisfy a middleware check.
  *
+ * A quote, backtick, regex or block comment that never closes is not one: the
+ * opening character is kept as ordinary code and scanning resumes right after
+ * it, so the routes that follow stay visible.
+ *
  * Per language:
- * - `ts`: `//` and `/*…*​/` comments, single-line '…'/"…" strings (an
- *   unterminated quote is an apostrophe, not a string), multiline template
- *   literals, and REGEX LITERALS (so `/"/g` cannot open a string and `/\/*$/`
- *   cannot open a comment). `#` is a private-field character, not a comment.
+ * - `ts`: `//` and `/*…*​/` comments, single-line '…'/"…" strings, multiline
+ *   template literals, and REGEX LITERALS (so `/"/g` cannot open a string and
+ *   `/\/*$/` cannot open a comment). `#` is a private-field character, not a
+ *   comment.
  * - `python`: `#` comments, triple-quoted strings, single-line strings; `/`
  *   is always division (no `//` comments — `//` is floor division).
  * - `go`: `//` and `/*…*​/` comments, single-line strings, multiline raw
- *   strings; no regex literals, no `#` comments.
+ *   strings (no escapes); no regex literals, no `#` comments.
  */
 export function scrubStringsAndComments(code: string, lang: ScrubLanguage): string {
-  const out: string[] = [];
+  // One slot per UTF-16 code unit: offsets cannot move.
+  const out = code.split("");
   const n = code.length;
   let i = 0;
-  const blank = (ch: string): string => (ch === "\n" ? "\n" : " ");
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < Math.min(to, n); k += 1) {
+      if (out[k] !== "\n") out[k] = " ";
+    }
+  };
 
-  // last significant (non-space) emitted char and the identifier ending there
+  // Last significant (non-space, non-comment) character and the word ending there.
+  let lastIndex = -1;
   let lastSignificant = "";
   let lastWord = "";
-  const noteSignificant = (ch: string): void => {
-    lastSignificant = ch;
+  let wordIsProperty = false;
+  const noteSignificant = (at: number): void => {
+    const ch = code[at]!;
     if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (lastIndex !== at - 1 || lastWord === "") {
+        lastWord = "";
+        wordIsProperty = lastSignificant === ".";
+      }
       lastWord += ch;
     } else {
       lastWord = "";
     }
+    lastSignificant = ch;
+    lastIndex = at;
+  };
+  const noteLiteral = (at: number): void => {
+    lastSignificant = code[at]!;
+    lastIndex = at;
+    lastWord = "";
   };
 
-  const blankRestOfLine = (): void => {
-    while (i < n && code[i] !== "\n") {
-      out.push(" ");
-      i += 1;
-    }
-  };
-
-  const blankBlockComment = (): void => {
-    out.push(" ", " ");
-    i += 2;
-    while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
-      out.push(blank(code[i]!));
-      i += 1;
-    }
-    if (i < n) {
-      out.push(" ", " ");
-      i += 2;
-    }
-  };
-
-  /** Single-line string; aborts at a newline (apostrophe, not a string). */
-  const blankSingleLineString = (quote: string): void => {
-    const startOutLen = out.length;
-    out.push(quote);
-    i += 1;
-    while (i < n) {
-      const ch = code[i]!;
-      if (ch === "\\" && i + 1 < n) {
-        out.push(" ", " ");
-        i += 2;
+  /** Offset of the closing delimiter, or -1 when the literal never closes. */
+  const findClose = (from: number, delim: string, escapes: boolean, multiline: boolean): number => {
+    for (let k = from; k < n; k += 1) {
+      const ch = code[k]!;
+      if (escapes && ch === "\\") {
+        k += code[k + 1] === "\r" && code[k + 2] === "\n" ? 2 : 1;
         continue;
       }
-      if (ch === quote) {
-        out.push(quote);
-        i += 1;
-        return;
-      }
-      if (ch === "\n") {
-        // Unterminated: this quote was an apostrophe — emit it as a plain
-        // character and let the following text be scanned normally.
-        out.length = startOutLen;
-        out.push(quote);
-        noteSignificant(quote);
-        return;
-      }
-      out.push(blank(ch));
-      i += 1;
+      if (!multiline && ch === "\n") return -1;
+      if (code.startsWith(delim, k)) return k;
     }
+    return -1;
   };
 
-  /** Multiline string (template literal / raw string / python triple quote). */
-  const blankMultilineString = (quote: string, triple: boolean): void => {
-    const delim = triple ? quote.repeat(3) : quote;
-    for (const ch of delim) {
-      out.push(ch);
-    }
-    i += delim.length;
-    while (i < n) {
-      if (code.startsWith(delim, i)) {
-        for (const ch of delim) {
-          out.push(ch);
-        }
-        i += delim.length;
-        return;
-      }
-      const ch = code[i]!;
-      if (ch === "\\" && i + 1 < n && !triple) {
-        out.push(" ", " ");
-        i += 2;
-        continue;
-      }
-      out.push(blank(ch));
-      i += 1;
-    }
-  };
-
-  /** Regex literal (ts only): blank the body, keep the delimiters. */
-  const blankRegexLiteral = (): void => {
-    out.push("/");
-    i += 1;
+  /** Offset of the closing `/` of a regex literal starting at `start`, or -1. */
+  const findRegexClose = (start: number): number => {
     let inClass = false;
-    while (i < n) {
-      const ch = code[i]!;
-      if (ch === "\\" && i + 1 < n) {
-        out.push(" ", " ");
-        i += 2;
-        continue;
-      }
-      if (ch === "\n") {
-        // Not a regex after all: emit what we have and continue scanning.
-        return;
-      }
-      if (ch === "[" && !inClass) {
-        inClass = true;
-        out.push(ch);
-        i += 1;
-        continue;
-      }
-      if (ch === "]" && inClass) {
-        inClass = false;
-        out.push(ch);
-        i += 1;
-        continue;
-      }
-      if (ch === "/" && !inClass) {
-        out.push(ch);
-        i += 1;
-        // flags
-        while (i < n && /[a-z]/.test(code[i]!)) {
-          out.push(code[i]!);
-          i += 1;
-        }
-        return;
-      }
-      out.push(blank(ch));
-      i += 1;
+    for (let k = start + 1; k < n; k += 1) {
+      const ch = code[k]!;
+      if (ch === "\n") return -1;
+      if (ch === "\\") {
+        if (code[k + 1] === "\n") return -1;
+        k += 1;
+      } else if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) return k;
     }
+    return -1;
   };
 
   const isRegexStart = (): boolean => {
     if (lastSignificant === "") return true;
-    if (REGEX_PRECEDER_CHARS.has(lastSignificant)) return true;
-    if (REGEX_PRECEDER_KEYWORDS.has(lastWord)) return true;
-    return false;
+    if (REGEX_PRECEDER_KEYWORDS.has(lastWord) && !wordIsProperty) return true;
+    if (!REGEX_PRECEDER_CHARS.has(lastSignificant)) return false;
+    // JSX: `</p>` and `{…} />` are markup, not regex literals.
+    if (lastSignificant === "<" && lastIndex === i - 1) return false;
+    if (lastSignificant === "}" && code[i + 1] === ">") return false;
+    // `total! / 2` and `i++ / 2` are divisions.
+    const before = code[lastIndex - 1] ?? "";
+    if (lastSignificant === "!" && /[\w$)\]]/.test(before)) return false;
+    if ((lastSignificant === "+" || lastSignificant === "-") && before === lastSignificant) return false;
+    return true;
   };
+
+  /** A letter-quote-letter in JSX text (`Don't`) is an apostrophe. */
+  const isApostrophe = (): boolean =>
+    lang === "ts" &&
+    code[i] === "'" &&
+    /[A-Za-z]/.test(code[i - 1] ?? "") &&
+    /[A-Za-z]/.test(code[i + 1] ?? "") &&
+    !QUOTE_PRECEDER_KEYWORDS.has(lastWord);
 
   while (i < n) {
     const ch = code[i]!;
     const next = i + 1 < n ? code[i + 1]! : "";
+    // A slash after a backslash belongs to a regex the heuristic did not see.
+    const commentSlash = lang !== "python" && ch === "/" && code[i - 1] !== "\\";
 
-    if (lang !== "python" && ch === "/" && next === "/") {
-      out.push(" ", " ");
-      i += 2;
-      blankRestOfLine();
+    if ((commentSlash && next === "/") || (lang === "python" && ch === "#")) {
+      const end = code.indexOf("\n", i);
+      blank(i, end === -1 ? n : end);
+      i = end === -1 ? n : end;
       continue;
     }
-    if (lang !== "python" && ch === "/" && next === "*") {
-      blankBlockComment();
-      continue;
-    }
-    if (lang === "python" && ch === "#") {
-      blankRestOfLine();
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (lang === "python" && code.startsWith(ch.repeat(3), i)) {
-        blankMultilineString(ch, true);
-        lastSignificant = '"';
-        lastWord = "";
-      } else {
-        blankSingleLineString(ch);
+    if (commentSlash && next === "*") {
+      const close = code.indexOf("*/", i + 2);
+      if (close !== -1) {
+        blank(i, close + 2);
+        i = close + 2;
+        continue;
       }
-      continue;
     }
-    if (ch === "`") {
-      blankMultilineString(ch, false);
-      lastSignificant = "`";
-      lastWord = "";
+    if ((ch === '"' || ch === "'" || ch === "`") && !isApostrophe()) {
+      const triple = lang === "python" && code.startsWith(ch.repeat(3), i);
+      const delim = triple ? ch.repeat(3) : ch;
+      const multiline = triple || ch === "`";
+      const escapes = !(lang === "go" && ch === "`");
+      const close = findClose(i + delim.length, delim, escapes, multiline);
+      if (close !== -1) {
+        blank(i + delim.length, close);
+        i = close + delim.length;
+        noteLiteral(i - 1);
+        continue;
+      }
+      noteSignificant(i);
+      i += delim.length;
       continue;
     }
     if (lang === "ts" && ch === "/" && isRegexStart()) {
-      blankRegexLiteral();
-      lastSignificant = "/";
-      lastWord = "";
-      continue;
+      const close = findRegexClose(i);
+      if (close !== -1) {
+        blank(i + 1, close);
+        i = close + 1;
+        while (i < n && /[a-z]/.test(code[i]!)) i += 1;
+        noteLiteral(close);
+        continue;
+      }
     }
 
-    out.push(ch);
-    noteSignificant(ch);
+    if (!/\s/.test(ch)) noteSignificant(i);
     i += 1;
   }
   return out.join("");
@@ -460,6 +416,12 @@ interface FileExtraction {
   unparsedRouteConstructs: number;
 }
 
+/** Express mounts match whole path segments: `/admin` never covers `/administrators`. */
+function isUnderMount(routePath: string, mount: string): boolean {
+  const base = mount.replace(/\/+$/, "");
+  return routePath === base || routePath.startsWith(`${base}/`);
+}
+
 /** Shared state for per-receiver, prefix-scoped `.use()` guards. */
 class GuardRegistry {
   private readonly guards = new Map<string, ReceiverGuard[]>();
@@ -477,7 +439,7 @@ class GuardRegistry {
   guardFor(receiver: string, routePath: string, routeOffset: number): string | null {
     for (const guard of this.guards.get(receiver) ?? []) {
       if (guard.offset >= routeOffset) continue;
-      if (guard.prefixes === null || guard.prefixes.some((p) => routePath.startsWith(p))) return guard.name;
+      if (guard.prefixes === null || guard.prefixes.some((p) => isUnderMount(routePath, p))) return guard.name;
     }
     return null;
   }
@@ -516,11 +478,13 @@ function makeEntry(
 }
 
 const TS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
-const TS_ROUTE_RE = /\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\(/g;
-const TS_USE_RE = /\b([A-Za-z_$][\w$]*)\.use\s*\(/g;
-const TS_CHAIN_VERB_RE = /^\s*\.\s*(get|post|put|patch|delete|all|head|options)\s*\(/;
+const TS_ROUTE_RE = /\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
+const TS_USE_RE = /\b([A-Za-z_$][\w$]*)\s*\.\s*use\s*\(/g;
+/** Sticky: the next `.member(` of a `route()` chain. */
+const TS_CHAIN_MEMBER_RE = /\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/y;
 /** NestJS route/controller/guard decorators. */
-const TS_DECORATOR_RE = /@([A-Za-z_$][\w$]*)\s*(\()?/g;
+const TS_DECORATOR_RE = /@([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(\()?/g;
+const TS_CLASS_RE = /(?<![.\w$])class(?=\s+[A-Za-z_$]|\s*\{)/g;
 const NESTJS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
 const TS_HINT_RE =
   /\.\s*(?:get|post|put|patch|delete|all|route|handle|head|use)\s*\(\s*["'`]\//;
@@ -617,27 +581,45 @@ function extractTsJsRoutes(
       }
       candidates += 1;
 
-      // Find the chained verb after the closing parenthesis.
-      const after = scrubbed.slice(region.end + 1, region.end + 201);
-      const chainMatch = TS_CHAIN_VERB_RE.exec(after);
-      let method = "ANY";
-      let middlewareArgs: string[] = [];
-      if (chainMatch !== null) {
-        method = chainMatch[1]!.toUpperCase();
-        const chainOpen = region.end + chainMatch.index + chainMatch[0].length - 1;
+      // Walk the whole chain: every verb is its own entry point.
+      const mountOffset = routeMatch.index;
+      let pos = region.end + 1;
+      let chainGuard: string | null = null;
+      let members = 0;
+      for (;;) {
+        TS_CHAIN_MEMBER_RE.lastIndex = pos;
+        const member = TS_CHAIN_MEMBER_RE.exec(scrubbed);
+        if (member === null) break;
+        members += 1;
+        const name = member[1]!;
+        const chainOpen = TS_CHAIN_MEMBER_RE.lastIndex - 1;
         const chainRegion = collectArgRegion(scrubbed, chainOpen);
-        if (chainRegion !== null) {
-          const chainArgs = splitTopLevelArgs(scrubbed.slice(chainRegion.start, chainRegion.end));
-          middlewareArgs = chainArgs.slice(0, -1);
+        if (chainRegion === null) {
+          unparsed += 1;
+          break;
         }
+        const verbOffset = pos + member[0].lastIndexOf(name);
+        pos = chainRegion.end + 1;
+        if (!TS_ROUTE_VERBS.has(name)) {
+          unparsed += 1;
+          continue;
+        }
+        const chainArgs = splitTopLevelArgs(scrubbed.slice(chainRegion.start, chainRegion.end));
+        const argGuards = chainArgs.map((arg) => isAuthMiddlewareArg(arg, guards));
+        if (name === "all") {
+          // `.all(guard)` runs for every verb declared after it.
+          chainGuard ??= argGuards.find((g) => g !== null) ?? null;
+          if (argGuards.every((g) => g !== null)) continue;
+        }
+        const inline = name === "all" ? argGuards : argGuards.slice(0, -1);
+        const authGuardName =
+          inline.find((g) => g !== null) ?? chainGuard ?? registry.guardFor(receiver, routePath, mountOffset);
+        entries.push(makeEntry(file, original, verbOffset, "express-like", name.toUpperCase(), routePath, authGuardName, threatModel));
       }
-      let inlineGuard: string | null = null;
-      for (const mw of middlewareArgs) {
-        inlineGuard = isAuthMiddlewareArg(mw, guards);
-        if (inlineGuard !== null) break;
+      if (members === 0) {
+        const authGuardName = registry.guardFor(receiver, routePath, mountOffset);
+        entries.push(makeEntry(file, original, mountOffset, "express-like", "ANY", routePath, authGuardName, threatModel));
       }
-      const authGuardName = inlineGuard ?? registry.guardFor(receiver, routePath, routeMatch.index);
-      entries.push(makeEntry(file, original, routeMatch.index, "express-like", method, routePath, authGuardName, threatModel));
       continue;
     }
 
@@ -699,6 +681,121 @@ interface ExtractionDelta {
   candidates: number;
 }
 
+interface Decorator {
+  name: string;
+  lower: string;
+  region: { start: number; end: number } | null;
+  offset: number;
+  end: number;
+}
+
+interface ClassBody {
+  start: number;
+  end: number;
+  /** Decorators stacked on the class declaration itself. */
+  decorators: Decorator[];
+}
+
+/** Every decorator, grouped into stacks that only whitespace (or comments) separate. */
+function decoratorStacks(scrubbed: string): Decorator[][] {
+  const stacks: Decorator[][] = [];
+  let previousEnd = -1;
+  TS_DECORATOR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TS_DECORATOR_RE.exec(scrubbed)) !== null) {
+    if (match.index < previousEnd) continue; // nested inside the previous arguments
+    const name = match[1]!;
+    const region = match[2] === "(" ? collectArgRegion(scrubbed, match.index + match[0].length - 1, 65_536) : null;
+    const end = region !== null ? region.end + 1 : match.index + 1 + name.length;
+    const decorator: Decorator = { name, lower: name.toLowerCase(), region, offset: match.index, end };
+    const current = stacks[stacks.length - 1];
+    if (current !== undefined && scrubbed.slice(previousEnd, match.index).trim() === "") current.push(decorator);
+    else stacks.push([decorator]);
+    previousEnd = end;
+  }
+  return stacks;
+}
+
+/** Body range of every class declaration, found by brace matching on scrubbed code. */
+function classBodies(scrubbed: string, stacks: readonly Decorator[][]): ClassBody[] {
+  const classes: ClassBody[] = [];
+  TS_CLASS_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TS_CLASS_RE.exec(scrubbed)) !== null) {
+    // The body is the first `{` outside generics and call arguments.
+    let nesting = 0;
+    let open = -1;
+    for (let k = match.index; k < scrubbed.length; k += 1) {
+      const ch = scrubbed[k]!;
+      if (ch === "<" || ch === "(" || ch === "[") nesting += 1;
+      else if ((ch === ">" && scrubbed[k - 1] !== "=") || ch === ")" || ch === "]") nesting -= 1;
+      else if (ch === "{" && nesting <= 0) {
+        open = k;
+        break;
+      }
+    }
+    if (open === -1) continue;
+    let depth = 0;
+    let end = scrubbed.length;
+    for (let k = open; k < scrubbed.length; k += 1) {
+      if (scrubbed[k] === "{") depth += 1;
+      else if (scrubbed[k] === "}" && --depth === 0) {
+        end = k;
+        break;
+      }
+    }
+    const classOffset = match.index;
+    const own = stacks.find((stack) => {
+      const last = stack[stack.length - 1]!;
+      return (
+        last.end <= classOffset &&
+        /^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?$/.test(scrubbed.slice(last.end, classOffset))
+      );
+    });
+    classes.push({ start: open, end, decorators: own ?? [] });
+  }
+  return classes;
+}
+
+/**
+ * The literal path(s) of a `@Controller(...)` argument: a string, an array of
+ * strings, or `{ path: ... }`. Null when the prefix cannot be known statically.
+ */
+function controllerPrefixes(decorator: Decorator, original: string, scrubbed: string): string[] | null {
+  if (decorator.region === null) return [""];
+  let { start } = decorator.region;
+  let text = scrubbed.slice(start, decorator.region.end);
+  start += text.length - text.trimStart().length;
+  text = text.trim();
+  if (text.length === 0) return [""];
+  if (text.startsWith("{")) {
+    const key = /\bpath\s*:\s*/.exec(text);
+    if (key === null) return /\.\.\./.test(text) ? null : [""];
+    start += key.index + key[0].length;
+    text = text.slice(key.index + key[0].length);
+    const value = splitTopLevelArgs(text.replace(/\}\s*$/, ""))[0] ?? "";
+    text = value;
+  }
+  if (text.startsWith("[") && text.endsWith("]")) {
+    const mount = extractMountPaths(text, start, original);
+    return mount === null || mount.prefixes.length === 0 ? null : mount.prefixes;
+  }
+  const literal = stringLiteralSpan(text, start);
+  return literal === null ? null : [original.slice(literal.start, literal.end)];
+}
+
+function useGuardsName(stack: readonly Decorator[], scrubbed: string, guards: ReadonlySet<string>): string | null {
+  for (const decorator of stack) {
+    if (decorator.lower !== "useguards" || decorator.region === null) continue;
+    for (const arg of splitTopLevelArgs(scrubbed.slice(decorator.region.start, decorator.region.end))) {
+      const callMatch = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:\(|$)/.exec(arg);
+      const base = (callMatch ? callMatch[1]! : arg).split(".").pop() ?? "";
+      if (guards.has(base) || NESTJS_GUARD_PATTERN.test(base)) return base;
+    }
+  }
+  return null;
+}
+
 function extractNestJsRoutes(
   file: AuditSourceFile,
   original: string,
@@ -708,77 +805,48 @@ function extractNestJsRoutes(
   entries: EntryPointRecord[],
   count: (delta: ExtractionDelta) => void,
 ): void {
-  // Collect decorator occurrences with their argument regions.
-  const decorators: { name: string; lower: string; region: { start: number; end: number } | null; offset: number }[] = [];
-  TS_DECORATOR_RE.lastIndex = 0;
-  let decMatch: RegExpExecArray | null;
-  while ((decMatch = TS_DECORATOR_RE.exec(scrubbed)) !== null) {
-    const name = decMatch[1]!;
-    const hasParen = decMatch[2] === "(";
-    let region: { start: number; end: number } | null = null;
-    if (hasParen) {
-      region = collectArgRegion(scrubbed, decMatch.index + decMatch[0].length - 1, 2048);
-    }
-    decorators.push({ name, lower: name.toLowerCase(), region, offset: decMatch.index });
-  }
-  if (decorators.length === 0) return;
-
-  // Latest @Controller literal prefix before each decorator.
-  let controllerPrefix: string | null = null;
+  const stacks = decoratorStacks(scrubbed);
+  if (stacks.length === 0) return;
+  const classes = classBodies(scrubbed, stacks);
+  const prefixes = new Map<ClassBody, string[]>();
   let unparsed = 0;
   let candidates = 0;
 
-  for (const dec of decorators) {
-    if (dec.lower === "controller") {
+  for (const cls of classes) {
+    const controller = cls.decorators.find((d) => d.lower === "controller");
+    const found = controller === undefined ? [""] : controllerPrefixes(controller, original, scrubbed);
+    if (found === null) unparsed += 1;
+    prefixes.set(cls, found ?? [""]);
+  }
+
+  for (const stack of stacks) {
+    for (const dec of stack) {
+      if (!NESTJS_ROUTE_VERBS.has(dec.lower)) continue;
+      candidates += 1;
       const regionText = dec.region ? scrubbed.slice(dec.region.start, dec.region.end) : "";
       const trimmed = regionText.trim();
-      const leading = regionText.length - trimmed.length;
+      const leading = regionText.length - regionText.trimStart().length;
       const span = trimmed.length > 0 ? stringLiteralSpan(trimmed, dec.region!.start + leading) : null;
-      controllerPrefix = span !== null ? original.slice(span.start, span.end).replace(/^\/+|\/+$/g, "") : "";
-      continue;
-    }
-    if (!NESTJS_ROUTE_VERBS.has(dec.lower)) continue;
-
-    candidates += 1;
-    let routePath: string;
-    const regionText = dec.region ? scrubbed.slice(dec.region.start, dec.region.end) : "";
-    const trimmed = regionText.trim();
-    const leading = regionText.length - trimmed.length;
-    const span = trimmed.length > 0 ? stringLiteralSpan(trimmed, dec.region!.start + leading) : null;
-    if (trimmed.length > 0 && span === null) {
-      // Dynamic path argument: recognized route we cannot evaluate.
-      unparsed += 1;
-      continue;
-    }
-    const literal = span !== null ? sanitizeBeforeHash(original.slice(span.start, span.end)) : "";
-    if (controllerPrefix !== null && controllerPrefix.length > 0) {
-      routePath = literal.startsWith("/") ? literal : `/${controllerPrefix}${literal.length > 0 ? `/${literal}` : ""}`;
-    } else {
-      routePath = literal.startsWith("/") ? literal : literal.length > 0 ? `/${literal}` : "/";
-    }
-    if (routePath.length === 0) routePath = "/";
-
-    // Auth: @UseGuards(...) anywhere in the adjacent decorator stack (the
-    // decorators between the previous non-decorator code and the next one).
-    let authGuardName: string | null = null;
-    for (const other of decorators) {
-      if (other === dec || other.lower !== "useguards" || other.region === null) continue;
-      if (Math.abs(other.offset - dec.offset) > 400) continue;
-      const guardArgs = splitTopLevelArgs(scrubbed.slice(other.region.start, other.region.end));
-      for (const ga of guardArgs) {
-        const cleaned = ga.trim();
-        const callMatch = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:\(|$)/.exec(cleaned);
-        const base = (callMatch ? callMatch[1]! : cleaned).split(".").pop() ?? "";
-        if (guards.has(base) || NESTJS_GUARD_PATTERN.test(base)) {
-          authGuardName = base;
-          break;
-        }
+      if (trimmed.length > 0 && span === null) {
+        // Dynamic path argument: recognized route we cannot evaluate.
+        unparsed += 1;
+        continue;
       }
-      if (authGuardName !== null) break;
-    }
+      const literal = span !== null ? original.slice(span.start, span.end) : "";
 
-    const method = dec.lower === "all" ? "ALL" : dec.name.toUpperCase();
-    entries.push(makeEntry(file, original, dec.offset, "express-like", method, routePath, authGuardName, threatModel));
+      // Only this method's own stack and its class's stack can guard it.
+      const cls = classes.filter((c) => c.start < dec.offset && dec.offset < c.end).pop();
+      const authGuardName =
+        useGuardsName(stack, scrubbed, guards) ?? (cls ? useGuardsName(cls.decorators, scrubbed, guards) : null);
+      const method = dec.lower === "all" ? "ALL" : dec.name.toUpperCase();
+
+      for (const prefix of (cls && prefixes.get(cls)) ?? [""]) {
+        // A leading slash on the method path does not drop the controller prefix.
+        const joined = [prefix, literal].map((p) => p.replace(/^\/+|\/+$/g, "")).filter((p) => p.length > 0);
+        const routePath = sanitizeBeforeHash(`/${joined.join("/")}`);
+        entries.push(makeEntry(file, original, dec.offset, "express-like", method, routePath, authGuardName, threatModel));
+      }
+    }
   }
 
   count({ unparsed, candidates });
@@ -824,7 +892,16 @@ function extractPythonRoutes(
 ): FileExtraction {
   const original = file.content;
   const scrubbed = scrubStringsAndComments(original, "python");
-  const lines = scrubbed.split(/\r?\n/);
+  // Offsets come from the raw lines, so CRLF files do not drift.
+  const rawLines = scrubbed.split("\n");
+  const lineStarts: number[] = [0];
+  for (const raw of rawLines) lineStarts.push(lineStarts[lineStarts.length - 1]! + raw.length + 1);
+  const lines = rawLines.map((l) => l.replace(/\r$/, ""));
+  const nextCodeLine = (from: number): number => {
+    let k = from;
+    while (k < lines.length && lines[k]!.trim() === "") k += 1;
+    return k;
+  };
   const originalLines = original.split(/\r?\n/);
   const entries: EntryPointRecord[] = [];
   let unparsed = 0;
@@ -855,21 +932,20 @@ function extractPythonRoutes(
       const expr = m[2]!;
       const hasParen = m[3] === "(";
       let argsRegion: { start: number; end: number } | null = null;
+      let endLine = cursor;
       if (hasParen) {
         // absolute offset of the "(" in the scrubbed text
-        const lineStartOffset = lines.slice(0, cursor).reduce((acc, l) => acc + l.length + 1, 0);
-        const openOffset = lineStartOffset + m[0]!.indexOf("(");
-        const region = collectArgRegion(scrubbed, openOffset, 4096);
-        if (region === null) {
-          argsRegion = null;
-        } else {
-          argsRegion = region;
-          consumed = Math.max(consumed, lineOfOffset(scrubbed, region.end) - 1);
+        argsRegion = collectArgRegion(scrubbed, lineStarts[cursor]! + m[0]!.indexOf("("), 65_536);
+        if (argsRegion !== null) {
+          endLine = lineOfOffset(scrubbed, argsRegion.end) - 1;
+        } else if (PY_ROUTE_VERBS.has((expr.split(".").pop() ?? "").toLowerCase())) {
+          unparsed += 1;
         }
       }
       decoratorStack.push({ expr, argsRegion, lineIdx: cursor, bare: !hasParen });
-      consumed = Math.max(consumed, cursor);
-      const next = cursor + 1;
+      consumed = endLine;
+      // The next decorator follows the closing parenthesis, not the opening line.
+      const next = nextCodeLine(endLine + 1);
       if (next < lines.length && /^\s*@/.test(lines[next]!)) {
         cursor = next;
         continue;
@@ -878,13 +954,8 @@ function extractPythonRoutes(
     }
 
     // The def line follows the decorator stack.
-    let defLineIdx = -1;
-    for (let probe = consumed + 1; probe < Math.min(lines.length, consumed + 3); probe += 1) {
-      if (/^\s*(?:async\s+)?def\s/.test(lines[probe]!)) {
-        defLineIdx = probe;
-        break;
-      }
-    }
+    const following = nextCodeLine(consumed + 1);
+    const defLineIdx = /^\s*(?:async\s+)?def\s/.test(lines[following] ?? "") ? following : -1;
 
     // find the route decorator among the stack
     let routeDec: (typeof decoratorStack)[number] | null = null;

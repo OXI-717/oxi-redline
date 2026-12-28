@@ -36,7 +36,7 @@ export interface ComposeParseResult {
   services: ComposeService[];
   /**
    * YAML constructs the deterministic line-based parser cannot evaluate
-   * (anchor/alias references, merge keys). Coverage must report `no_data`
+   * (alias references, merge keys, unrecognized service lines). Coverage must report `no_data`
    * instead of claiming a full pass while these are present.
    */
   unsupportedConstructs: string[];
@@ -195,29 +195,66 @@ function applyLongPortField(port: LongPortAccumulator, key: string, rawVal: stri
   }
 }
 
-/** Parses a flow-mapping list item like `{target: 5432, published: 5432}`. */
-function parseFlowMapping(item: string): Map<string, string> | null {
-  const trimmed = item.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
-  const inner = trimmed.slice(1, -1);
-  const map = new Map<string, string>();
+/** Drops a leading YAML anchor: `&name value` means `value`. */
+function stripAnchor(value: string): string {
+  return value.trim().replace(/^&[^\s,[\]{}]+(?:\s+|$)/, "");
+}
+
+/**
+ * Splits the body of a flow collection at its top-level commas, respecting
+ * quotes and nesting. `end` is the offset of the bracket that closes the
+ * enclosing collection, or -1 when `text` holds only its body.
+ */
+function scanFlow(text: string): { items: string[]; end: number; balanced: boolean } {
+  const items: string[] = [];
   let depth = 0;
+  let quote = "";
   let current = "";
-  const chunks: string[] = [];
-  for (const ch of inner) {
-    if (ch === "[" || ch === "{") depth += 1;
-    else if (ch === "]" || ch === "}") depth -= 1;
-    if (ch === "," && depth === 0) {
-      chunks.push(current);
+  let end = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote !== "") {
+      if (ch === "\\" && quote === '"') {
+        current += ch + (text[i + 1] ?? "");
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === "]" || ch === "}") {
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      items.push(current.trim());
       current = "";
       continue;
     }
     current += ch;
   }
-  if (current.trim().length > 0) chunks.push(current);
-  for (const chunk of chunks) {
-    const kv = /^([A-Za-z0-9_]+)\s*:\s*(.+)$/.exec(chunk.trim());
-    if (kv) map.set(kv[1]!, kv[2]!.trim());
+  items.push(current.trim());
+  return { items: items.filter((item) => item.length > 0), end, balanced: depth === 0 && quote === "" };
+}
+
+/**
+ * Parses a flow mapping like `{target: 5432, published: 5432}`. Null when any
+ * part of it is not a plain `key: value` pair (merge keys included).
+ */
+function parseFlowMapping(item: string): Map<string, string> | null {
+  const trimmed = item.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const scan = scanFlow(trimmed.slice(1, -1));
+  if (!scan.balanced || scan.end !== -1) return null;
+  const map = new Map<string, string>();
+  for (const chunk of scan.items) {
+    const kv = /^("[^"]*"|'[^']*'|[A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(chunk);
+    if (!kv) return null;
+    map.set(unquote(kv[1]!), stripAnchor(kv[2]!));
   }
   return map;
 }
@@ -231,6 +268,8 @@ export function parseDockerCompose(content: string): ComposeParseResult {
   let servicesIndent = -1;
   let currentService: ComposeService | null = null;
   let serviceIndent = -1;
+  /** Indent of the current service's own properties. */
+  let propertyIndent = -1;
   let activeListKey: "ports" | "volumes" | null = null;
   let activeListIndent = -1;
   let currentLongPort: LongPortAccumulator | null = null;
@@ -259,16 +298,60 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
   };
 
-  /** Parses the items of a flow array body (`"a:1", "b:2"`). */
+  const pushLongPort = (flow: Map<string, string>, lineNum: number): void => {
+    const accumulator: LongPortAccumulator = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
+    for (const [key, value] of flow) applyLongPortField(accumulator, key, value);
+    currentLongPort = accumulator;
+    flushLongPort();
+  };
+
+  /** Parses the items of a flow array body (`"a:1", {target: 2}`). */
   const parseFlowArrayItems = (inner: string, lineNum: number, key: "ports" | "volumes"): void => {
     if (!currentService) return;
-    for (const entry of inner.split(",")) {
-      const item = unquote(entry.trim());
-      if (item.length === 0) continue;
-      if (key === "ports") {
-        currentService.ports.push(parsePortShortSyntax(item, lineNum));
+    const scan = scanFlow(inner);
+    if (!scan.balanced) unsupportedConstructs.push(`unreadable ${key} list at line ${lineNum}`);
+    for (const raw of scan.items) {
+      const entry = stripAnchor(raw);
+      if (entry.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+      } else if (entry.startsWith("{")) {
+        const flow = parseFlowMapping(entry);
+        if (flow === null) unsupportedConstructs.push(`unreadable ${key} entry at line ${lineNum}`);
+        else if (key === "ports") pushLongPort(flow, lineNum);
+        else currentService.longVolumes.push({ source: unquote(flow.get("source") ?? "") || null, target: unquote(flow.get("target") ?? "") || null, line: lineNum });
       } else {
-        currentService.volumes.push({ raw: item, line: lineNum });
+        const item = unquote(entry);
+        if (item.length === 0) continue;
+        if (key === "ports") currentService.ports.push(parsePortShortSyntax(item, lineNum));
+        else currentService.volumes.push({ raw: item, line: lineNum });
+      }
+    }
+  };
+
+  /** A whole service written as a flow mapping. */
+  const applyFlowService = (service: ComposeService, text: string, lineNum: number): void => {
+    const flow = parseFlowMapping(text);
+    if (flow === null) {
+      unsupportedConstructs.push(`unreadable flow mapping of service ${service.name} at line ${lineNum}`);
+      return;
+    }
+    for (const [key, value] of flow) {
+      if (!["image", "privileged", "network_mode", "ports", "volumes"].includes(key)) continue;
+      const val = unquote(value);
+      if (value.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+      } else if (key === "image") {
+        service.image = val;
+      } else if (key === "privileged") {
+        service.privileged = val.toLowerCase() === "true";
+        service.privilegedLine = lineNum;
+      } else if (key === "network_mode") {
+        service.networkMode = val;
+        service.networkModeLine = lineNum;
+      } else if (value.startsWith("[") && value.endsWith("]")) {
+        parseFlowArrayItems(value.slice(1, -1), lineNum, key as "ports" | "volumes");
+      } else {
+        unsupportedConstructs.push(`unreadable ${key} value at line ${lineNum}`);
       }
     }
   };
@@ -285,9 +368,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     // Multiline inline array continuation.
     if (flowArray.key !== null) {
       flowArray.buffer += flowArray.buffer.length > 0 ? ` ${trimmed}` : trimmed;
-      const closeIdx = flowArray.buffer.indexOf("]");
+      const closeIdx = scanFlow(flowArray.buffer.slice(1)).end;
       if (closeIdx !== -1) {
-        const inner = flowArray.buffer.slice(1, closeIdx);
+        const inner = flowArray.buffer.slice(1, closeIdx + 1);
         parseFlowArrayItems(inner, lineNum, flowArray.key);
         flowArray = { key: null, buffer: "" };
       }
@@ -302,7 +385,8 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       continue;
     }
 
-    if (indent <= servicesIndent && !trimmed.startsWith("-")) {
+    // A YAML document marker ends the services map like any top-level key.
+    if (indent <= servicesIndent && (!trimmed.startsWith("-") || trimmed.startsWith("---"))) {
       flushLongPort();
       flushLongVolume();
       inServices = false;
@@ -311,65 +395,42 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       continue;
     }
 
-    if (serviceIndent === -1 || indent === serviceIndent) {
-      // Service name line forms: `db:`, `db: &anchor`, `db: # comment`,
-      // `db: {flow mapping}`, and `db: *alias` (unsupported: an alias can
-      // expand to anything, including published ports).
-      const svcFlowMatch = /^([A-Za-z0-9._-]+)\s*:\s*(\{.*\})\s*$/.exec(trimmed);
-      const svcAliasMatch = /^([A-Za-z0-9._-]+)\s*:\s*(\*[A-Za-z0-9_-]+)\s*$/.exec(trimmed);
-      const svcMatch = /^([A-Za-z0-9._-]+)\s*:\s*(?:&[A-Za-z0-9_-]+\s*)?(?:#.*)?$/.exec(trimmed);
-      if (indent > servicesIndent && (svcFlowMatch || svcAliasMatch || svcMatch)) {
-        flushLongPort();
-        flushLongVolume();
-        serviceIndent = indent;
-        activeListKey = null;
-        if (svcAliasMatch) {
-          unsupportedConstructs.push(`service alias reference ${svcAliasMatch[2]!} at line ${lineNum}`);
-          currentService = null;
-          continue;
-        }
-        const name = (svcFlowMatch ?? svcMatch)![1]!;
-        currentService = {
-          name,
-          line: lineNum,
-          image: null,
-          privileged: false,
-          privilegedLine: null,
-          networkMode: null,
-          networkModeLine: null,
-          ports: [],
-          volumes: [],
-          longVolumes: [],
-        };
-        services.push(currentService);
-        if (svcFlowMatch) {
-          // Whole service as a flow mapping: db: {image: postgres, ports: ["5432:5432"]}
-          const flow = parseFlowMapping(svcFlowMatch[2]!);
-          if (flow !== null) {
-            for (const [key, value] of flow) {
-              const val = unquote(value);
-              if (key === "image") currentService.image = val;
-              else if (key === "privileged") {
-                currentService.privileged = val.toLowerCase() === "true";
-                currentService.privilegedLine = lineNum;
-              } else if (key === "network_mode") {
-                currentService.networkMode = val;
-                currentService.networkModeLine = lineNum;
-              } else if (key === "ports") {
-                const inner = val.startsWith("[") && val.endsWith("]") ? val.slice(1, -1) : val;
-                parseFlowArrayItems(inner, lineNum, "ports");
-              } else if (key === "volumes") {
-                const inner = val.startsWith("[") && val.endsWith("]") ? val.slice(1, -1) : val;
-                parseFlowArrayItems(inner, lineNum, "volumes");
-              }
-            }
-          }
-        }
+    if (serviceIndent === -1 || indent <= serviceIndent) {
+      // Every line at this level must be a service we can read: `db:`,
+      // `db: &anchor`, `db: &anchor {flow mapping}`. Anything else (an alias,
+      // a tag, a scalar, a multiline flow mapping) may publish ports unseen.
+      flushLongPort();
+      flushLongVolume();
+      activeListKey = null;
+      currentService = null;
+      if (serviceIndent === -1) serviceIndent = indent;
+      const svcMatch = indent === serviceIndent ? /^("[^"]*"|'[^']*'|[A-Za-z0-9._-]+)\s*:(?:\s+(.*))?$/.exec(trimmed) : null;
+      const value = stripAnchor(svcMatch?.[2] ?? "");
+      if (svcMatch === null || (value !== "" && !(value.startsWith("{") && value.endsWith("}")))) {
+        const what = value.startsWith("*") ? `service alias reference ${value}` : "unrecognized service line";
+        unsupportedConstructs.push(`${what} at line ${lineNum}`);
         continue;
       }
+      currentService = {
+        name: unquote(svcMatch[1]!),
+        line: lineNum,
+        image: null,
+        privileged: false,
+        privilegedLine: null,
+        networkMode: null,
+        networkModeLine: null,
+        ports: [],
+        volumes: [],
+        longVolumes: [],
+      };
+      services.push(currentService);
+      propertyIndent = -1;
+      if (value !== "") applyFlowService(currentService, value, lineNum);
+      continue;
     }
 
     if (!currentService) continue;
+    if (propertyIndent === -1) propertyIndent = indent;
 
     // Property directly under service
     if (indent > serviceIndent && activeListKey !== null && indent <= activeListIndent && !trimmed.startsWith("-")) {
@@ -382,16 +443,15 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       if (trimmed.startsWith("-")) {
         flushLongPort();
         // Strip a leading YAML anchor on the list item: `- &p "5432:5432"`.
-        const item = trimmed.slice(1).trim().replace(/^&[A-Za-z0-9_-]+\s+/, "");
+        const item = stripAnchor(trimmed.slice(1));
         if (item.startsWith("*")) {
           unsupportedConstructs.push(`ports alias reference at line ${lineNum}`);
           continue;
         }
-        const flow = parseFlowMapping(item);
-        if (flow !== null) {
-          const accumulator: LongPortAccumulator = { hostIp: null, hostPort: null, containerPort: null, containerPortRange: null, line: lineNum };
-          for (const [key, value] of flow) applyLongPortField(accumulator, key, value);
-          currentLongPort = accumulator;
+        if (item.startsWith("{")) {
+          const flow = parseFlowMapping(item);
+          if (flow === null) unsupportedConstructs.push(`unreadable ports entry at line ${lineNum}`);
+          else pushLongPort(flow, lineNum);
           continue;
         }
         const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(item);
@@ -415,15 +475,13 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
 
     if (activeListKey === "volumes" && indent >= activeListIndent && trimmed.startsWith("-")) {
-      const item = trimmed.slice(1).trim().replace(/^&[A-Za-z0-9_-]+\s+/, "");
+      const item = stripAnchor(trimmed.slice(1));
       if (item.startsWith("*")) {
         unsupportedConstructs.push(`volumes alias reference at line ${lineNum}`);
         continue;
       }
-      const flow = parseFlowMapping(item);
-      if (flow !== null) {
-        const vol = { source: flow.get("source") ?? null, target: flow.get("target") ?? null, line: lineNum };
-        currentService.longVolumes.push(vol);
+      if (item.startsWith("{")) {
+        parseFlowArrayItems(item, lineNum, "volumes");
         continue;
       }
       const kvMatch = /^([a-z_]+)\s*:\s*(.+)$/.exec(item);
@@ -451,14 +509,24 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       }
     }
 
-    const propMatch = /^([a-zA-Z0-9_-]+|<<)\s*:\s*(.*)$/.exec(trimmed);
+    // A service body or list written as an alias or flow collection on its own line.
+    if ((indent === propertyIndent && /^[{*?]/.test(trimmed)) || (activeListKey !== null && /^[[*]/.test(trimmed))) {
+      unsupportedConstructs.push(`unrecognized service content at line ${lineNum}`);
+      continue;
+    }
+
+    const propMatch = /^("[^"]*"|'[^']*'|[a-zA-Z0-9_-]+|<<)\s*:\s*(.*)$/.exec(trimmed);
     if (propMatch) {
-      const key = propMatch[1]!;
+      const key = unquote(propMatch[1]!);
       if (key === "<<") {
         unsupportedConstructs.push(`YAML merge key at line ${lineNum}`);
         continue;
       }
-      const val = unquote(propMatch[2]!);
+      const val = unquote(stripAnchor(propMatch[2]!));
+      if (["image", "privileged", "network_mode"].includes(key) && val.startsWith("*")) {
+        unsupportedConstructs.push(`${key} alias reference at line ${lineNum}`);
+        continue;
+      }
       if (key === "ports") {
         flushLongPort();
         flushLongVolume();
@@ -476,6 +544,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
           activeListKey = null;
         } else if (val.startsWith("[") && !val.endsWith("]")) {
           flowArray = { key: "ports", buffer: val };
+        } else if (val !== "" && indent === propertyIndent) {
+          unsupportedConstructs.push(`unreadable ports value at line ${lineNum}`);
+          activeListKey = null;
         }
       } else if (key === "volumes") {
         flushLongPort();
@@ -492,6 +563,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
           activeListKey = null;
         } else if (val.startsWith("[") && !val.endsWith("]")) {
           flowArray = { key: "volumes", buffer: val };
+        } else if (val !== "" && indent === propertyIndent) {
+          unsupportedConstructs.push(`unreadable volumes value at line ${lineNum}`);
+          activeListKey = null;
         }
       } else if (key === "image") {
         currentService.image = val;
@@ -509,6 +583,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
 
   flushLongPort();
   flushLongVolume();
+  if (flowArray.key !== null) unsupportedConstructs.push(`unterminated ${flowArray.key} list`);
   return { services, unsupportedConstructs };
 }
 

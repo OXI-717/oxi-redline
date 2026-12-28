@@ -23,6 +23,7 @@ import {
   runCodeAudit,
   validateSarif210,
 } from "./index";
+import { scrubStringsAndComments } from "./entry-points";
 
 const execFileAsyncShim = promisify(execFile);
 const hasPython3 = (() => {
@@ -905,5 +906,164 @@ print("GUARD-OK")
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Track C1 R3 review regressions (route analysis).
+// ---------------------------------------------------------------------------
+
+const HEALTH_ROUTE = 'app.get("/healthz", h);\n';
+const ADMIN_DELETE = 'app.delete("/admin/users/:id", h);\n';
+
+function routeList(r: { entryPoints: { method: string; routePath: string; authGuardName: string | null }[] }): string[] {
+  return r.entryPoints.map((e) => `${e.method} ${e.routePath}${e.authGuardName === null ? "" : ` [${e.authGuardName}]`}`);
+}
+
+describe("Track C1 R3-3: a multiline decorator does not swallow the route below it (Python)", () => {
+  // Lines are joined at run time: `\n@app.x` in one literal reads as an e-mail to the hygiene check.
+  const py = (...lines: string[]): string => `${lines.join("\n")}\n`;
+  const limiter = ["@limiter.limit(", '    "5/minute"', ")"];
+  const route = ['@app.delete("/admin/users/{id}")', "def drop(id):", "    return 1"];
+  const cases: [string, string][] = [
+    ["multiline limiter", py(...limiter, ...route)],
+    ["blank and comment lines", py('@limiter.limit("5/minute")', "", "# why", ...route)],
+    ["CRLF line endings", py("import x", "import y", "", ...limiter, ...route).replace(/\n/g, "\r\n")],
+  ];
+
+  it.each(cases)("%s", async (_label, content) => {
+    const report = await auditOne("a.py", content);
+    expect(routeList(report)).toEqual(["DELETE /admin/users/{id}"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+});
+
+describe("Track C1 R3-4: language scrubbing never shifts offsets (R2-6)", () => {
+  const cases: [string, string, string][] = [
+    ["regex after '= ' with a double quote", "a.ts", 'const re = /"/g;\n'],
+    ["regex after '= ' with an apostrophe", "a.ts", "const re = /'/g;\n"],
+    ["regex after 'return '", "a.ts", 'function q(s) { return /"/.test(s); }\n'],
+    ["regex with slash-star after '= '", "a.ts", "const re = /\\/*$/;\n"],
+    ["regex as a second argument", "a.ts", 'const p = s.split(x, /"/);\n'],
+    ["regex after ')'", "a.ts", 'if (ok) /\\/*$/.test(s);\n'],
+    ["non-null assertion then division", "a.ts", 'const half = total! / 2; const s = "a/b";\n'],
+    ["JSX text apostrophe", "a.tsx", "const x = <p>Don't</p>;\n"],
+    ["JSX apostrophe and self-closing tag", "a.tsx", "const x = <A b={c} />; const y = <p>Don't</p>;\n"],
+    ["unterminated block comment", "a.ts", "const x = 1; /*\n"],
+    ["unterminated template literal", "a.ts", "const x = `oops;\n"],
+    ["line continuation inside a string", "a.ts", 'const x = "a\\\nb";\n'],
+    ["Go raw string ending in a backslash", "a.go", 'var sep = `\\`\n'],
+  ];
+
+  it.each(cases)("%s", async (_label, path, prefix) => {
+    const route = path.endsWith(".go") ? 'r.DELETE("/admin/users/:id", h)\n' : ADMIN_DELETE;
+    const content = prefix + route;
+    const report = await auditOne(path, content);
+    expect(report.entryPoints.map((e) => e.routePath)).toEqual(["/admin/users/:id"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("keeps the length and every newline for arbitrary input in all languages", () => {
+    const alphabet = ["\"", "'", "`", "/", "\\", "*", "\n", "\r", " ", "#", "a", "(", ")", "<", ">", "=", "!", "}", "$", "{"];
+    let seed = 7;
+    const next = (): number => (seed = (seed * 48_271) % 2_147_483_647);
+    for (let round = 0; round < 4000; round += 1) {
+      const code = Array.from({ length: next() % 40 }, () => alphabet[next() % alphabet.length]).join("");
+      for (const lang of ["ts", "python", "go"] as const) {
+        const scrubbed = scrubStringsAndComments(code, lang);
+        expect(scrubbed.length, JSON.stringify([lang, code])).toBe(code.length);
+        for (let i = 0; i < code.length; i += 1) {
+          if ((code[i] === "\n") !== (scrubbed[i] === "\n")) {
+            expect.fail(`newline moved: ${JSON.stringify([lang, code, scrubbed])}`);
+          }
+        }
+      }
+    }
+  });
+});
+
+describe("Track C1 R3-5: every verb of a route() chain is analyzed", () => {
+  it("keeps DELETE after GET", async () => {
+    const report = await auditOne("a.ts", 'router.route("/items/:id").get(show).delete(del);\n');
+    expect(routeList(report)).toEqual(["GET /items/:id", "DELETE /items/:id"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("recognizes a guard per verb, including a Prettier-formatted chain", async () => {
+    const report = await auditOne(
+      "a.ts",
+      'router\n  .route("/admin/users/:id")\n  .get(requireAuth, show)\n  .delete(del);\n',
+    );
+    expect(routeList(report)).toEqual(["GET /admin/users/:id [requireAuth]", "DELETE /admin/users/:id"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("treats .all(guard) as middleware for the verbs after it", async () => {
+    const report = await auditOne("a.ts", 'router.route("/admin/users/:id").all(requireAuth).delete(del);\n');
+    expect(routeList(report)).toEqual(["DELETE /admin/users/:id [requireAuth]"]);
+  });
+
+  it("does not report pass for a chain member it cannot evaluate", async () => {
+    const report = await auditOne("a.ts", 'router.route("/items").get(show).purge(del);\n');
+    expect(report.coverage.some((c) => c.status === "not_supported")).toBe(true);
+  });
+});
+
+describe("Track C1 R3-6: a NestJS guard covers only its own method or class", () => {
+  it("a neighbor method's @UseGuards protects nothing else", async () => {
+    const report = await auditOne(
+      "a.ts",
+      '@Controller("admin")\nexport class A {\n  @Delete(":id")\n  drop() {}\n\n  @UseGuards(AuthGuard)\n  @Get("me")\n  me() {}\n}\n',
+    );
+    expect(routeList(report)).toEqual(["DELETE /admin/:id", "GET /admin/me [AuthGuard]"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("a class-level guard covers its own class only, in any decorator order", async () => {
+    const report = await auditOne(
+      "a.ts",
+      '@UseGuards(AuthGuard)\n@Controller("admin")\nexport class A {\n  @Delete(":id")\n  @HttpCode(204)\n  drop(@Param("id") id: string) {}\n}\n\n@Controller("billing")\nexport class B {\n  @Delete(":id")\n  drop() {}\n}\n',
+    );
+    expect(routeList(report)).toEqual(["DELETE /admin/:id [AuthGuard]", "DELETE /billing/:id"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("a guard written below the route decorator of the same method counts", async () => {
+    const report = await auditOne(
+      "a.ts",
+      '@Controller("admin")\nexport class A {\n  @Delete(":id")\n  // audit\n  @UseGuards(AuthGuard)\n  drop() {}\n}\n',
+    );
+    expect(routeList(report)).toEqual(["DELETE /admin/:id [AuthGuard]"]);
+  });
+});
+
+describe("Track C1 R3-7: a leading slash keeps the NestJS controller prefix", () => {
+  const nest = (controller: string, route: string) =>
+    `@Controller(${controller})\nexport class A {\n  @Get(${route})\n  stats() {}\n}\n`;
+
+  it("joins the prefix and the method path", async () => {
+    const report = await auditOne("a.ts", nest('"/admin/"', '"/stats"'));
+    expect(routeList(report)).toEqual(["GET /admin/stats"]);
+    expect(unguardedFindings(report)).toBe(1);
+  });
+
+  it("reads the object form of @Controller", async () => {
+    const report = await auditOne("a.ts", nest('{ path: "admin", version: "1" }', '"stats"'));
+    expect(routeList(report)).toEqual(["GET /admin/stats"]);
+  });
+
+  it("does not report pass when the prefix is dynamic", async () => {
+    const report = await auditOne("a.ts", nest("PREFIX", '"stats"'));
+    expect(report.coverage.some((c) => c.status === "not_supported")).toBe(true);
+  });
+});
+
+describe("Track C1 R3: a use() mount prefix matches whole path segments", () => {
+  it("/admin does not guard /administrators", async () => {
+    const report = await auditOne(
+      "a.ts",
+      HEALTH_ROUTE + 'app.use("/admin/", requireAuth);\napp.delete("/administrators/:id", h);\napp.delete("/admin/:id", h);\n',
+    );
+    expect(routeList(report)).toEqual(["GET /healthz", "DELETE /administrators/:id", "DELETE /admin/:id [requireAuth]"]);
   });
 });

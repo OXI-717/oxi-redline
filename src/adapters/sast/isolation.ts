@@ -1,4 +1,4 @@
-import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 
@@ -22,14 +22,12 @@ export interface IsolationOptions {
   /** Skip host-credential-looking files like `.env` (default true; secret scanners pass false). */
   skipSensitiveFiles?: boolean;
   /**
-   * Copy the top-level `.git` directory wholesale (git history is required by
-   * gitleaks `git` mode). The copy still drops repo-controlled scanner
-   * suppression files (`.gitleaksignore`, `.gitattributes`, `.gitleaks.toml`,
-   * `.git/info/attributes`).
+   * Leave out package caches and top-level build outputs (default true). Secret
+   * scanners pass false: a token in `dist/` or `.venv/` is still a leaked
+   * token. Version-control internals and `node_modules` (which gitleaks'
+   * default allowlist ignores anyway) stay out either way.
    */
-  includeGitDir?: boolean;
-  /** Maximum total bytes of the `.git` directory when `includeGitDir` is set (default 2 GiB). */
-  maxGitDirBytes?: number;
+  excludeBuildOutputs?: boolean;
 }
 
 /**
@@ -43,10 +41,11 @@ const ANY_DEPTH_EXCLUDED_DIRS = new Set([".git", ".hg", ".svn", "node_modules", 
  * ordinary source directories and must be staged and scanned.
  */
 const TOP_LEVEL_ONLY_EXCLUDED_DIRS = new Set(["target", "dist"]);
+/** Always excluded, even from secret scans. */
+const ALWAYS_EXCLUDED_DIRS = new Set([".git", ".hg", ".svn", "node_modules"]);
+/** Staged last in a secret scan, so they cannot use up the caps before first-party files. */
+const BULK_DIRS = new Set([".venv", "target"]);
 const SENSITIVE_FILE_PATTERN = /^(\.env(\..*)?|.+\.(pem|key|p12|pfx|jks)|id_rsa|id_ed25519)$/i;
-
-/** Default byte cap for copying the .git directory in git-history scans. */
-const DEFAULT_MAX_GIT_DIR_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
  * Skip reasons that mean a source file existed in the target but was NOT
@@ -67,23 +66,19 @@ export function coverageRelevantSkips(skippedEntries: readonly { path: string; r
   return skippedEntries.filter((entry) => COVERAGE_RELEVANT_SKIP_REASONS.has(entry.reason));
 }
 
-/** Total size in bytes of a directory tree (symlinks not followed). */
-async function directorySize(startDir: string): Promise<number> {
-  let total = 0;
-  const stack = [startDir];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(path);
-      } else if (entry.isFile()) {
-        total += (await stat(path)).size;
-      }
-    }
-  }
-  return total;
+/** An empty, private scan root with no `.git` above it. */
+export async function createEmptyWorkspace(): Promise<IsolatedWorkspace> {
+  const outerTemp = await mkdtemp(join(tmpdir(), "redline-isolated-"));
+  const rootDir = join(outerTemp, "workspace");
+  await mkdir(rootDir, { mode: 0o700 });
+  return {
+    rootDir,
+    copiedFiles: [],
+    skippedEntries: [],
+    async cleanup(): Promise<void> {
+      await rm(outerTemp, { recursive: true, force: true });
+    },
+  };
 }
 
 /**
@@ -96,7 +91,12 @@ export async function createIsolatedCopy(
   options: IsolationOptions = {},
 ): Promise<IsolatedWorkspace> {
   const canonicalSource = await realpath(resolve(sourceDir));
-  const anyDepthExcluded = new Set([...ANY_DEPTH_EXCLUDED_DIRS, ...(options.excludeDirs ?? [])]);
+  const excludeBuildOutputs = options.excludeBuildOutputs ?? true;
+  const anyDepthExcluded = new Set([
+    ...(excludeBuildOutputs ? ANY_DEPTH_EXCLUDED_DIRS : ALWAYS_EXCLUDED_DIRS),
+    ...(options.excludeDirs ?? []),
+  ]);
+  const deferred: { source: string; dest: string }[] = [];
   const excludedFiles = new Set(options.excludeFiles ?? []);
   const maxFileBytes = options.maxFileBytes ?? 10 * 1024 * 1024;
   const maxFiles = options.maxFiles ?? 20_000;
@@ -109,33 +109,6 @@ export async function createIsolatedCopy(
 
   const copiedFiles: string[] = [];
   const skippedEntries: { path: string; reason: string }[] = [];
-
-  // git-history scans need the repository object database; copy it wholesale
-  // (repo-controlled suppression files are dropped by the copy filter) after
-  // a size sanity check.
-  if (options.includeGitDir) {
-    const sourceGitDir = join(canonicalSource, ".git");
-    try {
-      const gitStat = await lstat(sourceGitDir);
-      if (gitStat.isDirectory()) {
-        const maxGitBytes = options.maxGitDirBytes ?? DEFAULT_MAX_GIT_DIR_BYTES;
-        if ((await directorySize(sourceGitDir)) > maxGitBytes) {
-          skippedEntries.push({ path: ".git", reason: "git directory exceeds isolation byte cap" });
-        } else {
-          await cp(sourceGitDir, join(rootDir, ".git"), {
-            recursive: true,
-            verbatimSymlinks: false,
-            filter: (src) => {
-              const rel = relative(sourceGitDir, src);
-              return rel !== "info" && rel !== join("info", "attributes");
-            },
-          });
-        }
-      }
-    } catch {
-      // no .git directory: history scans will report honestly downstream
-    }
-  }
 
   async function walk(currentSource: string, currentDest: string): Promise<void> {
     const entries = await readdir(currentSource, { withFileTypes: true });
@@ -152,7 +125,7 @@ export async function createIsolatedCopy(
       }
       // `target/` and `dist/` are build-output conventions ONLY at the top
       // level: nested directories with those names are ordinary source trees.
-      if (isTopLevel && TOP_LEVEL_ONLY_EXCLUDED_DIRS.has(entry.name)) {
+      if (excludeBuildOutputs && isTopLevel && TOP_LEVEL_ONLY_EXCLUDED_DIRS.has(entry.name)) {
         skippedEntries.push({ path: relPath, reason: "excluded directory" });
         continue;
       }
@@ -176,7 +149,8 @@ export async function createIsolatedCopy(
       if (info.isDirectory()) {
         const destSub = join(currentDest, entry.name);
         await mkdir(destSub, { mode: 0o700 });
-        await walk(srcPath, destSub);
+        if (!excludeBuildOutputs && BULK_DIRS.has(entry.name)) deferred.push({ source: srcPath, dest: destSub });
+        else await walk(srcPath, destSub);
         continue;
       }
 
@@ -208,6 +182,8 @@ export async function createIsolatedCopy(
 
   try {
     await walk(canonicalSource, rootDir);
+    // The queue can grow while it is drained.
+    for (const bulk of deferred) await walk(bulk.source, bulk.dest);
     // Stage OUR OWN empty .semgrepignore at the isolated root so opengrep uses
     // no target-controlled ignore rules at all (fail-closed: scan everything
     // that was staged).

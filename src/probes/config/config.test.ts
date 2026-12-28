@@ -387,3 +387,114 @@ describe("Track C1 regression: DOCKER-USER broad ingress block (N14)", () => {
     expect(result.findings).toHaveLength(1);
   });
 });
+
+describe("Track C1 R3-9: only explicitly allowed conditions keep a DROP broad", () => {
+  const audit = (rule: string) =>
+    auditDockerUserRules("firewall/docker-user.rules", `-N DOCKER-USER\n-A DOCKER-USER ${rule}\n-A DOCKER-USER -j RETURN\n`, BASE_OPTS);
+
+  it.each([
+    "-m state --state INVALID -j DROP",
+    "-m set --match-set blocklist src -j DROP",
+    "-m mark --mark 0x1 -j DROP",
+    "-m geoip --src-cc ZZ -j DROP",
+    "-i eth0 -m limit --limit 5/min -j DROP",
+    "-i eth0 -o docker0 -j DROP",
+    "! -i eth0 -j DROP",
+    "-m string --string x --algo bm -j DROP",
+  ])("iptables %s is not broad", (rule) => {
+    expect(audit(rule).coverage[0]!.status).toBe("fail");
+  });
+
+  it.each([
+    "-j DROP",
+    "-i eth0 -j DROP",
+    "--in-interface eth+ -j REJECT --reject-with icmp-port-unreachable",
+    '-i eth0 -m comment --comment "default -s deny" -j DROP',
+  ])("iptables %s is broad", (rule) => {
+    expect(audit(rule).coverage[0]!.status).toBe("pass");
+  });
+
+  const auditNft = (rule: string) =>
+    auditDockerUserRules("firewall/docker-user.nft", `chain DOCKER-USER {\n  ${rule}\n  return\n}\n`, BASE_OPTS);
+
+  it.each([
+    "meta mark 0x1 drop",
+    "ip saddr @blocklist drop",
+    "iif eth0 limit rate 5/second drop",
+    'iifname != "eth0" drop',
+    'log prefix "drop: " accept',
+    'iifname "eth0" counter comment "drop"',
+  ])("nftables %s is not broad", (rule) => {
+    expect(auditNft(rule).coverage[0]!.status).toBe("fail");
+  });
+
+  it("a commented unconditional RETURN still ends the chain before the DROP", () => {
+    const result = auditDockerUserRules(
+      "firewall/docker-user.rules",
+      '-N DOCKER-USER\n-A DOCKER-USER -m comment --comment "x" -j RETURN\n-A DOCKER-USER -i eth0 -j DROP\n',
+      BASE_OPTS,
+    );
+    expect(result.coverage[0]!.status).toBe("fail");
+  });
+
+  it.each([
+    "drop",
+    'iifname "eth0" counter packets 0 bytes 0 drop',
+    'iifname != "docker0" log prefix "deny " drop comment "default"',
+    "iif eth0 reject with icmp type port-unreachable",
+  ])("nftables %s is broad", (rule) => {
+    expect(auditNft(rule).coverage[0]!.status).toBe("pass");
+  });
+});
+
+describe("Track C1 R3-10: an unrecognized compose service line never yields pass", () => {
+  const audit = (yaml: string) => auditDockerCompose("docker-compose.yml", yaml, BASE_OPTS);
+  const WEB = "services:\n  web:\n    image: nginx\n";
+
+  it.each([
+    ["anchor before a flow mapping", '  db: &d {image: postgres, ports: ["5432:5432"]}\n'],
+    ["quoted service name", '  "db": {image: postgres, ports: ["5432:5432"]}\n'],
+    ["anchored inline ports", '  db:\n    ports: &p ["5432:5432"]\n'],
+    ["quoted keys in a flow mapping", '  db: {"image": "postgres", "ports": ["5432:5432"]}\n'],
+  ])("%s is parsed and flagged", (_label, service) => {
+    const result = audit(WEB + service);
+    expect(result.findings.map((f) => f.attack_class)).toEqual(["config/docker-port-ufw-bypass"]);
+    expect(result.coverage[0]!.status).toBe("fail");
+  });
+
+  it.each([
+    ["multiline flow mapping", '  db: {\n      image: postgres,\n      ports: ["5432:5432"]\n    }\n'],
+    ["tagged service", "  db: !reset {}\n"],
+    ["scalar service", "  db: something\n"],
+    ["explicit key", "  ? db\n  : {image: postgres}\n"],
+    ["merge key inside a flow mapping", "  db: {<<: *base}\n"],
+    ["unterminated list", '  db:\n    ports: [\n      "5432:5432"\n'],
+    ["tagged ports", '  db:\n    ports: !override ["5432:5432"]\n'],
+  ])("%s yields no_data", (_label, service) => {
+    expect(audit(WEB + service).coverage[0]!.status).toBe("no_data");
+  });
+
+  it("block scalars, nested maps and document markers stay readable", () => {
+    const yaml =
+      '---\nservices:\n  web:\n    image: nginx\n    command: >\n      {{ template }}\n      * glob\n    environment:\n      ports: 8080\n    ports:\n      - "8080:80"\n---\n';
+    expect(audit(yaml).coverage[0]!.status).toBe("pass");
+  });
+
+  it.each(['    ports:\n      ["5432:5432"]\n', "    ports:\n      *published\n", '    {ports: ["5432:5432"]}\n'])(
+    "a service body written as %j yields no_data",
+    (body) => {
+      expect(audit(`services:\n  db:\n${body}`).coverage[0]!.status).toBe("no_data");
+    },
+  );
+
+  it("an unrecognized first service line yields no_data", () => {
+    expect(audit('services:\n  ? db\n  : {ports: ["5432:5432"]}\n').coverage[0]!.status).toBe("no_data");
+  });
+
+  it("long-syntax items of a flow array keep their host_ip", () => {
+    const loopback = audit(WEB + '  db:\n    ports: [{host_ip: "127.0.0.1", target: 5432, published: 5432}]\n');
+    expect(loopback.coverage[0]!.status).toBe("pass");
+    const open = audit(WEB + "  db:\n    ports: [{published: 5432, target: 5432}]\n");
+    expect(open.coverage[0]!.status).toBe("fail");
+  });
+});

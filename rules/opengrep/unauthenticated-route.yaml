@@ -58,12 +58,154 @@ rules:
       - metavariable-regex:
           metavariable: $PATH
           regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export)([/\"'].*)?$"
-      # Only an explicitly named auth DEPENDENCY ASSIGNMENT exempts the route:
-      # the regex requires the `dependencies=[...]` context so a comment in
-      # the function body mentioning "Depends(require_auth)" cannot suppress
-      # the finding, and a generic dependency like Depends(get_db) never
-      # matches the auth name list.
-      - pattern-not-regex: "dependencies\\s*=\\s*\\[[^\\]\\n]*Depends\\s*\\(\\s*(?:require_auth|require_admin|get_current_user|verify_jwt|verify_token|check_auth|ensure_auth|auth_guard|require_role)\\s*\\)"
+      # Only an auth DEPENDENCY written as code exempts the route, in the route
+      # decorator or in the signature. Comments, docstrings and body calls are
+      # not code in these positions, and a generic Depends(get_db) is not auth.
+      # One group of four per accepted name.
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(require_auth), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(require_auth), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(require_auth), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(require_auth, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(require_admin), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(require_admin), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(require_admin), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(require_admin, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(get_current_user), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(get_current_user), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(get_current_user), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(get_current_user, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(verify_jwt), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(verify_jwt), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(verify_jwt), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(verify_jwt, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(verify_token), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(verify_token), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(verify_token), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(verify_token, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(check_auth), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(check_auth), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(check_auth), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(check_auth, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(ensure_auth), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(ensure_auth), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(ensure_auth), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(ensure_auth, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(auth_guard), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(auth_guard), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(auth_guard), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(auth_guard, ...), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ..., dependencies=[..., Depends(require_role), ...], ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Depends(require_role), ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER: Annotated[$TYPE, ..., Depends(require_role), ...], ...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(..., $USER=Security(require_role, ...), ...):
+              ...
       - pattern-not: |
           @login_required
           @$APP.$METHOD($PATH, ...)

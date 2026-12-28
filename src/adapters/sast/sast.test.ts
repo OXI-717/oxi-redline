@@ -36,6 +36,41 @@ afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
+/** Runs git for throwaway repositories, isolated from the host's git configuration. */
+function git(cwd: string, ...args: string[]): void {
+  execFileSync("git", ["-C", cwd, "-c", "protocol.file.allow=always", ...args], {
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      // Bypasses a host git wrapper for this throwaway repository.
+      GH_NO_AUTOSWITCH: "1",
+      GIT_AUTHOR_NAME: "probe",
+      GIT_AUTHOR_EMAIL: "probe@example.invalid",
+      GIT_COMMITTER_NAME: "probe",
+      GIT_COMMITTER_EMAIL: "probe@example.invalid",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      HOME: tempDir,
+    },
+    stdio: "ignore",
+  });
+}
+
+function commitFile(repo: string, path: string, content: string): void {
+  mkdirSync(join(repo, path, ".."), { recursive: true });
+  writeFileSync(join(repo, path), content);
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "c");
+}
+
+/** A repository with one commit, holding `content` in `path`. */
+function initRepo(name: string, path = "src/c.ts", content = "export const a = 1;\n"): string {
+  const repo = join(tempDir, name);
+  mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  commitFile(repo, path, content);
+  return repo;
+}
+
 function writeExecutableScript(dir: string, name: string, body: string): { path: string; sha256: string } {
   // The child env is a closed allowlist without PATH, so the shebang must pin
   // the exact interpreter binary instead of relying on `env` resolving `node`
@@ -295,7 +330,7 @@ describe("Gitleaks adapter", () => {
     const result = await runGitleaksAdapter({
       runId: RUN_ID,
       asset: "repo.example.invalid",
-      targetDir: tempDir,
+      targetDir: initRepo("sanitize"),
       mode: "git",
       logOpts: "origin/main..HEAD",
       pin,
@@ -575,7 +610,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     }));
 
     const result = await runGitleaksAdapter({
-      runId: RUN_ID, asset: "repo.example.invalid", targetDir: tempDir, mode: "git",
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: initRepo("n1-empty"), mode: "git",
       pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner,
     });
     expect(result.coverage[0]!.status).toBe("no_data");
@@ -590,7 +625,7 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     });
 
     await runGitleaksAdapter({
-      runId: RUN_ID, asset: "repo.example.invalid", targetDir: tempDir, mode: "git",
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: initRepo("n1-path"), mode: "git",
       pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner,
     });
 
@@ -703,6 +738,173 @@ describe("Track C1 regression: SAST adapter honesty (N1–N6, C5)", () => {
     } finally {
       await isolated2.cleanup();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Track C1 R3 review regressions (gitleaks coverage).
+// ---------------------------------------------------------------------------
+
+/**
+ * Stands in for `gitleaks git`: reads the history of the staged copy with a
+ * real git and reports a leak when the marker is in it.
+ */
+function historyRunner(marker: string, scans: ExecRequest[] = []): CommandRunner {
+  return okVersionRunner("8.30.1", (req) => {
+    scans.push(req);
+    const log = execFileSync("/usr/bin/git", ["-C", req.cwd, "log", "-p", "--full-history", "--all"], {
+      env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      encoding: "utf8",
+    });
+    const leak = { RuleID: "github-pat", Description: "PAT", File: "src/c.ts", StartLine: 1, EndLine: 1, Match: "REDACTED", Secret: "REDACTED" };
+    const found = log.includes(marker);
+    return {
+      exitCode: found ? 1 : 0, signal: null, stdout: found ? JSON.stringify([leak]) : "[]", stderr: "",
+      timedOut: false, durationMs: 5,
+    };
+  });
+}
+
+describe("Track C1 R3-1: gitleaks git mode scans the real history", () => {
+  const MARKER = "history-marker-0f3a";
+  const scan = (targetDir: string, scans: ExecRequest[] = []) =>
+    runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir, mode: "git",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT, runner: historyRunner(MARKER, scans),
+    });
+
+  /** A repository whose marker exists only in history, not in any checked-out file. */
+  function repoWithHistory(name: string): string {
+    const repo = initRepo(name, "pkg/c.ts", `export const t = "${MARKER}";\n`);
+    commitFile(repo, "pkg/c.ts", "export const t = null;\n");
+    return repo;
+  }
+
+  async function expectFound(targetDir: string): Promise<void> {
+    const result = await scan(targetDir);
+    expect(result.coverage[0]!.reason).toContain("found 1 credential leak");
+    expect(result.coverage[0]!.status).toBe("fail");
+  }
+
+  async function expectNoData(targetDir: string, reason: RegExp): Promise<void> {
+    const result = await scan(targetDir);
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toMatch(reason);
+  }
+
+  it("main checkout", async () => {
+    await expectFound(repoWithHistory("main-checkout"));
+  });
+
+  it("linked worktree, including commits only its detached HEAD reaches", async () => {
+    const repo = initRepo("wt-main");
+    const worktree = join(tempDir, "wt-linked");
+    git(repo, "worktree", "add", "-q", "--detach", worktree);
+    commitFile(worktree, "src/only-here.ts", `export const t = "${MARKER}";\n`);
+    await expectFound(worktree);
+  });
+
+  it("subdirectory of a repository", async () => {
+    await expectFound(join(repoWithHistory("sub-repo"), "pkg"));
+  });
+
+  it("submodule checkout", async () => {
+    const library = repoWithHistory("library");
+    const parent = initRepo("superproject");
+    git(parent, "submodule", "add", "-q", library, "vendor/library");
+    await expectFound(join(parent, "vendor", "library"));
+  });
+
+  it("a directory outside any repository is no_data", async () => {
+    const plain = join(tempDir, "plain");
+    mkdirSync(plain);
+    writeFileSync(join(plain, "a.ts"), "export const a = 1;\n");
+    await expectNoData(plain, /not a git repository/);
+  });
+
+  it("a repository without commits is no_data", async () => {
+    const repo = join(tempDir, "empty");
+    mkdirSync(repo);
+    git(repo, "init", "-q");
+    await expectNoData(repo, /no commit/);
+  });
+
+  it("an untracked directory inside a repository is no_data", async () => {
+    const repo = initRepo("untracked-parent");
+    mkdirSync(join(repo, "scratch"));
+    writeFileSync(join(repo, "scratch", "a.ts"), "export const a = 1;\n");
+    await expectNoData(join(repo, "scratch"), /no commit/);
+  });
+
+  it("a shallow clone is no_data: older history is missing", async () => {
+    const origin = repoWithHistory("shallow-origin");
+    const clone = join(tempDir, "shallow-clone");
+    git(tempDir, "clone", "-q", "--depth", "1", `file://${origin}`, clone);
+    await expectNoData(clone, /shallow/);
+  });
+
+  it("a .git file pointing at another repository is refused", async () => {
+    const foreign = repoWithHistory("foreign");
+    const hostile = join(tempDir, "hostile");
+    mkdirSync(hostile);
+    writeFileSync(join(hostile, ".git"), `gitdir: ${join(foreign, ".git")}\n`);
+    const scans: ExecRequest[] = [];
+    const result = await scan(hostile, scans);
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.findings).toHaveLength(0);
+    expect(scans).toHaveLength(0);
+  });
+
+  it("a dangling .git file is no_data and leaks no host path", async () => {
+    const hostile = join(tempDir, "dangling");
+    mkdirSync(hostile);
+    writeFileSync(join(hostile, ".git"), `gitdir: ${join(tempDir, "nowhere")}\n`);
+    const result = await scan(hostile);
+    expect(result.coverage[0]!.status).toBe("no_data");
+    expect(result.coverage[0]!.reason).toContain("ENOENT");
+    expect(result.coverage[0]!.reason).not.toContain(tempDir);
+  });
+
+  it("never copies the repository's own git config or hooks", async () => {
+    const repo = repoWithHistory("hostile-config");
+    git(repo, "config", "diff.external", "/bin/false");
+    mkdirSync(join(repo, ".git", "hooks"), { recursive: true });
+    writeFileSync(join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\n");
+    let stagedConfig = "";
+    let hooksStaged = true;
+    await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: repo, mode: "git",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT,
+      runner: okVersionRunner("8.30.1", (req) => {
+        stagedConfig = readFileSync(join(req.cwd, ".git", "config"), "utf8");
+        hooksStaged = existsSync(join(req.cwd, ".git", "hooks"));
+        return { exitCode: 0, signal: null, stdout: "[]", stderr: "", timedOut: false, durationMs: 1 };
+      }),
+    });
+    expect(stagedConfig).toContain("repositoryformatversion");
+    expect(stagedConfig).not.toContain("external");
+    expect(hooksStaged).toBe(false);
+  });
+});
+
+describe("Track C1 R3-2: gitleaks detect stages build outputs and environments", () => {
+  it("scans top-level dist/, target/, .venv/ and __pycache__/", async () => {
+    const repo = join(tempDir, "r3-dist");
+    const paths = ["dist/bundle.js", "target/out.txt", ".venv/pyvenv.cfg", "__pycache__/a.pyc"];
+    for (const path of paths) {
+      mkdirSync(join(repo, path, ".."), { recursive: true });
+      writeFileSync(join(repo, path), "const k = 1;\n");
+    }
+    let staged: boolean[] = [];
+    await runGitleaksAdapter({
+      runId: RUN_ID, asset: "repo.example.invalid", targetDir: repo, mode: "detect",
+      pin: TRACK_C1_GL_PIN, capturedAt: CAPTURED_AT,
+      runner: okVersionRunner("8.30.1", (req) => {
+        staged = paths.map((path) => existsSync(join(req.cwd, path)));
+        return { exitCode: 0, signal: null, stdout: "[]", stderr: "", timedOut: false, durationMs: 1 };
+      }),
+    });
+    expect(staged).toEqual([true, true, true, true]);
   });
 });
 
@@ -854,6 +1056,33 @@ describe.skipIf(!liveOpengrep)("Track C1 live: real opengrep 2.2.0", () => {
     },
     180_000,
   );
+  it.each([
+    ["a body comment naming dependencies=[...]", '@app.delete("/admin/users")\ndef f(user_id: str):\n    # TODO: dependencies=[Depends(require_auth)]\n    return {}\n', "fail"],
+    ["a trailing decorator comment", '@app.delete("/admin/users")  # dependencies=[Depends(require_auth)]\ndef f(user_id: str):\n    return {}\n', "fail"],
+    ["a docstring naming the guard", '@app.delete("/admin/users")\ndef f(user_id: str):\n    """dependencies=[Depends(require_auth)]"""\n    return {}\n', "fail"],
+    ["a guard call inside the body", '@app.delete("/admin/users")\ndef f(user_id: str):\n    g(user=Depends(require_auth))\n    return {}\n', "fail"],
+    ["a guarded neighbor only", ['@app.delete("/admin/users")', "def f(user_id: str):", "    return {}", "", '@app.delete("/admin/keys")', "def g(user = Depends(require_auth)):", "    return {}", ""].join("\n"), "fail"],
+    ["a typed Security dependency", '@app.delete("/admin/users")\ndef f(user: User = Security(require_admin)):\n    return {}\n', "pass"],
+    ["a generic dependency", '@app.delete("/admin/users")\ndef f(db = Depends(get_db)):\n    return {}\n', "fail"],
+    ["a multiline dependencies list", '@app.delete(\n    "/admin/users",\n    dependencies=[\n        Depends(require_auth),\n    ],\n)\ndef f(user_id: str):\n    return {}\n', "pass"],
+    ["a default-value dependency", '@app.delete("/admin/users")\ndef f(user = Depends(require_auth)):\n    return {}\n', "pass"],
+    ["a typed dependency", '@app.delete("/admin/users")\nasync def f(user_id: str, user: User = Depends(get_current_user)):\n    return {}\n', "pass"],
+    ["an Annotated dependency", '@app.delete("/admin/users")\ndef f(user: Annotated[User, Depends(verify_jwt)]):\n    return {}\n', "pass"],
+    ["a Security dependency", '@app.delete("/admin/users")\ndef f(user = Security(require_auth, scopes=["x"])):\n    return {}\n', "pass"],
+  ])(
+    "R3-8: %s -> %s",
+    async (_label, source, expected) => {
+      const target = join(tempDir, "live-r3-py");
+      mkdirSync(target, { recursive: true });
+      writeFileSync(join(target, "a.py"), source);
+      const result = await runOpengrepAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, rulesPaths: [join(rulesDir, "unauthenticated-route.yaml")],
+        pin: livePin, timeoutMs: 120_000,
+      });
+      expect(result.coverage[0]!.status).toBe(expected);
+    },
+    180_000,
+  );
 });
 
 describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
@@ -971,20 +1200,42 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
   );
 
   it(
-    "N1: git mode on a real repository scans history and reports relative paths or honest no_data",
+    "R3-1: git mode finds a token in history from a checkout, a worktree and a subdirectory",
     async () => {
-      // The worktree itself is a real git repository.
-      const repoDir = resolve(".");
-      const result = await runGitleaksAdapter({
-        runId: RUN_ID, asset: "live.example.invalid", targetDir: repoDir, mode: "git",
-        pin: livePin, timeoutMs: 180_000,
-      });
-      // Whatever the outcome, it must never claim a pass with an empty report.
-      expect(result.coverage[0]!.status === "pass" || result.coverage[0]!.status === "fail").toBe(true);
-      for (const f of result.findings) {
-        expect(f.location.startsWith("/")).toBe(false);
+      const secret = `ghp_${randomBytes(48).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 36)}`;
+      const repo = initRepo("live-gl-layouts", "pkg/c.ts", `export const t = "${secret}";\n`);
+      commitFile(repo, "pkg/c.ts", "export const t = null;\n");
+      const worktree = join(tempDir, "live-gl-worktree");
+      git(repo, "worktree", "add", "-q", "--detach", worktree);
+
+      for (const targetDir of [repo, worktree, join(repo, "pkg")]) {
+        const result = await runGitleaksAdapter({
+          runId: RUN_ID, asset: "live.example.invalid", targetDir, mode: "git",
+          pin: livePin, timeoutMs: 90_000,
+        });
+        expect(result.coverage[0]!.status, targetDir).toBe("fail");
+        expect(result.findings.some((f) => f.location === "pkg/c.ts:1"), targetDir).toBe(true);
+        expect(JSON.stringify(result)).not.toContain(secret);
       }
     },
     240_000,
+  );
+
+  it(
+    "R3-2: a token in top-level dist/ is found",
+    async () => {
+      const secret = `ghp_${randomBytes(48).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 36)}`;
+      const target = join(tempDir, "live-gl-dist");
+      mkdirSync(join(target, "dist"), { recursive: true });
+      writeFileSync(join(target, "dist", "bundle.js"), `const k="${secret}";\n`);
+      const result = await runGitleaksAdapter({
+        runId: RUN_ID, asset: "live.example.invalid", targetDir: target, mode: "detect",
+        pin: livePin, timeoutMs: 60_000,
+      });
+      expect(result.coverage[0]!.status).toBe("fail");
+      expect(result.findings[0]!.location).toBe("dist/bundle.js:1");
+      expect(JSON.stringify(result)).not.toContain(secret);
+    },
+    120_000,
   );
 });
