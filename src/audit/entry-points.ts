@@ -326,9 +326,6 @@ function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDoc
 const TS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
 const TS_ROUTE_RE = /\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\(/g;
 const TS_USE_RE = /\b([A-Za-z_$][\w$]*)\.use\s*\(/g;
-const TS_ROUTE_HINT_RE =
-  /\.\s*(?:get|post|put|patch|delete|all|route|handle|head)\s*\(\s*["'`]|\.use\s*\(\s*["'`]/;
-
 function extractTsJsRoutes(
   file: AuditSourceFile,
   threatModel: ThreatModelDocument | null,
@@ -397,14 +394,13 @@ function extractTsJsRoutes(
     const firstArgOffset = region.start + leading;
     const pathSpan = stringLiteralSpan(args[0]!, firstArgOffset);
     if (pathSpan === null) {
-      // dynamic path (or non-literal): the route exists but we cannot
-      // evaluate it — count it as an unparsed construct.
-      unparsed += 1;
+      // Non-literal first argument (dynamic path or an ordinary call like
+      // Map.get(key)): indistinguishable, skip silently.
       continue;
     }
     const routePath = sanitizeBeforeHash(original.slice(pathSpan.start, pathSpan.end));
     if (routePath.length === 0 || !routePath.startsWith("/")) {
-      unparsed += 1;
+      // Literal that is not a route path: an ordinary call (Map.get("key")).
       continue;
     }
     const method = verb.toUpperCase();
@@ -442,9 +438,6 @@ function extractTsJsRoutes(
 const PY_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "route", "api_route"]);
 const PY_DECORATOR_RE = /^(\s*)@([A-Za-z_][\w.]*)\s*(\(?)/;
 const PY_DEPENDS_RE = /Depends\s*\(\s*([A-Za-z_][\w.]*)\s*\)/g;
-const PY_ROUTE_HINT_RE =
-  /@\s*(?:[A-Za-z_][\w.]*\.)?(?:get|post|put|patch|delete|route|api_route)\s*\(\s*["']|\b(?:path|re_path|url|add_url_rule)\s*\(\s*(?:r?["']|r\b)/;
-
 function extractPythonRoutes(
   file: AuditSourceFile,
   threatModel: ThreatModelDocument | null,
@@ -510,7 +503,7 @@ function extractPythonRoutes(
         } else {
           const routePath = sanitizeBeforeHash(originalLine.slice(span.start, span.end));
           if (!routePath.startsWith("/")) {
-            unparsed += 1;
+            // Not a route path: an ordinary call.
           } else {
             // methods: parse from the ORIGINAL text (literals intact)
             let methods: string[] = [];
@@ -576,8 +569,6 @@ function extractPythonRoutes(
 
 const GO_VERBS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "ANY", "Any", "Handle", "HandleFunc", "Use"]);
 const GO_ROUTE_RE = /\b([A-Za-z_][\w]*)\.([A-Z][A-Za-z]*)\s*\(/g;
-const GO_ROUTE_HINT_RE = /\.\s*(?:Handle|HandleFunc|GET|POST|PUT|PATCH|DELETE|Any|Use)\s*\(\s*"/;
-
 function extractGoRoutes(
   file: AuditSourceFile,
   threatModel: ThreatModelDocument | null,
@@ -621,7 +612,8 @@ function extractGoRoutes(
     }
 
     if (span === null) {
-      unparsed += 1;
+      // Non-literal first argument: skip silently (indistinguishable from an
+      // ordinary call).
       continue;
     }
     const originalAt = original;
@@ -644,7 +636,6 @@ function extractGoRoutes(
       method = upper === "ANY" ? "ANY" : upper;
     }
     if (routePath.length === 0) {
-      unparsed += 1;
       continue;
     }
 
@@ -723,10 +714,15 @@ export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPas
   const unrecognizedFiles: string[] = [];
   const unsupportedLanguageFiles: string[] = [];
 
-  const hintChecks: Record<string, (scrubbed: string) => boolean> = {
-    ts: (s) => TS_ROUTE_HINT_RE.test(s),
-    py: (s) => PY_ROUTE_HINT_RE.test(s),
-    go: (s) => GO_ROUTE_HINT_RE.test(s),
+  const hintChecks: Record<string, (content: string) => boolean> = {
+    // Hints run on the ORIGINAL text (string contents intact) and require a
+    // path-like first argument, so ordinary calls like cache.get("key") never
+    // mark a file as unrecognized route registration.
+    ts: (s) => /\.\s*(?:get|post|put|patch|delete|all|route|handle|head|use)\s*\(\s*["'`]\//.test(s),
+    py: (s) =>
+      /@\s*(?:[A-Za-z_][\w.]*\.)?(?:get|post|put|patch|delete|route|api_route)\s*\(\s*["']\//.test(s) ||
+      /\b(?:path|re_path|add_url_rule)\s*\(\s*(?:r\s*["']|["'])/.test(s),
+    go: (s) => /\.\s*(?:Handle|HandleFunc|GET|POST|PUT|PATCH|DELETE|Any|Use)\s*\(\s*"/.test(s),
   };
 
   for (const file of options.files) {
@@ -735,7 +731,6 @@ export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPas
       unsupportedLanguageFiles.push(file.path);
       continue;
     }
-    const scrubbed = scrubStringsAndComments(file.content);
     let extraction: FileExtraction;
     if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(lower)) {
       extraction = extractTsJsRoutes(file, options.threatModel, guards);
@@ -747,7 +742,7 @@ export function runEntryPointPass(options: EntryPointPassOptions): EntryPointPas
     entryPoints.push(...extraction.entries);
 
     const kind = /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(lower) ? "ts" : /\.py$/.test(lower) ? "py" : "go";
-    const hasRouteHint = hintChecks[kind]!(scrubbed);
+    const hasRouteHint = hintChecks[kind]!(file.content);
     if ((hasRouteHint || extraction.unparsedRouteConstructs > 0) && extraction.entries.length === 0) {
       // The file registers HTTP routes via constructs the analyzer cannot
       // fully evaluate: coverage must say so instead of claiming a pass.
