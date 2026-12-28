@@ -31,7 +31,7 @@ const AVAILABLE: Record<string, readonly string[]> = {
     "tls-probe",
     "watchdog",
   ],
-  "outpost-agent": ["handshake"],
+  "outpost-agent": ["handshake", "outpost-check", "outpost-self-test"],
 };
 
 const IDENTITY = {
@@ -80,15 +80,28 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
       );
       expect(session.welcome.capability_bitmap).toBe(expectedBitmap);
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
-      expect(unfinished.length > 0, "unfinished features are announced as such").toBe(name === "outpost-agent");
+      expect(unfinished.length, "nothing built in is left unfinished").toBe(0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it.runIf(path !== undefined && name === "outpost-agent")("accepts its available outpost capabilities", async () => {
+    const session = await ProviderSession.open(
+      descriptor(["handshake", "outpost-check", "outpost-self-test"]),
+      IDENTITY,
+    );
+    try {
+      expect(session.welcome.provider.name).toBe("outpost-agent");
     } finally {
       await session.close();
     }
   });
 
   it.runIf(path !== undefined)("refuses a capability it does not have", async () => {
-    // The engine never does the work of the agent, and the agent cannot do it yet.
-    await expect(ProviderSession.open(descriptor(["outpost-check"]), IDENTITY)).rejects.toMatchObject({
+    // The engine never does the work of the agent, and the agent never does the work of the engine.
+    const missing = name === "redline-engine" ? "outpost-check" : "proxy-load";
+    await expect(ProviderSession.open(descriptor([missing]), IDENTITY)).rejects.toMatchObject({
       name: "ProviderFailure",
       code: "missing-capability",
     });

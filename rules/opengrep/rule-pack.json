@@ -1,0 +1,50 @@
+{
+  "pack_name": "oxi-redline-core-sast",
+  "schema_version": "1.0.0",
+  "license": "Apache-2.0",
+  "min_opengrep_version": "2.2.0",
+  "rules": [
+    {
+      "id": "oxi-redline.ts.interfile-ssrf",
+      "file": "interfile-ssrf.yaml",
+      "cwe": "CWE-918",
+      "interfile": true,
+      "fixture": "fixtures/interfile-ssrf.ts"
+    },
+    {
+      "id": "oxi-redline.py.interfile-ssrf",
+      "file": "interfile-ssrf.yaml",
+      "cwe": "CWE-918",
+      "interfile": true,
+      "fixture": "fixtures/interfile-ssrf.py"
+    },
+    {
+      "id": "oxi-redline.ts.mass-assignment",
+      "file": "mass-assignment.yaml",
+      "cwe": "CWE-915",
+      "interfile": true,
+      "fixture": "fixtures/mass-assignment.ts"
+    },
+    {
+      "id": "oxi-redline.py.mass-assignment",
+      "file": "mass-assignment.yaml",
+      "cwe": "CWE-915",
+      "interfile": true,
+      "fixture": "fixtures/mass-assignment.py"
+    },
+    {
+      "id": "oxi-redline.ts.unauthenticated-sensitive-route",
+      "file": "unauthenticated-route.yaml",
+      "cwe": "CWE-306",
+      "interfile": false,
+      "fixture": "fixtures/unauthenticated-route.ts"
+    },
+    {
+      "id": "oxi-redline.py.unauthenticated-sensitive-route",
+      "file": "unauthenticated-route.yaml",
+      "cwe": "CWE-306",
+      "interfile": false,
+      "fixture": "fixtures/unauthenticated-route.py"
+    }
+  ]
+}

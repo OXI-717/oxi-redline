@@ -17,7 +17,11 @@ Two rules shape everything here:
 
 ## Status
 
-This is the foundation release. It does not scan or load anything yet.
+This is the foundation release plus the first collection wave. The plugin,
+the contracts and `redline-engine` are covered by tests; `outpost-agent`
+collects read-only host evidence (baseline, Active Directory, Docker, backups,
+vulnerabilities, osquery) and reports through sealed envelopes, while the
+engine still loads no evidence.
 
 | Part | State |
 | --- | --- |
@@ -25,7 +29,7 @@ This is the foundation release. It does not scan or load anything yet.
 | Plugin store, provider host, panel, CLI and agent tool | Ready |
 | `redline-engine hello`, `outpost-agent hello` | Ready |
 | Egress proxy, TLS probe, load engine, watchdog | Contract only |
-| Host checks and self-test of `outpost-agent` | Contract only |
+| Host checks, heartbeat and self-test of `outpost-agent` | Ready |
 
 A contract-only command validates its arguments, says that it is not available
 and exits with code 3. It never reports a result.

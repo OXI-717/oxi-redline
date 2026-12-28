@@ -21,7 +21,7 @@ zeroize = "1.8"
 bytes = "1.12"
 governor = "0.10"
 http-body-util = "0.1"
-nix = { version = "0.32", default-features = false, features = ["net", "signal", "process"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 hyper = { version = "1.12", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2", "client-legacy"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
