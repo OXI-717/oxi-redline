@@ -1,0 +1,117 @@
+import { randomBytes } from "node:crypto";
+import type { Component, ProviderDescriptor, Welcome } from "../contracts/index";
+import type { ProviderRecord, RedlineStore } from "../storage/index";
+import {
+  discoverProviders,
+  mergeAnnouncements,
+  type Announcement,
+  type DiscoveredProvider,
+  type Discovery,
+} from "./descriptors";
+import { ProviderSession, type DataFrame, type RunHandlers, type RunRequest, type RunResult } from "./session";
+
+export class ProviderNotApproved extends Error {
+  override readonly name = "ProviderNotApproved";
+}
+
+export interface ProviderHostOptions {
+  /** The `providers.d` directory. */
+  directory: string;
+  host: Component;
+  /** Approval keys confirmed by a human. Read again before every start. */
+  approvals: () => ReadonlySet<string> | Promise<ReadonlySet<string>>;
+  /** Providers offered by other BB plugins. */
+  announcements?: () => Promise<Announcement[]>;
+}
+
+function toRecord(frame: DataFrame): ProviderRecord {
+  switch (frame.type) {
+    case "on_evidence":
+      return { kind: "evidence", evidence: frame.evidence };
+    case "on_finding":
+      return { kind: "finding", finding: frame.finding };
+    case "on_coverage":
+      return { kind: "coverage", coverage: frame.coverage };
+  }
+}
+
+/** Discovers providers and runs the ones a human approved. */
+export class ProviderHost {
+  private readonly sessions = new Set<ProviderSession>();
+  private readonly lifetime = new AbortController();
+
+  constructor(private readonly options: ProviderHostOptions) {}
+
+  async discover(): Promise<Discovery> {
+    const approvals = await this.options.approvals();
+    const found = await discoverProviders(this.options.directory, approvals);
+    return mergeAnnouncements(found, (await this.options.announcements?.()) ?? [], approvals);
+  }
+
+  /** Handshake only: proves that an approved binary starts and is compatible. */
+  async probe(providerId: string, signal?: AbortSignal): Promise<Welcome> {
+    const { descriptor } = await this.requireApproved(providerId);
+    const session = await this.open(descriptor, `run_${randomBytes(8).toString("hex")}`, signal);
+    try {
+      return session.welcome;
+    } finally {
+      await this.release(session);
+    }
+  }
+
+  /**
+   * Runs one provider and stores its records. The caller owns the state of the
+   * run: a rejected promise means it must be suspended or marked as crashed.
+   */
+  async execute(
+    store: RedlineStore,
+    runId: string,
+    providerId: string,
+    request: Omit<RunRequest, "resume_from_seq">,
+    handlers: Omit<RunHandlers, "onRecord"> = {},
+    signal?: AbortSignal,
+  ): Promise<RunResult> {
+    const { descriptor } = await this.requireApproved(providerId);
+    const session = await this.open(descriptor, runId, signal);
+    try {
+      return await session.run(
+        { ...request, resume_from_seq: store.cursor(runId, descriptor.id) },
+        {
+          ...handlers,
+          onRecord: (frame) => {
+            store.applyProviderRecord(runId, frame.source, frame.seq, toRecord(frame));
+          },
+        },
+      );
+    } finally {
+      await this.release(session);
+    }
+  }
+
+  /** Kills every running provider. Called when the plugin is disposed. */
+  async dispose(): Promise<void> {
+    this.lifetime.abort(new Error("the plugin was unloaded"));
+    await Promise.allSettled([...this.sessions].map((session) => session.close()));
+  }
+
+  private async requireApproved(providerId: string): Promise<DiscoveredProvider> {
+    const { providers } = await this.discover();
+    const provider = providers.find((candidate) => candidate.descriptor.id === providerId);
+    if (provider === undefined) throw new Error("The provider is not installed");
+    if (!provider.approved) throw new ProviderNotApproved("A human must approve this provider first");
+    return provider;
+  }
+
+  private async open(descriptor: ProviderDescriptor, runId: string, signal?: AbortSignal): Promise<ProviderSession> {
+    const combined = signal === undefined ? this.lifetime.signal : AbortSignal.any([signal, this.lifetime.signal]);
+    const identity = { run_id: runId, span_id: randomBytes(8).toString("hex"), host: this.options.host };
+    const session = await ProviderSession.open(descriptor, identity, combined);
+    this.sessions.add(session);
+    return session;
+  }
+
+  private async release(session: ProviderSession): Promise<void> {
+    await session.close();
+    this.sessions.delete(session);
+  }
+}

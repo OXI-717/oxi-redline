@@ -1,0 +1,273 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FIXTURES } from "../contracts/fixtures.generated";
+import {
+  findingIdentity,
+  sha256Hex,
+  type CoverageEntry,
+  type EvidenceRecord,
+  type Finding,
+} from "../contracts/index";
+import { RedlineStore, StoreError } from "./store";
+import { migrateTestDatabase, openTestDatabase } from "./testing";
+
+const RUN = "run_00000000demo";
+const fixture = <T>(name: string) => structuredClone(FIXTURES.find(([key]) => key === name)![1]) as T;
+const evidence = fixture<EvidenceRecord>("evidence-record.valid.http-exchange");
+const candidate = fixture<Finding>("finding.valid.candidate");
+const llmRefuted = fixture<Finding>("finding.valid.refuted-by-llm");
+const pass = { ...fixture<CoverageEntry>("coverage-ledger.valid.pass"), source: "probe-engine" };
+
+let directory: string;
+let path: string;
+let db: Database.Database;
+let store: RedlineStore;
+let tick: number;
+const clock = () => new Date(Date.UTC(2026, 0, 15, 11, 0, tick++)).toISOString();
+
+function open(): void {
+  db = openTestDatabase(path);
+  store = RedlineStore.open(db, migrateTestDatabase, clock);
+}
+
+beforeEach(() => {
+  tick = 0;
+  directory = mkdtempSync(join(tmpdir(), "redline-store-"));
+  path = join(directory, "data.db");
+  open();
+  store.createRun({ run_id: RUN, target_id: "demo-shop", code_revision: "0123456789abcdef", token_budget_usd: 1 });
+});
+
+afterEach(() => {
+  db.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+const apply = (seq: number, record: Parameters<RedlineStore["applyProviderRecord"]>[3], source = "probe-engine") =>
+  store.applyProviderRecord(RUN, source, seq, record);
+const code = (work: () => unknown): string => {
+  try {
+    work();
+  } catch (error) {
+    if (error instanceof StoreError) return error.code;
+    throw error;
+  }
+  return "no error";
+};
+
+describe("durability", () => {
+  it("runs in WAL mode with fsync on commit", () => {
+    expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
+    expect(db.pragma("synchronous", { simple: true })).toBe(2);
+  });
+
+  it("applies every provider record exactly once", () => {
+    store.startRun(RUN);
+    expect(apply(1, { kind: "evidence", evidence })).toEqual({ applied: true });
+    expect(apply(2, { kind: "finding", finding: candidate })).toEqual({ applied: true });
+    expect(apply(1, { kind: "evidence", evidence })).toEqual({ applied: false });
+    expect(apply(2, { kind: "finding", finding: candidate })).toEqual({ applied: false });
+    expect(store.getRun(RUN)!.last_seq).toBe(2);
+    expect(store.cursor(RUN, "probe-engine")).toBe(2);
+    expect(store.cursor(RUN, "redline-engine"), "cursors are per provider").toBe(0);
+  });
+
+  it("resumes after a crash without duplicates", () => {
+    const token = store.startRun(RUN).resume_token!;
+    apply(1, { kind: "evidence", evidence });
+    apply(2, { kind: "coverage", coverage: pass });
+    db.close();
+
+    open();
+    expect(store.recoverInterruptedRuns()).toEqual([RUN]);
+    expect(store.getRun(RUN)!.state).toBe("crashed");
+    expect(code(() => apply(3, { kind: "finding", finding: candidate }))).toBe("invalid_state");
+    expect(code(() => store.resumeRun(RUN, `rt_${"0".repeat(64)}`))).toBe("invalid_token");
+
+    const resumed = store.resumeRun(RUN, token);
+    expect(resumed.state).toBe("running");
+    expect(resumed.resume_token).not.toBe(token);
+    expect(store.cursor(RUN, "probe-engine")).toBe(2);
+    apply(2, { kind: "coverage", coverage: pass });
+    apply(3, { kind: "finding", finding: candidate });
+    const done = store.completeRun(RUN);
+    expect(done.final_balances).toEqual({
+      findings: 1,
+      evidence: 1,
+      coverage: { pass: 1, fail: 0, no_data: 0, not_supported: 0 },
+      spent_usd: 0,
+    });
+    expect(done.resume_token).toBeNull();
+    expect(code(() => store.resumeRun(RUN, token))).toBe("invalid_token");
+  });
+
+  it("rolls the cursor back together with a refused record", () => {
+    store.startRun(RUN);
+    expect(() => apply(1, { kind: "evidence", evidence: { ...evidence, evidence_id: "bad" } })).toThrow();
+    expect(store.cursor(RUN, "probe-engine")).toBe(0);
+    expect(store.getRun(RUN)!.last_seq).toBe(0);
+  });
+
+  it("allows only defined state transitions", () => {
+    expect(code(() => store.completeRun(RUN))).toBe("invalid_state");
+    store.startRun(RUN);
+    expect(code(() => store.startRun(RUN))).toBe("invalid_state");
+    store.drainRun(RUN);
+    store.completeRun(RUN);
+    for (const change of ["startRun", "suspendRun", "drainRun", "crashRun"] as const) {
+      expect(code(() => store[change](RUN)), change).toBe("invalid_state");
+    }
+    const again = { run_id: RUN, target_id: "x", code_revision: "0123456", token_budget_usd: 0 };
+    expect(code(() => store.createRun(again))).toBe("conflict");
+  });
+});
+
+describe("findings", () => {
+  const row = () => store.getFinding(RUN, candidate.finding_id)!;
+
+  beforeEach(() => {
+    store.startRun(RUN);
+    apply(1, { kind: "evidence", evidence });
+  });
+
+  it("upserts by content and only accumulates", () => {
+    apply(2, { kind: "finding", finding: candidate });
+    apply(3, {
+      kind: "finding",
+      finding: { ...candidate, severity: "low", evidence_ids: ["evd_00000099"], updated_at: "2026-01-15T11:30:00Z" },
+    });
+    expect(store.listFindings(RUN).items).toHaveLength(1);
+    expect(row().evidence_ids).toEqual(["evd_00000001", "evd_00000099"]);
+    expect(row().severity, "severity never drops").toBe("high");
+    expect(row().created_at).toBe(candidate.created_at);
+  });
+
+  it("never hides a finding on the word of a model", () => {
+    apply(2, { kind: "finding", finding: llmRefuted });
+    const listed = store.listFindings(RUN);
+    expect(listed.items.map((item) => item.status)).toEqual(["refuted"]);
+    expect(listed.hidden).toBe(0);
+    expect(() => db.prepare("UPDATE findings SET hidden = 1").run(), "the column is computed").toThrow();
+    const forged = { kind: "llm" as "human", actor: "a", reason: "b" };
+    expect(code(() => store.recordRefutation(RUN, candidate.finding_id, forged))).toBe("trust_violation");
+  });
+
+  it("hides a finding on a human decision, and counts it", () => {
+    apply(2, { kind: "finding", finding: candidate });
+    store.recordRefutation(RUN, candidate.finding_id, { kind: "human", actor: "reviewer", reason: "Public by design" });
+    expect(store.listFindings(RUN)).toEqual({ items: [], hidden: 1 });
+    expect(store.listFindings(RUN, { includeHidden: true }).items).toHaveLength(1);
+    apply(3, { kind: "finding", finding: candidate });
+    expect(row().status, "a provider cannot reopen it").toBe("refuted");
+  });
+
+  it("lets only the core mark a finding as reproduced", () => {
+    const forged = fixture<Finding>("finding.valid.reproduced");
+    expect(code(() => apply(2, { kind: "finding", finding: forged }))).toBe("trust_violation");
+    const human = { ...llmRefuted, refuted_by: { ...llmRefuted.refuted_by!, kind: "human" as const } };
+    expect(code(() => apply(2, { kind: "finding", finding: human }))).toBe("trust_violation");
+
+    apply(2, { kind: "finding", finding: candidate });
+    const proof = { version: "0.1.0", evidence_id: "evd_00000404" };
+    expect(code(() => store.recordReproduction(RUN, candidate.finding_id, proof))).toBe("not_found");
+    store.recordReproduction(RUN, candidate.finding_id, { ...proof, evidence_id: evidence.evidence_id });
+    expect(row().status).toBe("reproduced");
+    apply(3, { kind: "finding", finding: llmRefuted });
+    expect(row().status, "a model cannot undo a proof").toBe("reproduced");
+    expect(row().refuted_by).toBeNull();
+  });
+
+  it("refuses records of another run or provider", () => {
+    const foreign = { ...candidate, run_id: "run_11111111demo" };
+    expect(code(() => apply(2, { kind: "finding", finding: foreign }))).toBe("trust_violation");
+    expect(code(() => apply(1, { kind: "coverage", coverage: pass }, "other-provider"))).toBe("trust_violation");
+  });
+});
+
+describe("sanitizing on write", () => {
+  it("keeps a marker token out of the database file", () => {
+    const marker = "MARKERTOKEN0123456789";
+    store.startRun(RUN);
+    const slice = `Authorization: Bearer ${marker}\nbody`;
+    apply(1, {
+      kind: "evidence",
+      evidence: {
+        ...evidence,
+        command_argv_sanitized: ["tool", "--api-key", marker],
+        verbatim_slice: slice,
+        slice_end: slice.length,
+        redacted_sha256: sha256Hex(slice),
+      },
+    });
+    const source = {
+      attack_class: "idor",
+      asset: "shop.example.com",
+      location: `/x?token=${marker}`,
+      payload: `password=${marker}`,
+    };
+    const { finding_id, dedup_key } = findingIdentity(source);
+    apply(2, {
+      kind: "finding",
+      finding: {
+        ...candidate,
+        finding_id,
+        dedup_key,
+        location: source.location,
+        normalized_payload: source.payload,
+        title: `Leaked token=${marker}`,
+        remediation: `Rotate api_key: ${marker}`,
+      },
+    });
+    apply(3, {
+      kind: "coverage",
+      coverage: { ...pass, status: "no_data", coverage_ref: `route:/x?token=${marker}`, reason: `secret=${marker}` },
+    });
+
+    const stored = store.getEvidence(RUN, evidence.evidence_id)!;
+    expect(stored.verbatim_slice).toBe("Authorization: [REDACTED:header]\nbody");
+    expect(stored.redacted_sha256).toBe(sha256Hex(stored.verbatim_slice));
+    expect(stored.full_artifact_ref, "an unsanitized artifact is not referenced").toBeNull();
+    expect(store.getFinding(RUN, finding_id)!.normalized_payload).toBe("password=[REDACTED:secret]");
+    db.pragma("wal_checkpoint(FULL)");
+    for (const name of readdirSync(directory)) {
+      expect(readFileSync(join(directory, name)).includes(marker), name).toBe(false);
+    }
+  });
+
+  it("treats evidence as immutable", () => {
+    store.startRun(RUN);
+    apply(1, { kind: "evidence", evidence });
+    apply(2, { kind: "evidence", evidence });
+    const changed = { ...evidence, source_version: "9.9.9" };
+    expect(code(() => apply(3, { kind: "evidence", evidence: changed }))).toBe("conflict");
+    expect(() => db.prepare("UPDATE evidence SET document = '{}'").run()).toThrow(/immutable/);
+  });
+});
+
+describe("coverage", () => {
+  const verdict = () => store.coverageSummary(RUN).verdict;
+
+  it("derives a clean verdict from the ledger only", () => {
+    store.startRun(RUN);
+    expect(verdict()).toBe("no_coverage");
+    const refused = { ...fixture<CoverageEntry>("coverage-ledger.valid.model-refused"), source: "probe-engine" };
+    apply(1, { kind: "coverage", coverage: pass });
+    expect(verdict()).toBe("clean");
+    apply(2, { kind: "coverage", coverage: refused });
+    expect(verdict()).toBe("incomplete");
+    apply(3, { kind: "coverage", coverage: { ...refused, status: "pass", llm_status: "OK", reason: null } });
+    expect(verdict(), "a later entry supersedes the refusal").toBe("clean");
+    apply(4, { kind: "finding", finding: llmRefuted });
+    expect(verdict(), "a model refutation does not make a run clean").toBe("findings");
+  });
+
+  it("is append-only", () => {
+    store.startRun(RUN);
+    apply(1, { kind: "coverage", coverage: pass });
+    expect(() => db.prepare("UPDATE coverage_ledger SET status = 'pass'").run()).toThrow(/append-only/);
+    expect(() => db.prepare("DELETE FROM coverage_ledger").run()).toThrow(/append-only/);
+  });
+});
