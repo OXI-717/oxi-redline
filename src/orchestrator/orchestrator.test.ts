@@ -464,6 +464,26 @@ describe("record limit and budget edges", () => {
     expect(starts(run_id)).toBe(1);
   });
 
+  it("stops a zero budget at any positive cost, however small", async () => {
+    install("probe", `${spend(1e-10)}\n${passing("probe")}`);
+    const { run_id, receipt } = await run(approvedPlan(["probe"], { token_budget_usd: 0 }));
+    expect(receipt).toMatchObject({ state: "suspended", stop_reason: "budget_exhausted" });
+    expect(store.spent(run_id)).toBe(1e-10);
+  });
+
+  it("starts a step on a tiny budget that nothing was spent of", async () => {
+    install("probe", passing("probe"));
+    const { run_id, receipt } = await run(approvedPlan(["probe"], { token_budget_usd: 1e-10 }));
+    expect(receipt.state).toBe("completed");
+    expect(starts(run_id)).toBe(1);
+  });
+
+  it("does not call a budget exceeded by rounding alone", async () => {
+    install("probe", `${spend(0.1)}\n${spend(0.2)}\n${passing("probe")}`);
+    const { receipt } = await run(approvedPlan(["probe"], { token_budget_usd: 0.3 }));
+    expect(receipt.state).toBe("completed");
+  });
+
   it("lets free steps of a zero budget run and resume", async () => {
     install("probe", `if (start.resume_token === null) exit(1);\n${passing("probe")}`);
     const plan = approvedPlan(["probe"], { token_budget_usd: 0 });

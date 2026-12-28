@@ -30,15 +30,20 @@ import {
 
 export const MAX_ACTIVE_RUNS = 4;
 const NOTIFY_INTERVAL_MS = 250;
-/** Sums of small costs must not exceed a budget by rounding alone. */
-const BUDGET_EPSILON = 1e-9;
+/**
+ * Sums of small costs must not exceed a budget by rounding alone. The tolerance
+ * is relative, so it is nothing for a budget of 0.
+ */
+const ROUNDING = 1e-9;
+
+const exceeds = (spent: number, budget: number) => spent > budget * (1 + ROUNDING);
 
 /**
  * Nothing is left to spend. No new paid work may begin then, and whether a step
  * costs is only known afterwards. A budget of 0 lets free steps run.
  */
 function usedUp(spent: number, budget: number): boolean {
-  return budget > 0 ? spent >= budget - BUDGET_EPSILON : spent > 0;
+  return budget > 0 ? spent >= budget * (1 - ROUNDING) : spent > 0;
 }
 
 export const STOP_REASONS = [
@@ -480,7 +485,7 @@ export class Orchestrator {
             // Stored before any reason to stop is weighed.
             store.addSpend(runId, metric.value);
             costs += 1;
-            if (store.spent(runId) > plan.token_budget_usd + BUDGET_EPSILON) {
+            if (exceeds(store.spent(runId), plan.token_budget_usd)) {
               this.event(runId, "budget_exhausted", null, id, span);
               stop("budget_exhausted");
             }
