@@ -7,6 +7,7 @@ import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/tabs";
 
+const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const PAGE = 50;
 type Rpc = ReturnType<typeof useRpc<typeof panelContract>>;
 type Load<T> = { data: T | null; error: string | null };
@@ -118,7 +119,7 @@ function Runs({ selected, onSelect }: { selected: string | null; onSelect: (run:
                   <span className="font-medium">{run.target_id}</span>
                   <Badge variant={run.state === "crashed" ? "destructive" : "secondary"}>{run.state}</Badge>
                   <time className="text-muted-foreground" dateTime={run.created_at}>
-                    {new Date(run.created_at).toLocaleString()}
+                    {localTime.format(new Date(run.created_at))}
                   </time>
                   <Button
                     className="ml-auto"
