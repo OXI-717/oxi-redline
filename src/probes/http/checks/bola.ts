@@ -3,6 +3,12 @@ import type { BolaSpec, HttpExchange, ProbeOutcome } from "../types";
 import { ProbeError } from "../types";
 import { isSuccess, requireNonEmptyHeaders, validateResourceId } from "./shared";
 
+/** Only an explicit refusal shows that the access control held. */
+function deniesAccess(exchange: HttpExchange): boolean {
+  const response = exchange.response;
+  return response !== null && !response.truncated && (response.status === 403 || response.status === 404);
+}
+
 function matchesOwner(exchange: HttpExchange, marker: string): boolean {
   return (
     exchange.response !== null &&
@@ -14,7 +20,8 @@ function matchesOwner(exchange: HttpExchange, marker: string): boolean {
 /**
  * Access-control matrix across two authorized test sessions (A and B). The
  * criterion is deterministic: a cross-session response must be 2xx and carry
- * the owner's marker, and both owner baselines must succeed first.
+ * the owner's marker, and both owner baselines must succeed first. Only a 403
+ * or 404 on both cross requests refutes; anything else stays undecided.
  */
 export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
   validateBaseUrl(spec.baseUrl, spec.allowedHosts);
@@ -43,6 +50,7 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
     const exchange = await sendHttp({
       baseUrl: spec.baseUrl,
       allowedHosts: spec.allowedHosts,
+      proxyUrl: spec.proxyUrl,
       method,
       path,
       headers,
@@ -109,10 +117,19 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
       details,
     };
   }
+  if (!deniesAccess(crossBA) || !deniesAccess(crossAB)) {
+    return {
+      kind: "bola",
+      verdict: "blocked",
+      reason: "a cross-session request was neither served with the owner marker nor explicitly denied",
+      exchanges,
+      details,
+    };
+  }
   return {
     kind: "bola",
     verdict: "refuted",
-    reason: "cross-session access did not return another owner's resource",
+    reason: "cross-session access was explicitly denied",
     exchanges,
     details,
   };

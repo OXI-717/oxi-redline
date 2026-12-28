@@ -13,6 +13,7 @@ import {
   type SessionRevocationSpec,
   type WebhookSignatureSpec,
 } from "./index";
+import { startForwardProxy, type ForwardProxy } from "./testing-proxy";
 
 const LOOPBACK = "127.0.0.1";
 const RUN = "run_00000000demo";
@@ -41,6 +42,7 @@ const ORDERS: Record<string, { owner: "a" | "b"; marker: string }> = {
 let state: TestState;
 let server: Server;
 let baseUrl: string;
+let proxy: ForwardProxy;
 
 function resetState(mode: "vulnerable" | "fixed"): void {
   state = {
@@ -157,9 +159,11 @@ beforeAll(async () => {
   await new Promise<void>((resolve) => server.listen(0, LOOPBACK, resolve));
   const address = server.address() as AddressInfo;
   baseUrl = `http://${LOOPBACK}:${address.port}`;
+  proxy = await startForwardProxy();
 });
 
 afterAll(async () => {
+  await proxy.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
@@ -191,7 +195,7 @@ function session(token: string) {
 }
 
 function base() {
-  return { baseUrl, allowedHosts: [LOOPBACK] };
+  return { baseUrl, allowedHosts: [LOOPBACK], proxyUrl: proxy.url };
 }
 
 function candidate(attackClass: string, location: string, title: string, severity: Severity = "high"): Finding {
@@ -468,7 +472,8 @@ describe("rate limit against X-Forwarded-For spoofing", () => {
     const result = await runner.verify(RUN, candidate("rate-limit-xff", "GET /api/rate-limited", "Rate limit trusts XFF"), rateLimitSpec());
     expect(result.outcome.verdict).toBe("refuted");
     expect(result.finding.status).toBe("refuted");
-    expect(result.outcome.details.statuses).toEqual([200, 200, 200, 429, 429]);
+    expect(result.outcome.details.controlStatuses).toEqual([200, 200, 200, 429]);
+    expect(result.outcome.details.statuses).toEqual([429, 429, 429, 429, 429]);
     expect(result.coverage.status).toBe("pass");
     expectValid("finding", result.finding);
     expectValid("evidence-record", result.evidence);
@@ -480,11 +485,17 @@ describe("rate limit against X-Forwarded-For spoofing", () => {
 describe("verification invariants", () => {
   it("never sets reproduced in the fixed mode across every check", async () => {
     resetState("fixed");
-    const checks: ProbeCheck[] = [bolaSpec(), massAssignmentSpec(), revocationSpec(), webhookSpec(), rateLimitSpec()];
+    const checks: [ProbeCheck, string][] = [
+      [bolaSpec(), "GET /api/orders/{id}"],
+      [massAssignmentSpec(), "PATCH /api/account"],
+      [revocationSpec(), "GET /api/me"],
+      [webhookSpec(), "POST /api/webhook"],
+      [rateLimitSpec(), "GET /api/rate-limited"],
+    ];
     const sink = new MemorySink();
     const runner = makeRunner(sink);
-    for (const check of checks) {
-      const result = await runner.verify(RUN, candidate(check.kind, "GET /probe", "Fixed target candidate"), check);
+    for (const [check, location] of checks) {
+      const result = await runner.verify(RUN, candidate(check.kind, location, "Fixed target candidate"), check);
       expect(result.finding.status, check.kind).toBe("refuted");
       expect(result.finding.reproduced_by, check.kind).toBeNull();
       expect(result.outcome.verdict, check.kind).toBe("refuted");

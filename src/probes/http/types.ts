@@ -5,7 +5,13 @@ export type HttpMethod = (typeof HTTP_METHODS)[number];
 export class ProbeError extends Error {
   override readonly name = "ProbeError";
   constructor(
-    readonly code: "invalid_config" | "scope_violation" | "network" | "response_too_large" | "timeout",
+    readonly code:
+      | "invalid_config"
+      | "scope_violation"
+      | "candidate_mismatch"
+      | "network"
+      | "response_too_large"
+      | "timeout",
     message: string,
   ) {
     super(message);
@@ -19,6 +25,11 @@ export interface SessionCredential {
 export interface ProbeBase {
   baseUrl: string;
   allowedHosts: readonly string[];
+  /** Forward proxy for every request. A check without it is refused. */
+  proxyUrl: string;
+  /** Asset this check covers, as findings name it. Defaults to the target host. */
+  asset?: string;
+  /** Deadline of each request, from the first byte sent to the last received. */
   timeoutMs?: number;
 }
 
@@ -40,7 +51,8 @@ export interface MassAssignmentSpec extends ProbeBase {
   kind: "mass-assignment";
   path: string;
   readbackPath?: string;
-  method?: "PATCH" | "PUT" | "POST";
+  /** `PUT` sends the whole baseline resource back; `POST` could create objects. */
+  method?: "PATCH" | "PUT";
   session: SessionCredential;
   field: string;
   baselineValue: unknown;

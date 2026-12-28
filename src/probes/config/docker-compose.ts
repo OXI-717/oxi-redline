@@ -451,6 +451,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         line: lineNum,
         image: null,
         privileged: false,
+        privilegedValue: null,
         privilegedLine: null,
         networkMode: null,
         networkModeLine: null,

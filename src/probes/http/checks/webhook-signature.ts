@@ -32,6 +32,7 @@ export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Prom
   const exchange = await sendHttp({
     baseUrl: spec.baseUrl,
     allowedHosts: spec.allowedHosts,
+    proxyUrl: spec.proxyUrl,
     method,
     path: spec.path,
     headers: mergeHeaders(unsignedHeaders),

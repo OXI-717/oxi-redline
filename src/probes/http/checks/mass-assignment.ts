@@ -11,8 +11,12 @@ import type { HttpExchange, MassAssignmentSpec, ProbeCleanup, ProbeOutcome } fro
 import { ProbeError } from "../types";
 import { isSuccess, jsonBody, requireNonEmptyHeaders, sameJson, validateFieldName } from "./shared";
 
+/** Answers that refuse a write. Anything else leaves the question open. */
+const REJECTION_STATUSES: readonly number[] = [400, 403, 422];
+
 function parseObject(exchange: HttpExchange): Record<string, unknown> | null {
   if (exchange.error !== null || exchange.response === null || !isSuccess(exchange.response.status)) return null;
+  if (exchange.response.truncated) return null;
   try {
     const parsed = parseJson(exchange.response.body);
     return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
@@ -33,8 +37,11 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
   validatePath(spec.path, "path");
   const readbackPath = validatePath(spec.readbackPath ?? spec.path, "readbackPath");
   const method = spec.method ?? "PATCH";
-  if (method !== "PATCH" && method !== "PUT" && method !== "POST") {
-    throw new ProbeError("invalid_config", "mass-assignment method must be PATCH, PUT or POST");
+  if (method !== "PATCH" && method !== "PUT") {
+    throw new ProbeError("invalid_config", "mass-assignment method must be PATCH or PUT");
+  }
+  if (method === "PUT" && readbackPath !== spec.path) {
+    throw new ProbeError("invalid_config", "PUT replaces the resource: the snapshot must be read from the same path");
   }
   validateMethod(method);
   validateFieldName(spec.field);
@@ -43,8 +50,9 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
   const extraHeaders = normalizeHeaders(spec.headers);
   const writeHeaders = mergeHeaders(extraHeaders, sessionHeaders, { "content-type": "application/json" });
   const readHeaders = mergeHeaders(extraHeaders, sessionHeaders);
-  const assignedBody = jsonBody({ [spec.field]: spec.assignedValue }, "assignedValue");
-  if (assignedBody === null) throw new ProbeError("invalid_config", "assignedValue is required");
+  if (jsonBody(spec.assignedValue, "assignedValue") === null) {
+    throw new ProbeError("invalid_config", "assignedValue is required");
+  }
   if (sameJson(spec.baselineValue, spec.assignedValue)) {
     throw new ProbeError("invalid_config", "baselineValue and assignedValue must differ");
   }
@@ -54,6 +62,7 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
     const exchange = await sendHttp({
       baseUrl: spec.baseUrl,
       allowedHosts: spec.allowedHosts,
+      proxyUrl: spec.proxyUrl,
       method: "GET",
       path: readbackPath,
       headers: readHeaders,
@@ -112,18 +121,24 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
     };
   }
 
+  // `PUT` replaces the resource, so both writes carry the whole snapshot.
+  const writeBody = (value: unknown, label: string): string =>
+    jsonBody(method === "PUT" ? { ...baseline, [spec.field]: value } : { [spec.field]: value }, label)!;
+
   let mutationExchange: HttpExchange | null = null;
   let afterExchange: HttpExchange | null = null;
+  let after: Record<string, unknown> | null = null;
   let confirmed = false;
   let cleanup: ProbeCleanup = { attempted: false, restored: false, detail: null };
   try {
     mutationExchange = await sendHttp({
       baseUrl: spec.baseUrl,
       allowedHosts: spec.allowedHosts,
+      proxyUrl: spec.proxyUrl,
       method,
       path: spec.path,
       headers: writeHeaders,
-      body: assignedBody,
+      body: writeBody(spec.assignedValue, "assignedValue"),
       timeoutMs: spec.timeoutMs,
     });
     exchanges.push(mutationExchange);
@@ -133,16 +148,17 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
       isSuccess(mutationExchange.response.status)
     ) {
       afterExchange = await read();
-      const after = parseObject(afterExchange);
+      after = parseObject(afterExchange);
       confirmed = after !== null && sameJson(after[spec.field], spec.assignedValue);
     }
   } finally {
-    const rollbackBody = jsonBody({ [spec.field]: original }, "baselineValue");
+    const rollbackBody = writeBody(original, "baselineValue");
     let rollbackExchange: HttpExchange | null = null;
     try {
       rollbackExchange = await sendHttp({
         baseUrl: spec.baseUrl,
         allowedHosts: spec.allowedHosts,
+        proxyUrl: spec.proxyUrl,
         method,
         path: spec.path,
         headers: writeHeaders,
@@ -204,7 +220,8 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
       cleanup,
     };
   }
-  if (mutationStatus !== null && mutationStatus >= 400 && mutationStatus < 500) {
+  const response = mutationExchange.response;
+  if (response !== null && !response.truncated && REJECTION_STATUSES.includes(response.status)) {
     return {
       kind: "mass-assignment",
       verdict: "refuted",
@@ -214,7 +231,9 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
       cleanup,
     };
   }
-  if (mutationStatus !== null && isSuccess(mutationStatus)) {
+  // 202 is only an acknowledgement: the write may still happen.
+  const stored = (after as Record<string, unknown> | null)?.[spec.field];
+  if (mutationStatus !== null && isSuccess(mutationStatus) && mutationStatus !== 202 && after !== null && sameJson(stored, original)) {
     return {
       kind: "mass-assignment",
       verdict: "refuted",
@@ -227,7 +246,7 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
   return {
     kind: "mass-assignment",
     verdict: "blocked",
-    reason: `unexpected mutation status ${mutationStatus ?? "none"}`,
+    reason: `mutation status ${mutationStatus ?? "none"} shows neither a rejection nor the stored result`,
     exchanges,
     details,
     cleanup,
