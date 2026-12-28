@@ -18,6 +18,18 @@ wire_enum!(NetworkProfile {
     DastMitm = "dast-mitm",
     Load = "load",
 });
+
+impl NetworkProfile {
+    /// Load and TLS interception are active: they need L2 or higher, both as
+    /// the limit of the manifest and as the level of a run.
+    pub(crate) fn permits(self, level: Level) -> Check {
+        ensure(
+            self == Self::DastPassthrough || level >= Level::L2,
+            "the network profile needs level L2 or higher",
+        )
+    }
+}
+
 wire_enum!(PrivacyClass {
     CloudAllowed = "cloud-allowed",
     ZdrContract = "zdr-contract",
@@ -132,7 +144,6 @@ impl TargetManifest {
 
     fn needs_address_ownership(&self) -> bool {
         self.max_level >= Level::L2
-            || self.network_profile == NetworkProfile::Load
             || matches!(self.contour, Contour::InternalContour | Contour::LocalLab)
     }
 }
@@ -145,6 +156,7 @@ impl Contract for TargetManifest {
         self.allowed_hosts
             .iter()
             .try_for_each(|value| host(value))?;
+        self.network_profile.permits(self.max_level)?;
         let minimum = usize::from(self.needs_address_ownership());
         items("allowed_ip_cidrs", &self.allowed_ip_cidrs, minimum, 256)?;
         for cidr in &self.allowed_ip_cidrs {

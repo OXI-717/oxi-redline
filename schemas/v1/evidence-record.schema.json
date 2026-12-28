@@ -98,7 +98,7 @@
       ]
     },
     "verbatim_slice": {
-      "description": "Sanitized slice. Its UTF-8 encoding is at most 65536 bytes (maxLength counts characters, so the byte limit is a semantic rule).",
+      "description": "Sanitized slice. Its UTF-8 encoding is at most 65536 bytes (maxLength counts characters, so the byte limit is a semantic rule). Readers refuse a slice that the sanitizer rules would still change, before they compute its public hash.",
       "type": "string",
       "maxLength": 65536
     },

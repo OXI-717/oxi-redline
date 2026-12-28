@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use super::patterns::Pattern;
 use super::{
-    Check, Contract, CoverageEntry, EvidenceRecord, Finding, Level, SCHEMA_VERSION, TargetManifest,
-    counter, ensure, items, length, matches, matches_opt, nullable, range, timestamp, version,
-    wire_enum,
+    Check, Contract, CoverageEntry, EvidenceRecord, Finding, Level, MAX_COUNTER, SCHEMA_VERSION,
+    TargetManifest, counter, ensure, items, length, matches, matches_opt, nullable, range,
+    timestamp, version, wire_enum,
 };
 use crate::ndjson::MAX_LINE_BYTES;
+use crate::sanitize::{sanitize_argv, sanitize_before_hash};
 
 /// Built-in capability names. The position is the bit in `capability_bitmap`.
 pub mod capability {
@@ -45,6 +46,17 @@ wire_enum!(CommitOutcome {
     Drained = "drained",
     Aborted = "aborted",
 });
+wire_enum!(
+    /// Host variables a provider may receive. None of them carries a secret.
+    EnvName {
+        Lang = "LANG",
+        LcAll = "LC_ALL",
+        LcCtype = "LC_CTYPE",
+        Tz = "TZ",
+        SslCertFile = "SSL_CERT_FILE",
+        SslCertDir = "SSL_CERT_DIR",
+    }
+);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,8 +204,25 @@ fn map_keys<T>(field: &str, map: &BTreeMap<String, T>, max: usize) -> Check {
         .try_for_each(|name| matches(field, Pattern::ParameterName, name))
 }
 
+/// Integers beyond 2^53 mean different values in different readers.
+fn is_portable(number: &serde_json::Number) -> bool {
+    if let Some(value) = number.as_u64() {
+        return value <= MAX_COUNTER;
+    }
+    if let Some(value) = number.as_i64() {
+        return value.unsigned_abs() <= MAX_COUNTER;
+    }
+    number
+        .as_f64()
+        .is_some_and(|value| value.fract() != 0.0 || value.abs() <= MAX_COUNTER as f64)
+}
+
 fn line_limit(value: usize) -> Check {
     ensure(value == MAX_LINE_BYTES, "max_line_bytes must be 1048576")
+}
+
+fn handshake_seq(value: u64) -> Check {
+    ensure(value == 0, "seq of a handshake frame must be 0")
 }
 
 fn same_run(outer: &str, inner: &str) -> Check {
@@ -216,6 +245,7 @@ fn bitmap(entries: &[CapabilityEntry]) -> u32 {
 impl Hello {
     fn validate(&self) -> Check {
         self.envelope()?;
+        handshake_seq(self.seq)?;
         self.host.validate()?;
         items(
             "supported_schema_versions",
@@ -266,6 +296,7 @@ impl Welcome {
 
     fn validate(&self) -> Check {
         self.envelope()?;
+        handshake_seq(self.seq)?;
         self.provider.validate()?;
         version(&self.accepted_schema_version)?;
         let names: Vec<_> = self
@@ -291,6 +322,7 @@ impl RunStart {
             self.level <= self.target_manifest.max_level,
             "level exceeds max_level of the manifest",
         )?;
+        self.target_manifest.network_profile.permits(self.level)?;
         matches_opt(
             "resume_token",
             Pattern::ResumeToken,
@@ -300,8 +332,12 @@ impl RunStart {
         timestamp("deadline_utc", &self.deadline_utc)?;
         map_keys("parameters", &self.parameters, 64)?;
         for value in self.parameters.values() {
-            if let Scalar::Text(text) = value {
-                length("parameters", text, 0, 4096)?;
+            match value {
+                Scalar::Text(text) => length("parameters", text, 0, 4096)?,
+                Scalar::Number(number) => {
+                    ensure(is_portable(number), "an integral parameter is out of range")?
+                }
+                Scalar::Bool(_) => {}
             }
         }
         Ok(())
@@ -418,7 +454,7 @@ pub struct ExecSpec {
     pub path: String,
     pub args: Vec<String>,
     pub sha256: String,
-    pub env_allowlist: Vec<String>,
+    pub env_allowlist: Vec<EnvName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,9 +482,6 @@ impl Contract for ProviderDescriptor {
         }
         matches("exec.sha256", Pattern::Sha256, &self.exec.sha256)?;
         items("exec.env_allowlist", &self.exec.env_allowlist, 0, 32)?;
-        for name in &self.exec.env_allowlist {
-            matches("exec.env_allowlist", Pattern::EnvName, name)?;
-        }
         range(
             "handshake_timeout_ms",
             self.limits.handshake_timeout_ms,
@@ -462,6 +495,37 @@ impl Contract for ProviderDescriptor {
             600_000,
         )?;
         range("kill_grace_ms", self.limits.kill_grace_ms, 0, 10_000)?;
-        capabilities("required_capabilities", &self.required_capabilities)
+        capabilities("required_capabilities", &self.required_capabilities)?;
+        self.refuse_secrets()
+    }
+}
+
+impl ProviderDescriptor {
+    /// A descriptor is stored, shown for approval and started: a secret must
+    /// not get that far. Reported by field, never by value.
+    fn refuse_secrets(&self) -> Check {
+        let refuse = |field: &str, clean: bool| {
+            ensure(clean, &format!("{field} contains a recognizable secret"))
+        };
+        // Build metadata such as +20260115103000 is not a phone number.
+        let version = self.version.replace('+', " ");
+        let texts = [
+            ("id", &self.id),
+            ("name", &self.name),
+            ("version", &version),
+            ("license", &self.license),
+            ("exec.path", &self.exec.path),
+        ];
+        let capabilities = self
+            .required_capabilities
+            .iter()
+            .map(|name| ("required_capabilities", name));
+        for (field, text) in texts.into_iter().chain(capabilities) {
+            refuse(field, sanitize_before_hash(text) == *text)?;
+        }
+        refuse(
+            "exec.args",
+            sanitize_argv(&self.exec.args) == self.exec.args,
+        )
     }
 }

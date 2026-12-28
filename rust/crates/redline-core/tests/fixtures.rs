@@ -14,7 +14,7 @@ use redline_core::contracts::{
     BinariesManifest, CoverageEntry, EvidenceRecord, Finding, Message, ProviderDescriptor,
     RunState, TargetManifest,
 };
-use redline_core::{Contract, FindingIdentity, sanitize_argv, sanitize_before_hash};
+use redline_core::{Contract, FindingIdentity, FrameReader, sanitize_argv, sanitize_before_hash};
 use serde_json::Value;
 
 fn directory() -> PathBuf {
@@ -100,6 +100,22 @@ fn golden_fixtures_get_the_expected_verdict() {
                 "no {verdict} fixture for {kind}"
             );
         }
+    }
+}
+
+/// The same lines, byte for byte, are checked by the TypeScript reader.
+#[test]
+fn raw_lines_get_the_shared_verdict() {
+    let file = vectors("ndjson");
+    let cases = file["cases"].as_array().unwrap();
+    assert!(cases.len() >= 60);
+    for case in cases {
+        let bytes = format!("{}\n", case["line"].as_str().unwrap());
+        let mut reader = FrameReader::new(bytes.as_bytes());
+        let line = reader.next_frame().unwrap().unwrap();
+        let result = check(case["kind"].as_str().unwrap(), &line);
+        let expected = case["accepted"].as_bool().unwrap();
+        assert_eq!(result.is_ok(), expected, "{}: {result:?}", case["name"]);
     }
 }
 

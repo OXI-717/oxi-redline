@@ -1,4 +1,5 @@
 export * from "./identity";
+export * from "./json";
 export * from "./sanitize";
 export { capabilityBitmap, compareReleases, sliceBytes } from "./semantics";
 export * from "./time";

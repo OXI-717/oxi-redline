@@ -284,6 +284,33 @@
           }
         }
       }
+    },
+    {
+      "$comment": "Load and TLS interception are active: they need L2 or higher.",
+      "if": {
+        "properties": {
+          "network_profile": {
+            "enum": [
+              "dast-mitm",
+              "load"
+            ]
+          }
+        },
+        "required": [
+          "network_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "max_level": {
+            "enum": [
+              "L2",
+              "L3",
+              "L4"
+            ]
+          }
+        }
+      }
     }
   ]
 }

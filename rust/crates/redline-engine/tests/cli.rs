@@ -72,6 +72,15 @@ fn stdio_hello_correlates_and_refuses() {
     assert!(!output.status.success());
     assert_eq!(json(&output)["code"], "missing-capability");
 
+    for (seq, accepted) in [("0.0", true), ("0e0", true), ("1", false), ("0.5", false)] {
+        let line = text
+            .replace('\n', "")
+            .replace("\"seq\": 0", &format!("\"seq\":{seq}"));
+        assert!(line.contains(&format!("\"seq\":{seq},")));
+        let output = answer(&format!("{line}\n"));
+        assert_eq!(output.status.success(), accepted, "seq {seq}");
+    }
+
     let output = answer("{\"type\":\"hello\"}\n");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());

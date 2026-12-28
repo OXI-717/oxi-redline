@@ -9,7 +9,7 @@ use std::path::Path;
 use redline_core::contracts::patterns::Pattern;
 use redline_core::contracts::{
     BinaryName, CapabilityState, Channel, CommitOutcome, ContactChannel, Contour, CoverageStatus,
-    FindingStatus, GuaranteeLevel, HttpMethod, Level, LlmStatus, Message, NetworkProfile,
+    EnvName, FindingStatus, GuaranteeLevel, HttpMethod, Level, LlmStatus, Message, NetworkProfile,
     OwnershipMethod, PrivacyClass, RefuterKind, ReproducerKind, RunPhase, Severity, SliceEncoding,
     TargetTriple, capability,
 };
@@ -46,6 +46,8 @@ fn enums_equal_the_schemas() {
     let proof = "/properties/ownership_proof/properties/checks/items/properties/method/enum";
     let contact = "/properties/emergency_contact/properties/channel/enum";
     let state = "/$defs/welcome/properties/capabilities/items/properties/state/enum";
+    let environment =
+        "/$defs/provider_descriptor/properties/exec/properties/env_allowlist/items/enum";
     for (file, pointer, names) in [
         ("target-manifest", "/properties/contour/enum", Contour::WIRE),
         ("common", "/$defs/level/enum", Level::WIRE),
@@ -86,6 +88,7 @@ fn enums_equal_the_schemas() {
             GuaranteeLevel::WIRE,
         ),
         (protocol, state, CapabilityState::WIRE),
+        (protocol, environment, EnvName::WIRE),
         (
             protocol,
             "/$defs/commit/properties/outcome/enum",

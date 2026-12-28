@@ -33,7 +33,7 @@ macro_rules! patterns {
 }
 
 patterns! {
-    Semver = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$", "common", "/$defs/semver/pattern";
+    Semver = r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$", "common", "/$defs/semver/pattern";
     Sha256 = r"^[0-9a-f]{64}$", "common", "/$defs/sha256/pattern";
     RunId = r"^run_[a-z0-9]{8,64}$", "common", "/$defs/run_id/pattern";
     SpanId = r"^[0-9a-f]{16}$", "common", "/$defs/span_id/pattern";
@@ -55,9 +55,8 @@ patterns! {
     ParameterName = r"^[a-z][a-z0-9_]{0,63}$", "provider-protocol", "/$defs/run_start/properties/parameters/propertyNames/pattern";
     ExecPath = r"^(/|[A-Za-z]:\\)[^\u0000\r\n]+$", "provider-protocol", "/$defs/provider_descriptor/properties/exec/properties/path/pattern";
     ExecArg = r"^[^\u0000\r\n]*$", "provider-protocol", "/$defs/provider_descriptor/properties/exec/properties/args/items/pattern";
-    EnvName = r"^[A-Z][A-Z0-9_]{0,63}$", "provider-protocol", "/$defs/provider_descriptor/properties/exec/properties/env_allowlist/items/pattern";
-    ReleaseTag = r"^v[0-9]+\.[0-9]+\.[0-9]+$", "provider-protocol", "/$defs/binaries_manifest/properties/release/pattern";
+    ReleaseTag = r"^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$", "provider-protocol", "/$defs/binaries_manifest/properties/release/pattern";
     Commit = r"^[0-9a-f]{40}$", "provider-protocol", "/$defs/binaries_manifest/properties/source_commit/pattern";
-    WorkflowIdentity = r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$", "provider-protocol", "/$defs/binaries_manifest/properties/workflow_identity/pattern";
+    WorkflowIdentity = r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\.github/workflows/release\.yml@refs/tags/v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$", "provider-protocol", "/$defs/binaries_manifest/properties/workflow_identity/pattern";
     ArtifactFile = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", "provider-protocol", "/$defs/binaries_manifest/properties/artifacts/items/properties/file/pattern";
 }

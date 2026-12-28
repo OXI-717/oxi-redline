@@ -1,7 +1,7 @@
 // Rules that JSON Schema cannot express. redline-core enforces the same set,
 // and the `semantic` fixtures prove it on both sides.
 import { findingIdentity } from "./identity";
-import { sha256Hex } from "./sanitize";
+import { sanitizeArgv, sanitizeBeforeHash, sanitizeBytes, sha256Hex } from "./sanitize";
 import { isDate, parseUtc } from "./time";
 import {
   BUILT_IN_CAPABILITIES,
@@ -15,6 +15,7 @@ import {
   type EvidenceRecord,
   type Finding,
   type Message,
+  type ProviderDescriptor,
   type RunState,
   type TargetManifest,
 } from "./types";
@@ -85,7 +86,9 @@ function evidence(value: EvidenceRecord, report: Report): void {
   if (value.slice_start + bytes.length !== value.slice_end) {
     report("slice_end must equal slice_start plus the slice length");
   }
-  if (sha256Hex(bytes) !== value.redacted_sha256) report("redacted_sha256 does not match the slice");
+  // Hashing comes last: the public hash must never cover a secret.
+  if (!sanitizeBytes(bytes).equals(bytes)) report("verbatim_slice is not sanitized");
+  else if (sha256Hex(bytes) !== value.redacted_sha256) report("redacted_sha256 does not match the slice");
 }
 
 export function capabilityBitmap(entries: readonly CapabilityEntry[]): number {
@@ -114,6 +117,10 @@ function message(value: Message, report: Report): void {
       if (LEVELS.indexOf(value.level) > LEVELS.indexOf(value.target_manifest.max_level)) {
         report("level exceeds max_level of the manifest");
       }
+      // Integers beyond 2^53 mean different values in different readers.
+      if (Object.values(value.parameters).some((entry) => Number.isInteger(entry) && !Number.isSafeInteger(entry))) {
+        report("an integral parameter is out of range");
+      }
       return;
     case "on_evidence":
       sameRun(value.evidence.run_id);
@@ -134,6 +141,26 @@ function message(value: Message, report: Report): void {
 
 function releaseNumbers(text: string): number[] {
   return text.replace(/^v/, "").split(/[-+]/, 1)[0]!.split(".").map(Number);
+}
+
+/**
+ * A descriptor is stored, shown for approval and started: a secret must not get
+ * that far. Problems name the field, never the value.
+ */
+function descriptor(value: ProviderDescriptor, report: Report): void {
+  const refuse = (field: string) => report(`${field} contains a recognizable secret`);
+  const { id, name, version, license, exec } = value;
+  const texts: [string, string][] = [
+    ["id", id],
+    ["name", name],
+    // Build metadata such as +20260115103000 is not a phone number.
+    ["version", version.replaceAll("+", " ")],
+    ["license", license],
+    ["exec.path", exec.path],
+    ...value.required_capabilities.map((entry): [string, string] => ["required_capabilities", entry]),
+  ];
+  for (const [field, text] of texts) if (sanitizeBeforeHash(text) !== text) refuse(field);
+  if (sanitizeArgv(exec.args).some((argument, index) => argument !== exec.args[index])) refuse("exec.args");
 }
 
 /** Negative when `left` is older than `right`. Suffixes are ignored. */
@@ -166,7 +193,7 @@ const CHECKS: { [Kind in ContractKind]: (value: ContractTypes[Kind], report: Rep
   "evidence-record": evidence,
   "coverage-ledger": (value: CoverageEntry, report) => void time(report, "ts", value.ts),
   "provider-protocol": message,
-  "provider-descriptor": () => {},
+  "provider-descriptor": descriptor,
   "binaries-manifest": binaries,
 };
 

@@ -11,6 +11,7 @@ const ARGV_SECRET_FLAG = new RegExp(rules.argv_secret_flag, "i");
 const ARGV_USERINFO_FLAGS = new Set(rules.argv_userinfo_flags);
 const MARKER_START = "[REDACTED:";
 const MARKER_MAX = 64;
+const MAX_ROUNDS = 8;
 
 export function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -21,13 +22,34 @@ export function sanitizeBeforeHash(input: string): string {
   return COMPILED.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
 }
 
+/** Start of a marker that the end of `text` cuts off, or -1. */
+function cutMarker(text: string): number {
+  const open = text.lastIndexOf("[");
+  if (open === -1) return -1;
+  const candidate = text.slice(open);
+  return !candidate.includes("]") && MARKER_START.startsWith(candidate.slice(0, MARKER_START.length)) ? open : -1;
+}
+
 /**
  * Sanitizes text for a bounded contract field. A marker can be longer than the
- * secret it replaces, so the limit is applied last.
+ * secret it replaces, so the limit is applied last. The cut can expose new
+ * matches, so both steps repeat until the rules change nothing.
  */
 export function sanitizeField(input: string, maxCharacters: number): string {
-  const characters = Array.from(sanitizeBeforeHash(input));
-  return characters.length <= maxCharacters ? characters.join("") : characters.slice(0, maxCharacters).join("");
+  let text = input;
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    const clean = sanitizeBeforeHash(text);
+    const characters = Array.from(clean);
+    if (characters.length <= maxCharacters) {
+      if (clean === text) break;
+      text = clean;
+      continue;
+    }
+    const kept = characters.slice(0, maxCharacters).join("");
+    const open = cutMarker(kept);
+    text = open === -1 ? kept : kept.slice(0, open);
+  }
+  return text;
 }
 
 /** Also handles `--flag value` pairs, which a per-argument pass cannot see. */
@@ -62,7 +84,7 @@ function decodeUtf8(bytes: Uint8Array): string | null {
 }
 
 /** Latin-1 maps bytes to code units one to one, so the rules see raw bytes. */
-function sanitizeBytes(bytes: Uint8Array): Buffer {
+export function sanitizeBytes(bytes: Uint8Array): Buffer {
   return Buffer.from(sanitizeBeforeHash(Buffer.from(bytes).toString("latin1")), "latin1");
 }
 
@@ -71,15 +93,8 @@ function cut(bytes: Buffer, limit: number, isText: boolean): Buffer {
   let end = limit;
   if (isText) while (end > 0 && (bytes[end]! & 0b1100_0000) === 0b1000_0000) end -= 1;
   const window = Math.max(0, end - MARKER_MAX);
-  const tail = bytes.subarray(window, end).toString("latin1");
-  const open = tail.lastIndexOf("[");
-  if (open !== -1) {
-    const candidate = tail.slice(open);
-    if (!candidate.includes("]") && MARKER_START.startsWith(candidate.slice(0, MARKER_START.length))) {
-      end = window + open;
-    }
-  }
-  return bytes.subarray(0, end);
+  const open = cutMarker(bytes.subarray(window, end).toString("latin1"));
+  return bytes.subarray(0, open === -1 ? end : window + open);
 }
 
 /**
@@ -92,7 +107,7 @@ export function prepareEvidence(raw: string | Uint8Array): EvidenceSlice {
   const isText = decodeUtf8(sanitized) !== null;
   const limit = isText ? MAX_SLICE_BYTES : (MAX_SLICE_BYTES / 4) * 3;
   let slice = cut(sanitized, limit, isText);
-  for (let round = 0; round < 8; round += 1) {
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
     const again = sanitizeBytes(slice);
     if (again.equals(slice)) break;
     slice = cut(again, limit, isText);

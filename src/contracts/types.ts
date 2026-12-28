@@ -10,6 +10,8 @@ export const CONTOURS = ["external-owned", "staging-copy", "internal-contour", "
 export const NETWORK_PROFILES = ["dast-passthrough", "dast-mitm", "load"] as const;
 export const PRIVACY_CLASSES = ["cloud-allowed", "zdr-contract", "local-only", "deterministic-only"] as const;
 export const HTTP_METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"] as const;
+/** Host variables a provider may receive. None of them carries a secret. */
+export const ENV_NAMES = ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
 export const OWNERSHIP_METHODS = ["dns-txt", "well-known-pinned-ip", "lab-attestation"] as const;
 export const CONTACT_CHANNELS = ["phone", "email", "pager", "chat"] as const;
 export const RUN_PHASES = ["scheduled", "running", "suspended", "draining", "completed", "crashed"] as const;
@@ -299,7 +301,7 @@ export interface ProviderDescriptor {
   name: string;
   version: string;
   license: string;
-  exec: { path: string; args: string[]; sha256: string; env_allowlist: string[] };
+  exec: { path: string; args: string[]; sha256: string; env_allowlist: OneOf<typeof ENV_NAMES>[] };
   limits: { handshake_timeout_ms: number; idle_timeout_ms: number; kill_grace_ms: number };
   required_capabilities: string[];
 }

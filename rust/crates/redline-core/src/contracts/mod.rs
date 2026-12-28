@@ -28,12 +28,13 @@ pub use manifest::{
     OwnershipMethod, OwnershipProof, PrivacyClass, TargetManifest, Window,
 };
 pub use protocol::{
-    CapabilityEntry, CapabilityState, Commit, CommitCounts, CommitOutcome, Component, ErrorMessage,
-    ExecSpec, Hello, Limits, Message, OnCoverage, OnEvidence, OnFinding, OnMetric, OnProgress,
-    Ping, Pong, ProviderDescriptor, RunStart, Scalar, Welcome, capability,
+    CapabilityEntry, CapabilityState, Commit, CommitCounts, CommitOutcome, Component, EnvName,
+    ErrorMessage, ExecSpec, Hello, Limits, Message, OnCoverage, OnEvidence, OnFinding, OnMetric,
+    OnProgress, Ping, Pong, ProviderDescriptor, RunStart, Scalar, Welcome, capability,
 };
 pub use run_state::{CoverageBalances, FinalBalances, RunPhase, RunState};
 
+use crate::json::normalize;
 use crate::time::{UtcInstant, parse_utc};
 use patterns::Pattern;
 
@@ -68,8 +69,8 @@ pub trait Contract: DeserializeOwned + Serialize {
     fn validate(&self) -> Result<(), ContractError>;
 
     fn from_json(text: &str) -> Result<Self, ContractError> {
-        let value: Self =
-            serde_json::from_str(text).map_err(|error| ContractError::new(error.to_string()))?;
+        let value: Self = serde_json::from_str(&normalize(text)?)
+            .map_err(|error| ContractError::new(error.to_string()))?;
         value.validate()?;
         Ok(value)
     }

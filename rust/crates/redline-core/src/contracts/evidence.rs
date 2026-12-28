@@ -6,7 +6,7 @@ use super::{
     timestamp, version, wire_enum,
 };
 use crate::identity::sha256_hex;
-use crate::sanitize::{MAX_SLICE_BYTES, base64_decode};
+use crate::sanitize::{MAX_SLICE_BYTES, base64_decode, sanitize_bytes};
 use crate::time::parse_date;
 
 wire_enum!(SliceEncoding { Utf8 = "utf-8", Base64 = "base64" });
@@ -113,6 +113,11 @@ impl Contract for EvidenceRecord {
         ensure(
             self.slice_start.checked_add(bytes.len() as u64) == Some(self.slice_end),
             "slice_end must equal slice_start plus the slice length",
+        )?;
+        // Hashing comes last: the public hash must never cover a secret.
+        ensure(
+            sanitize_bytes(&bytes) == bytes,
+            "verbatim_slice is not sanitized",
         )?;
         ensure(
             sha256_hex(&bytes) == self.redacted_sha256,

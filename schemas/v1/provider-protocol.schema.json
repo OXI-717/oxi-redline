@@ -79,8 +79,9 @@
           "$ref": "common.schema.json#/$defs/source"
         },
         "seq": {
-          "description": "Per-sender sequence number. The handshake frame is 0.",
-          "$ref": "common.schema.json#/$defs/counter"
+          "description": "The handshake frame of either side is 0.",
+          "type": "integer",
+          "const": 0
         },
         "host": {
           "type": "object",
@@ -153,8 +154,9 @@
           "$ref": "common.schema.json#/$defs/source"
         },
         "seq": {
-          "description": "Per-sender sequence number. The handshake frame is 0.",
-          "$ref": "common.schema.json#/$defs/counter"
+          "description": "The handshake frame of either side is 0.",
+          "type": "integer",
+          "const": 0
         },
         "provider": {
           "type": "object",
@@ -272,7 +274,7 @@
           "$ref": "common.schema.json#/$defs/utc_timestamp"
         },
         "parameters": {
-          "description": "Provider-specific scalars. Secrets are never passed here.",
+          "description": "Provider-specific scalars. Secrets are never passed here. An integral number is within plus or minus 9007199254740991.",
           "type": "object",
           "maxProperties": 64,
           "propertyNames": {
@@ -287,7 +289,43 @@
             "maxLength": 4096
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "$comment": "The level of the run, not only the highest permitted one, must fit the profile.",
+          "if": {
+            "properties": {
+              "target_manifest": {
+                "properties": {
+                  "network_profile": {
+                    "enum": [
+                      "dast-mitm",
+                      "load"
+                    ]
+                  }
+                },
+                "required": [
+                  "network_profile"
+                ]
+              }
+            },
+            "required": [
+              "target_manifest"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "L2",
+                  "L3",
+                  "L4"
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "on_progress": {
       "type": "object",
@@ -719,7 +757,7 @@
       }
     },
     "provider_descriptor": {
-      "description": "Parsed form of providers.d/<id>/plugin.toml. A descriptor grants nothing: a human approves its hash before the first start.",
+      "description": "Parsed form of providers.d/<id>/plugin.toml. A descriptor grants nothing: a human approves its hash before the first start. Readers refuse a descriptor in which the sanitizer rules recognize a secret, including --flag value pairs of args.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -781,13 +819,19 @@
               "$ref": "common.schema.json#/$defs/sha256"
             },
             "env_allowlist": {
-              "description": "Names, never values, of host variables passed through.",
+              "description": "Host variables passed through. The list is closed: none of them carries a secret.",
               "type": "array",
               "maxItems": 32,
               "uniqueItems": true,
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+                "enum": [
+                  "LANG",
+                  "LC_ALL",
+                  "LC_CTYPE",
+                  "TZ",
+                  "SSL_CERT_FILE",
+                  "SSL_CERT_DIR"
+                ]
               }
             }
           }
@@ -849,9 +893,10 @@
         "release": {
           "type": "string",
           "maxLength": 64,
-          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+          "pattern": "^v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
         },
         "channel": {
+          "description": "current: the major version is 0. stable: every later release. Release tags carry no suffix.",
           "enum": [
             "stable",
             "current"
@@ -868,7 +913,7 @@
         "workflow_identity": {
           "type": "string",
           "maxLength": 512,
-          "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$"
+          "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\\.github/workflows/release\\.yml@refs/tags/v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
         },
         "generated_at": {
           "$ref": "common.schema.json#/$defs/utc_timestamp"

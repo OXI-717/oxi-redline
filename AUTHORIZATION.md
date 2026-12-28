@@ -42,7 +42,8 @@ listed.
 
 ## 3. Permitted activity
 
-Mark the highest permitted level. A level includes the levels above it.
+Mark the highest permitted level. It includes every level with a lower number and
+nothing else: L2 permits L0, L1 and L2, but not L3.
 
 - [ ] **L0** Static analysis of code and configuration, no traffic
 - [ ] **L1** Passive, harmless requests
@@ -50,9 +51,10 @@ Mark the highest permitted level. A level includes the levels above it.
 - [ ] **L3** Attack chains that can change data
 - [ ] **L4** Attack chains under a separate contract
 
-Load and resilience tests need at least L2 and a separate permission:
+**No level permits load or resilience tests, not even L4.** They need L2 or higher
+and the separate consent below. Without this mark they are forbidden:
 
-- [ ] Load tests are permitted within the limits below.
+- [ ] Load and resilience tests are permitted within the limits below.
 
 | Limit | Value |
 | --- | --- |

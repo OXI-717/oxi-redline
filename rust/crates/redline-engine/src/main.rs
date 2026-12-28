@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use redline_core::Contract;
 use redline_core::contracts::CapabilityState::{Available, ContractOnly};
-use redline_core::contracts::{Level, NetworkProfile, TargetManifest, capability};
+use redline_core::contracts::{NetworkProfile, TargetManifest, capability};
 use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
 use serde::Serialize;
@@ -193,10 +193,6 @@ fn proxy(args: &ProxyArgs) -> Result<Accepted, String> {
     require(
         profile == manifest.network_profile,
         "the profile differs from network_profile of the manifest",
-    )?;
-    require(
-        profile != NetworkProfile::DastMitm || manifest.max_level >= Level::L2,
-        "dast-mitm needs level L2 or higher",
     )?;
     require(args.listen.ip().is_loopback(), "listen must be loopback")?;
     Ok(Accepted::Proxy {

@@ -6,6 +6,7 @@
 pub mod contracts;
 pub mod handshake;
 pub mod identity;
+mod json;
 pub mod ndjson;
 pub mod net;
 pub mod readiness;

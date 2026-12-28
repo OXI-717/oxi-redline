@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0.0",
+  "type": "run_start",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "host",
+  "seq": 1,
+  "target_manifest": {
+    "schema_version": "1.0.0",
+    "target_id": "lab-mini",
+    "contour": "local-lab",
+    "allowed_hosts": [
+      "lab-web",
+      "10.20.0.5"
+    ],
+    "allowed_ip_cidrs": [
+      "10.20.0.0/24",
+      "fd00:20::/64"
+    ],
+    "allowed_ports": [
+      8080,
+      8443
+    ],
+    "allowed_methods": [
+      "GET",
+      "POST"
+    ],
+    "excluded_paths": [
+      "/admin/delete"
+    ],
+    "max_level": "L2",
+    "network_profile": "load",
+    "global_rps_cap": 5000,
+    "max_concurrency": 1000,
+    "privacy_class": "local-only",
+    "ownership_proof": {
+      "authorization_ref": "auth-2026-0001",
+      "authorization_sha256": "d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c",
+      "approved_at": "2026-01-15T09:00:00Z",
+      "checks": []
+    },
+    "window_utc": {
+      "start": "2026-01-15T10:00:00Z",
+      "end": "2026-01-15T12:00:00Z"
+    },
+    "emergency_contact": {
+      "role": "on-call engineer",
+      "channel": "email",
+      "address": "oncall@example.com"
+    }
+  },
+  "level": "L2",
+  "resume_token": null,
+  "resume_from_seq": 0,
+  "deadline_utc": "2026-01-15T12:00:00Z",
+  "parameters": {
+    "profile": "smoke",
+    "samples": 3,
+    "verbose": false
+  }
+}

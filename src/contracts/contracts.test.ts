@@ -1,11 +1,14 @@
 import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import ndjson from "../../schemas/v1/fixtures/vectors.ndjson.json";
+import { LineDecoder } from "../providers/ndjson";
 import { FIXTURES } from "./fixtures.generated";
 import {
   BUILT_IN_CAPABILITIES,
   CONTACT_CHANNELS,
   CONTOURS,
   COVERAGE_STATUSES,
+  ENV_NAMES,
   FINDING_STATUSES,
   GUARANTEE_LEVELS,
   HTTP_METHODS,
@@ -21,7 +24,9 @@ import {
   SCHEMAS,
   SCHEMA_VERSION,
   SEVERITIES,
+  canonicalJson,
   findingIdentity,
+  parseJson,
   parseUtc,
   prepareEvidence,
   sanitizeBeforeHash,
@@ -39,8 +44,8 @@ describe("golden fixtures", () => {
   it("indexes every fixture file", () => {
     const files = readdirSync(new URL("../../schemas/v1/fixtures/", import.meta.url))
       .filter((name) => !name.startsWith("vectors."))
-      .map((name) => name.replace(/\.json$/, ""))
-      .sort();
+      .sort()
+      .map((name) => name.replace(/\.json$/, ""));
     expect(FIXTURES.map(([name]) => name)).toEqual(files);
   });
 
@@ -72,6 +77,42 @@ describe("golden fixtures", () => {
     const copy = { ...fixture("finding.valid.candidate"), severity: "MARKER-value" };
     const result = validateContract("finding", copy);
     expect(JSON.stringify(result)).not.toContain("MARKER");
+    const secret = fixture("provider-descriptor.semantic.secret-argument-pair");
+    const refused = validateContract("provider-descriptor", secret);
+    expect(refused).toEqual({ ok: false, problems: ["exec.args contains a recognizable secret"] });
+  });
+});
+
+describe("raw JSON", () => {
+  it.each(ndjson.cases)("$name", ({ kind, line, accepted }) => {
+    const read = () => {
+      const [text] = [...new LineDecoder().push(Buffer.from(`${line}\n`))];
+      return validateContract(kind as ContractKind, parseJson(text!)).ok;
+    };
+    let ok = false;
+    try {
+      ok = read();
+    } catch (error) {
+      expect(error).toBeInstanceOf(SyntaxError);
+    }
+    expect(ok).toBe(accepted);
+  });
+
+  it("changes no document it accepts", () => {
+    for (const [, document] of FIXTURES) expect(parseJson(JSON.stringify(document, null, 2))).toEqual(document);
+    const text = `{"a\\"1.0" : ["1e-400", 2.0, true],\n"я":{"a":null}, "b":{"a":-0.5}}`;
+    expect(parseJson(text)).toEqual(JSON.parse(text));
+  });
+
+  it("reads a full line quickly", () => {
+    const started = performance.now();
+    parseJson(JSON.stringify({ text: '\\"'.repeat(MAX_LINE_BYTES / 4), list: Array(100_000).fill(1.5) }));
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("writes equal documents as equal text", () => {
+    expect(canonicalJson({ b: [{ d: 1, c: null }], a: "x" })).toBe('{"a":"x","b":[{"c":null,"d":1}]}');
+    expect(canonicalJson([2, 1])).not.toBe(canonicalJson([1, 2]));
   });
 });
 
@@ -87,6 +128,7 @@ describe("type parity with the schemas", () => {
     ["target-manifest.schema.json", "properties/allowed_methods/items/enum", HTTP_METHODS],
     ["target-manifest.schema.json", "properties/ownership_proof/properties/checks/items/properties/method/enum", OWNERSHIP_METHODS],
     ["target-manifest.schema.json", "properties/emergency_contact/properties/channel/enum", CONTACT_CHANNELS],
+    ["provider-protocol.schema.json", "$defs/provider_descriptor/properties/exec/properties/env_allowlist/items/enum", ENV_NAMES],
     ["run-state.schema.json", "properties/state/enum", RUN_PHASES],
     ["finding.schema.json", "properties/severity/enum", SEVERITIES],
     ["finding.schema.json", "properties/status/enum", FINDING_STATUSES],
@@ -173,7 +215,12 @@ describe("sanitizer", () => {
   }, 60_000);
 
   it("limits fields after redaction", () => {
-    expect(sanitizeField("token=a ".repeat(100), 256)).toHaveLength(256);
+    for (let limit = 1; limit < 80; limit += 1) {
+      const text = sanitizeField("x token=a user@example.com ".repeat(10), limit);
+      expect(text.length).toBeLessThanOrEqual(limit);
+      expect(text).not.toMatch(/token=a|user@/);
+      expect(sanitizeField(text, limit), "a second pass changes nothing").toBe(text);
+    }
   });
 });
 
