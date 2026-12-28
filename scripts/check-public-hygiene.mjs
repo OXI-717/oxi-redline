@@ -20,6 +20,7 @@ const HOSTS = new Set([
   "raw.githubusercontent.com",
   "token.actions.githubusercontent.com",
   "json-schema.org",
+  "spec.openapis.org",
   "www.apache.org",
   "www.w3.org",
 ]);

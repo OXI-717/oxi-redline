@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { SCHEMA_VERSION, sha256Hex, type ProviderDescriptor } from "../contracts/index";
+import { BUILT_IN_CAPABILITIES, SCHEMA_VERSION, sha256Hex, type ProviderDescriptor } from "../contracts/index";
 import { ProviderSession } from "./session";
 
 const VERSION = "0.1.0";
@@ -18,6 +18,21 @@ function locate(name: string): string | undefined {
   const directories = explicit === undefined ? [join(target, "debug"), join(target, "release")] : [explicit];
   return directories.map((directory) => join(directory, `${name}${suffix}`)).find((path) => existsSync(path));
 }
+
+// What each binary does today. A capability that changes state changes this list.
+const AVAILABLE: Record<string, readonly string[]> = {
+  "redline-engine": [
+    "handshake",
+    "proxy-dast-passthrough",
+    "proxy-dast-mitm",
+    "proxy-load",
+    "load-http2",
+    "load-websocket",
+    "tls-probe",
+    "watchdog",
+  ],
+  "outpost-agent": ["handshake", "outpost-check", "outpost-self-test"],
+};
 
 const IDENTITY = {
   run_id: "run_0000000000live",
@@ -46,7 +61,6 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
   it.runIf(path !== undefined)("answers hello with a valid, correlated welcome", async () => {
     const session = await ProviderSession.open(descriptor(["handshake"]), IDENTITY);
     try {
-      const expectedBitmap = name === "outpost-agent" ? 769 : 1 | (1 << 4) | (1 << 5);
       expect(session.welcome).toMatchObject({
         type: "welcome",
         run_id: IDENTITY.run_id,
@@ -55,21 +69,18 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
         seq: 0,
         provider: { name, version: VERSION },
         accepted_schema_version: SCHEMA_VERSION,
-        capability_bitmap: expectedBitmap,
       });
+      const available = session.welcome.capabilities
+        .filter((entry) => entry.state === "available")
+        .map((entry) => entry.name);
+      expect(available).toEqual(AVAILABLE[name]);
+      const expectedBitmap = available.reduce(
+        (bits, entry) => bits | (1 << (BUILT_IN_CAPABILITIES as readonly string[]).indexOf(entry)),
+        0,
+      );
+      expect(session.welcome.capability_bitmap).toBe(expectedBitmap);
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
-      if (name === "outpost-agent") {
-        expect(unfinished.length, "outpost capabilities are available").toBe(0);
-        expect(session.welcome.capabilities).toEqual(
-          expect.arrayContaining([
-            { name: "handshake", state: "available" },
-            { name: "outpost-check", state: "available" },
-            { name: "outpost-self-test", state: "available" },
-          ]),
-        );
-      } else {
-        expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
-      }
+      expect(unfinished.length, "nothing built in is left unfinished").toBe(0);
     } finally {
       await session.close();
     }
@@ -87,8 +98,9 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
     }
   });
 
-  it.runIf(path !== undefined)("refuses a capability it does not have yet", async () => {
-    const missing = "proxy-load";
+  it.runIf(path !== undefined)("refuses a capability it does not have", async () => {
+    // The engine never does the work of the agent, and the agent never does the work of the engine.
+    const missing = name === "redline-engine" ? "outpost-check" : "proxy-load";
     await expect(ProviderSession.open(descriptor([missing]), IDENTITY)).rejects.toMatchObject({
       name: "ProviderFailure",
       code: "missing-capability",

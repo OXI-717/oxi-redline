@@ -2,35 +2,42 @@
 
 mod load;
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use redline_core::Contract;
-use redline_core::contracts::CapabilityState::{Available, ContractOnly};
+use redline_core::contracts::CapabilityState::Available;
 use redline_core::contracts::{NetworkProfile, TargetManifest, capability};
 use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
+use redline_engine::proxy::{ProxyConfig, ServerOptions, start_proxy};
+use redline_engine::tls_probe::run_cli as run_tls_probe;
+use redline_engine::watchdog::{WatchdogConfig, run_watchdog_until};
 use serde::Serialize;
 
 const NAME: &str = "redline-engine";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
+const EXIT_ABORTED: u8 = 4;
 
 const PROVIDER: Provider<'static> = Provider {
     name: NAME,
     version: VERSION,
     capabilities: &[
         (capability::HANDSHAKE, Available),
-        (capability::PROXY_DAST_PASSTHROUGH, ContractOnly),
-        (capability::PROXY_DAST_MITM, ContractOnly),
-        (capability::PROXY_LOAD, ContractOnly),
+        (capability::PROXY_DAST_PASSTHROUGH, Available),
+        (capability::PROXY_DAST_MITM, Available),
+        (capability::PROXY_LOAD, Available),
         (capability::LOAD_HTTP2, Available),
         (capability::LOAD_WEBSOCKET, Available),
-        (capability::TLS_PROBE, ContractOnly),
-        (capability::WATCHDOG, ContractOnly),
+        (capability::TLS_PROBE, Available),
+        (capability::WATCHDOG, Available),
     ],
 };
 
@@ -87,11 +94,20 @@ impl From<Profile> for NetworkProfile {
 struct ProxyArgs {
     #[command(flatten)]
     manifest: ManifestArg,
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, default_value = "dast-passthrough")]
     profile: Profile,
     /// Listening address. Only loopback is accepted.
     #[arg(long, default_value = "127.0.0.1:0")]
     listen: SocketAddr,
+    /// Run identifier carried in `X-Oxi-Redline-Run`.
+    #[arg(long, default_value = "run_00000000")]
+    run_id: String,
+    /// Unix control socket for pings and the kill-switch.
+    #[arg(long, value_name = "PATH")]
+    control_socket: Option<PathBuf>,
+    /// Write the ephemeral CA certificate (PEM) of `dast-mitm` here.
+    #[arg(long, value_name = "PATH")]
+    ca_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -129,26 +145,24 @@ struct WatchdogArgs {
     /// Consecutive missed health checks before the stop.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
     max_misses: u32,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Accepted {
-    Proxy {
-        target_id: String,
-        profile: NetworkProfile,
-        listen: SocketAddr,
-    },
-    TlsProbe {
-        target_id: String,
-        host: String,
-        port: u16,
-    },
-    Watchdog {
-        target_id: String,
-        stop_within_ms: u32,
-        max_misses: u32,
-    },
+    /// Unix control socket of the proxy.
+    #[arg(long, value_name = "PATH")]
+    control_socket: Option<PathBuf>,
+    /// Program to supervise; started from an argument list, never a shell.
+    #[arg(long, value_name = "PATH")]
+    supervise_program: Option<PathBuf>,
+    /// One argument of the supervised program.
+    #[arg(long = "supervise-arg", value_name = "ARG", allow_hyphen_values = true)]
+    supervise_args: Vec<String>,
+    /// Watch an existing process id.
+    #[arg(long)]
+    pid: Option<u32>,
+    /// Health check interval.
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u32).range(10..=1_000))]
+    health_interval_ms: u32,
+    /// Send the kill-switch to the control socket and exit.
+    #[arg(long)]
+    send_kill: bool,
 }
 
 fn read_bounded(path: &Path) -> Result<String, String> {
@@ -180,56 +194,199 @@ fn require(condition: bool, message: &str) -> Result<(), String> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
 }
 
-fn proxy(args: &ProxyArgs) -> Result<Accepted, String> {
-    let manifest = load_manifest(&args.manifest)?;
-    let profile = NetworkProfile::from(args.profile);
-    require(
-        profile == manifest.network_profile,
-        "the profile differs from network_profile of the manifest",
-    )?;
-    require(args.listen.ip().is_loopback(), "listen must be loopback")?;
-    Ok(Accepted::Proxy {
-        target_id: manifest.target_id,
-        profile,
-        listen: args.listen,
-    })
+fn write_line<T: Serialize>(value: &T) -> Result<(), String> {
+    let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    std::io::stdout()
+        .lock()
+        .write_all(&line)
+        .and_then(|()| std::io::stdout().lock().flush())
+        .map_err(|error| format!("write failed: {error}"))
 }
 
-fn tls_probe(args: &TlsProbeArgs) -> Result<Accepted, String> {
-    let manifest = load_manifest(&args.manifest)?;
-    require(
-        !args.host.starts_with("*.") && manifest.allowed_hosts.contains(&args.host),
-        "host is not listed in the manifest",
-    )?;
-    require(
-        manifest.allowed_ports.contains(&args.port),
-        "port is not listed in the manifest",
-    )?;
-    Ok(Accepted::TlsProbe {
-        target_id: manifest.target_id,
-        host: args.host.clone(),
-        port: args.port,
-    })
-}
-
-fn watchdog(args: &WatchdogArgs) -> Result<Accepted, String> {
-    let manifest = load_manifest(&args.manifest)?;
-    Ok(Accepted::Watchdog {
-        target_id: manifest.target_id,
-        stop_within_ms: args.stop_within_ms,
-        max_misses: args.max_misses,
-    })
-}
-
-fn report(command: &'static str, result: Result<Accepted, String>) -> ExitCode {
-    let readiness = match result {
-        Ok(arguments) => Readiness::contract_only(NAME, VERSION, command, arguments),
-        Err(reason) => Readiness::rejected(NAME, VERSION, command, reason),
-    };
+fn rejected(command: &'static str, reason: String) -> ExitCode {
+    let readiness = Readiness::<()>::rejected(NAME, VERSION, command, reason);
     let code = readiness.exit_code();
     match redline_core::encode_frame(&readiness) {
         Ok(line) if std::io::stdout().lock().write_all(&line).is_ok() => ExitCode::from(code),
         _ => ExitCode::FAILURE,
+    }
+}
+
+/// How the load module reports a refusal.
+fn report(command: &'static str, result: Result<Infallible, String>) -> ExitCode {
+    let Err(reason) = result;
+    rejected(command, reason)
+}
+
+fn proxy_command(args: &ProxyArgs) -> ExitCode {
+    let manifest = match load_manifest(&args.manifest) {
+        Ok(manifest) => manifest,
+        Err(reason) => return rejected("proxy", reason),
+    };
+    let profile = NetworkProfile::from(args.profile);
+    if let Err(reason) = require(
+        profile == manifest.network_profile,
+        "the profile differs from network_profile of the manifest",
+    )
+    .and_then(|()| require(args.listen.ip().is_loopback(), "listen must be loopback"))
+    {
+        return rejected("proxy", reason);
+    }
+    let target_id = manifest.target_id.clone();
+    let config = ProxyConfig {
+        manifest,
+        listen: args.listen,
+        run_id: args.run_id.clone(),
+        control_socket: args.control_socket.clone(),
+        ca_file: args.ca_file.clone(),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return rejected("proxy", format!("runtime: {error}")),
+    };
+    runtime.block_on(async move {
+        let proxy = match start_proxy(config, ServerOptions::production()).await {
+            Ok(proxy) => proxy,
+            Err(reason) => return rejected("proxy", reason),
+        };
+        if let Err(error) = write_line(&proxy.ready) {
+            eprintln!("{NAME}: {error}");
+            return ExitCode::FAILURE;
+        }
+        let outcome = proxy.wait_with_signals().await;
+        let message = redline_engine::proxy::OutcomeMessage {
+            schema_version: redline_core::SCHEMA_VERSION,
+            component: NAME,
+            version: VERSION,
+            command: "proxy",
+            state: if outcome.aborted {
+                "aborted"
+            } else {
+                "stopped"
+            },
+            target_id,
+            profile,
+            run_id: args.run_id.clone(),
+            reason: outcome.reason.clone(),
+        };
+        let _ = write_line(&message);
+        if outcome.aborted {
+            ExitCode::from(EXIT_ABORTED)
+        } else {
+            ExitCode::SUCCESS
+        }
+    })
+}
+
+fn tls_probe_command(args: &TlsProbeArgs) -> ExitCode {
+    let manifest = match load_manifest(&args.manifest) {
+        Ok(manifest) => manifest,
+        Err(reason) => return rejected("tls-probe", reason),
+    };
+    if let Err(reason) = require(
+        !args.host.starts_with("*.") && manifest.allowed_hosts.contains(&args.host),
+        "host is not listed in the manifest",
+    )
+    .and_then(|()| {
+        require(
+            manifest.allowed_ports.contains(&args.port),
+            "port is not listed in the manifest",
+        )
+    }) {
+        return rejected("tls-probe", reason);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return rejected("tls-probe", format!("runtime: {error}")),
+    };
+    let report = runtime.block_on(run_tls_probe(manifest, &args.host, args.port));
+    match report {
+        Ok(report) => {
+            if let Err(error) = write_line(&report) {
+                eprintln!("{NAME}: {error}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(reason) => rejected("tls-probe", reason),
+    }
+}
+
+/// A flag that SIGTERM, SIGINT and SIGHUP set, so the watchdog can stop what it
+/// supervises before it exits. The handlers are installed before it returns.
+fn termination_flag() -> Result<Arc<AtomicBool>, String> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("runtime: {error}"))?;
+    let guard = runtime.enter();
+    let install = |kind| signal(kind).map_err(|error| format!("signal handler: {error}"));
+    let mut terminate = install(SignalKind::terminate())?;
+    let mut interrupt = install(SignalKind::interrupt())?;
+    let mut hangup = install(SignalKind::hangup())?;
+    drop(guard);
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&flag);
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+                _ = hangup.recv() => {}
+            }
+        });
+        seen.store(true, Ordering::SeqCst);
+    });
+    Ok(flag)
+}
+
+fn watchdog_command(args: &WatchdogArgs) -> ExitCode {
+    let manifest = match load_manifest(&args.manifest) {
+        Ok(manifest) => manifest,
+        Err(reason) => return rejected("watchdog", reason),
+    };
+    let control_socket = match &args.control_socket {
+        Some(path) => path.clone(),
+        None => return rejected("watchdog", "watchdog needs --control-socket".to_owned()),
+    };
+    let config = WatchdogConfig {
+        manifest,
+        control_socket,
+        supervise_program: args.supervise_program.clone(),
+        supervise_args: args.supervise_args.clone(),
+        pid: args.pid,
+        stop_within_ms: args.stop_within_ms,
+        max_misses: args.max_misses,
+        health_interval_ms: args.health_interval_ms,
+        send_kill: args.send_kill,
+    };
+    let terminate = match termination_flag() {
+        Ok(flag) => flag,
+        Err(reason) => return rejected("watchdog", reason),
+    };
+    match run_watchdog_until(&config, &terminate) {
+        Ok(outcome) => {
+            if let Err(error) = write_line(&outcome) {
+                eprintln!("{NAME}: {error}");
+                return ExitCode::FAILURE;
+            }
+            if outcome.aborted && outcome.state == "aborted" {
+                ExitCode::from(EXIT_ABORTED)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(reason) => rejected("watchdog", reason),
     }
 }
 
@@ -243,9 +400,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Proxy(args) => report("proxy", proxy(&args)),
+        Command::Proxy(args) => proxy_command(&args),
         Command::Load(args) => load::command(args),
-        Command::TlsProbe(args) => report("tls-probe", tls_probe(&args)),
-        Command::Watchdog(args) => report("watchdog", watchdog(&args)),
+        Command::TlsProbe(args) => tls_probe_command(&args),
+        Command::Watchdog(args) => watchdog_command(&args),
     }
 }
