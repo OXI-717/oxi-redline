@@ -1,0 +1,63 @@
+rules:
+  - id: oxi-redline.ts.unauthenticated-sensitive-route
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      Sensitive administrative, billing, or account-mutation route is registered
+      directly with a handler and no authentication middleware (CWE-306).
+    metadata:
+      cwe:
+        - "CWE-306: Missing Authentication for Critical Function"
+      category: security
+      confidence: MEDIUM
+      license: Apache-2.0
+    patterns:
+      - pattern-either:
+          - pattern: $APP.post($PATH, $HANDLER)
+          - pattern: $APP.put($PATH, $HANDLER)
+          - pattern: $APP.patch($PATH, $HANDLER)
+          - pattern: $APP.delete($PATH, $HANDLER)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export|webhooks)([/\"'].*)?$"
+      - pattern-not: $APP.$METHOD($PATH, requireAuth, ...)
+      - pattern-not: $APP.$METHOD($PATH, authenticate, ...)
+      - pattern-not: $APP.$METHOD($PATH, authMiddleware, ...)
+
+  - id: oxi-redline.py.unauthenticated-sensitive-route
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Sensitive administrative or billing route lacks an authentication
+      decorator or dependency guard (CWE-306).
+    metadata:
+      cwe:
+        - "CWE-306: Missing Authentication for Critical Function"
+      category: security
+      confidence: MEDIUM
+      license: Apache-2.0
+    patterns:
+      - pattern: |
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(...):
+              ...
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(post|put|patch|delete)$"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^[\"']/(api/)?(admin|internal|billing|users|roles|settings|export)([/\"'].*)?$"
+      - pattern-not: |
+          @$APP.$METHOD($PATH, dependencies=[..., Depends($AUTH), ...])
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @login_required
+          @$APP.$METHOD($PATH, ...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @$APP.$METHOD($PATH, ...)
+          @login_required
+          def $FUNC(...):
+              ...

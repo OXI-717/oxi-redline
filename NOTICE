@@ -5,3 +5,8 @@ This product is licensed under the Apache License, Version 2.0.
 
 It includes third-party software under other licenses. See
 THIRD_PARTY_NOTICES.md for the list and the license texts.
+
+The six-phase code audit workflow in src/audit/ incorporates five architectural
+patterns inspired by the Cloudflare security audit skill (entry-point pass,
+strict candidate qualification rules, base-branch threat model loading,
+four-outcome CI gate with SARIF 2.1.0 export, and incremental baselines).
