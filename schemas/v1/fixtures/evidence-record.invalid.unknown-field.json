@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0.0",
+  "evidence_id": "evd_00000001",
+  "run_id": "run_00000000demo",
+  "source_tool": "probe-engine",
+  "source_version": "0.1.0",
+  "environment_fingerprint": {
+    "tool_semver": "0.1.0",
+    "target_revision": "release-42",
+    "template_sha256": null,
+    "captured_on": "2026-01-15"
+  },
+  "command_argv_sanitized": [
+    "probe-engine",
+    "--case",
+    "idor",
+    "--token",
+    "[REDACTED:secret]"
+  ],
+  "slice_encoding": "utf-8",
+  "verbatim_slice": "GET /api/orders/1002 HTTP/1.1\r\nHost: shop.example.com\r\nAuthorization: [REDACTED:header]\r\n\r\nHTTP/1.1 200 OK\r\n",
+  "slice_start": 0,
+  "slice_end": 108,
+  "full_artifact_ref": {
+    "path": "run_00000000demo/evd_00000001.txt",
+    "sha256": "b033f38cb019a514d22d6a3b3548ee47f541793175a123b6553b81a89c23b5b2",
+    "bytes": 108
+  },
+  "redacted_sha256": "b033f38cb019a514d22d6a3b3548ee47f541793175a123b6553b81a89c23b5b2",
+  "raw_sha256": "bd44e64946703059311ba1d9486ecbdd9b502ebf237ced3141f5f67c51034888",
+  "captured_at": "2026-01-15T10:00:00Z",
+  "raw_slice": "x"
+}

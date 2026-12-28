@@ -1,0 +1,968 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/provider-protocol.schema.json",
+  "title": "Provider protocol",
+  "description": "NDJSON messages between the host and a provider process, plus the provider descriptor (plugin.toml) and the release manifest (binaries.json). One JSON object per line, at most 1 MiB including the newline. The root schema validates one message.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/welcome"
+    },
+    {
+      "$ref": "#/$defs/run_start"
+    },
+    {
+      "$ref": "#/$defs/on_progress"
+    },
+    {
+      "$ref": "#/$defs/on_metric"
+    },
+    {
+      "$ref": "#/$defs/on_evidence"
+    },
+    {
+      "$ref": "#/$defs/on_finding"
+    },
+    {
+      "$ref": "#/$defs/on_coverage"
+    },
+    {
+      "$ref": "#/$defs/ping"
+    },
+    {
+      "$ref": "#/$defs/pong"
+    },
+    {
+      "$ref": "#/$defs/commit"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "capability": {
+      "description": "Built-in names map to bit positions in the order listed. Third-party providers use x-<vendor>-<name>, which has no bit.",
+      "type": "string",
+      "pattern": "^(handshake|proxy-dast-passthrough|proxy-dast-mitm|proxy-load|load-http2|load-websocket|tls-probe|watchdog|outpost-check|outpost-self-test|x-[a-z0-9]+(-[a-z0-9]+)+)$"
+    },
+    "hello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "host",
+        "supported_schema_versions",
+        "required_capabilities",
+        "max_line_bytes"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "hello"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "The handshake frame of either side is 0.",
+          "type": "integer",
+          "const": 0
+        },
+        "host": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "$ref": "common.schema.json#/$defs/identifier"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/semver"
+            }
+          }
+        },
+        "supported_schema_versions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "common.schema.json#/$defs/semver"
+          }
+        },
+        "required_capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/capability"
+          }
+        },
+        "max_line_bytes": {
+          "const": 1048576
+        }
+      }
+    },
+    "welcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "provider",
+        "accepted_schema_version",
+        "capabilities",
+        "capability_bitmap",
+        "max_line_bytes"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "welcome"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "The handshake frame of either side is 0.",
+          "type": "integer",
+          "const": 0
+        },
+        "provider": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "$ref": "common.schema.json#/$defs/identifier"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/semver"
+            }
+          }
+        },
+        "accepted_schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "state"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/capability"
+              },
+              "state": {
+                "description": "contract-only: the interface is frozen but this build does not implement the behavior.",
+                "enum": [
+                  "available",
+                  "contract-only"
+                ]
+              }
+            }
+          }
+        },
+        "capability_bitmap": {
+          "description": "Bits of the built-in capabilities whose state is available.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "max_line_bytes": {
+          "const": 1048576
+        }
+      }
+    },
+    "run_start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "target_manifest",
+        "level",
+        "resume_token",
+        "resume_from_seq",
+        "deadline_utc",
+        "parameters"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "run_start"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "target_manifest": {
+          "$ref": "target-manifest.schema.json"
+        },
+        "level": {
+          "$ref": "common.schema.json#/$defs/level"
+        },
+        "resume_token": {
+          "anyOf": [
+            {
+              "$ref": "common.schema.json#/$defs/resume_token"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resume_from_seq": {
+          "description": "Last durable seq of this provider. Its next frame must be this value plus one.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "deadline_utc": {
+          "$ref": "common.schema.json#/$defs/utc_timestamp"
+        },
+        "parameters": {
+          "description": "Provider-specific scalars. Secrets are never passed here. An integral number is within plus or minus 9007199254740991.",
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ],
+            "maxLength": 4096
+          }
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "The level of the run, not only the highest permitted one, must fit the profile.",
+          "if": {
+            "properties": {
+              "target_manifest": {
+                "properties": {
+                  "network_profile": {
+                    "enum": [
+                      "dast-mitm",
+                      "load"
+                    ]
+                  }
+                },
+                "required": [
+                  "network_profile"
+                ]
+              }
+            },
+            "required": [
+              "target_manifest"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "enum": [
+                  "L2",
+                  "L3",
+                  "L4"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "on_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "phase",
+        "completed",
+        "total",
+        "message"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "on_progress"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "phase": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "completed": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "total": {
+          "anyOf": [
+            {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "on_metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "name",
+        "unit",
+        "value",
+        "window_ms",
+        "labels",
+        "metrics_dropped"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "on_metric"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "name": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "unit": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "value": {
+          "type": "number"
+        },
+        "window_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 3600000
+        },
+        "labels": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "metrics_dropped": {
+          "description": "Metrics dropped so far: the channel is lossy by design.",
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "on_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "evidence"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "on_evidence"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "evidence": {
+          "$ref": "evidence-record.schema.json"
+        }
+      }
+    },
+    "on_finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "finding"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "on_finding"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "finding": {
+          "$ref": "finding.schema.json"
+        }
+      }
+    },
+    "on_coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "coverage"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "on_coverage"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "coverage": {
+          "$ref": "coverage-ledger.schema.json"
+        }
+      }
+    },
+    "ping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "ping"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "pong": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "ping_seq"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "pong"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "ping_seq": {
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "outcome",
+        "counts"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "commit"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "outcome": {
+          "enum": [
+            "completed",
+            "drained",
+            "aborted"
+          ]
+        },
+        "counts": {
+          "description": "Records sent in this session. The host refuses a commit that does not match what it received.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "evidence",
+            "findings",
+            "coverage"
+          ],
+          "properties": {
+            "evidence": {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            "findings": {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            "coverage": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "type",
+        "run_id",
+        "span_id",
+        "source",
+        "seq",
+        "code",
+        "message",
+        "fatal",
+        "retryable"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "type": {
+          "const": "error"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/run_id"
+        },
+        "span_id": {
+          "$ref": "common.schema.json#/$defs/span_id"
+        },
+        "source": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "seq": {
+          "description": "Per-sender sequence number. The handshake frame is 0.",
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "code": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "fatal": {
+          "type": "boolean"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "provider_descriptor": {
+      "description": "Parsed form of providers.d/<id>/plugin.toml. A descriptor grants nothing: a human approves its hash before the first start. Readers refuse a descriptor in which the sanitizer rules recognize a secret, including --flag value pairs of args.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "id",
+        "name",
+        "version",
+        "license",
+        "exec",
+        "limits",
+        "required_capabilities"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "id": {
+          "$ref": "common.schema.json#/$defs/source"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/semver"
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "exec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "args",
+            "sha256",
+            "env_allowlist"
+          ],
+          "properties": {
+            "path": {
+              "description": "Absolute path. Never resolved through a shell or PATH.",
+              "type": "string",
+              "maxLength": 1024,
+              "pattern": "^(/|[A-Za-z]:\\\\)[^\\u0000\\r\\n]+$"
+            },
+            "args": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 1024,
+                "pattern": "^[^\\u0000\\r\\n]*$"
+              }
+            },
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "env_allowlist": {
+              "description": "Host variables passed through. The list is closed: none of them carries a secret.",
+              "type": "array",
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "LANG",
+                  "LC_ALL",
+                  "LC_CTYPE",
+                  "TZ",
+                  "SSL_CERT_FILE",
+                  "SSL_CERT_DIR"
+                ]
+              }
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "handshake_timeout_ms",
+            "idle_timeout_ms",
+            "kill_grace_ms"
+          ],
+          "properties": {
+            "handshake_timeout_ms": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 60000
+            },
+            "idle_timeout_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 600000
+            },
+            "kill_grace_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000
+            }
+          }
+        },
+        "required_capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/capability"
+          }
+        }
+      }
+    },
+    "binaries_manifest": {
+      "description": "Release manifest signed with Cosign. Clients verify the signature against workflow_identity before trusting any digest.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "release",
+        "channel",
+        "minimum_version",
+        "source_commit",
+        "workflow_identity",
+        "generated_at",
+        "artifacts"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "common.schema.json#/$defs/schema_version"
+        },
+        "release": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+        },
+        "channel": {
+          "description": "current: the major version is 0. stable: every later release. Release tags carry no suffix.",
+          "enum": [
+            "stable",
+            "current"
+          ]
+        },
+        "minimum_version": {
+          "description": "Clients refuse to roll back below this version.",
+          "$ref": "common.schema.json#/$defs/semver"
+        },
+        "source_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "workflow_identity": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\\.github/workflows/release\\.yml@refs/tags/v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+        },
+        "generated_at": {
+          "$ref": "common.schema.json#/$defs/utc_timestamp"
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "target",
+              "file",
+              "bytes",
+              "sha256"
+            ],
+            "properties": {
+              "name": {
+                "enum": [
+                  "redline-engine",
+                  "outpost-agent"
+                ]
+              },
+              "target": {
+                "enum": [
+                  "x86_64-unknown-linux-musl",
+                  "aarch64-unknown-linux-musl",
+                  "aarch64-apple-darwin",
+                  "x86_64-pc-windows-msvc"
+                ]
+              },
+              "file": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sha256": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

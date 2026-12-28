@@ -1,0 +1,575 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  SCHEMA_VERSION,
+  SEVERITIES,
+  canonicalJson,
+  findingIdentity,
+  nowUtc,
+  parseContract,
+  sanitizeArgv,
+  sanitizeBeforeHash,
+  sanitizeField,
+  sha256Hex,
+  type CoverageBalances,
+  type CoverageEntry,
+  type EvidenceRecord,
+  type Finding,
+  type RunPhase,
+  type RunState,
+} from "../contracts/index";
+import { inTransaction, type Migrate, type SqlDatabase } from "./database";
+import { MIGRATIONS } from "./migrations";
+
+export class StoreError extends Error {
+  override readonly name = "StoreError";
+  constructor(
+    readonly code: "not_found" | "invalid_state" | "invalid_token" | "trust_violation" | "conflict" | "missing_evidence",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** What a provider may write. Proofs and human decisions have own methods. */
+export type ProviderRecord =
+  | { kind: "evidence"; evidence: EvidenceRecord }
+  | { kind: "finding"; finding: Finding }
+  | { kind: "coverage"; coverage: CoverageEntry };
+
+export interface Page {
+  limit?: number;
+  offset?: number;
+}
+
+export interface CoverageSummary {
+  counts: CoverageBalances;
+  /**
+   * `clean` is the only verdict that supports a "zero findings" claim. The run
+   * is completed, the ledger has at least one entry, and the latest entry of
+   * every reference passed.
+   */
+  verdict: "clean" | "findings" | "incomplete" | "no_coverage";
+}
+
+const TRANSITIONS: Record<RunPhase, readonly RunPhase[]> = {
+  scheduled: ["running"],
+  running: ["suspended", "draining", "completed", "crashed"],
+  suspended: ["running"],
+  draining: ["suspended", "completed", "crashed"],
+  crashed: ["running"],
+  completed: [],
+};
+
+const ACTIVE: readonly RunPhase[] = ["running", "draining"];
+const MAX_PAGE = 200;
+
+interface RunRow extends Omit<RunState, "schema_version" | "final_balances"> {
+  final_balances: string | null;
+  spent_usd: number;
+}
+
+function page({ limit = 50, offset = 0 }: Page): [number, number] {
+  const bounded = Math.min(Math.max(Math.trunc(limit) || 1, 1), MAX_PAGE);
+  return [bounded, Math.max(Math.trunc(offset) || 0, 0)];
+}
+
+/** Text the sanitizer would still change is never stored, wherever it is. */
+function requireSanitized(value: unknown, field = "record"): void {
+  if (typeof value === "string") {
+    // Build metadata such as +20260115103000 is not a phone number.
+    const text = field.endsWith("tool_semver") ? value.replaceAll("+", " ") : value;
+    if (sanitizeBeforeHash(text) !== text) throw new StoreError("trust_violation", `${field} is not sanitized`);
+  } else if (typeof value === "object" && value !== null) {
+    for (const [key, child] of Object.entries(value)) {
+      requireSanitized(child, Array.isArray(value) ? field : `${field}.${key}`);
+    }
+  }
+}
+
+/**
+ * Defense in depth: a provider may run older rules than this host. Free text is
+ * redacted again. The slice is not: its public hash was computed by the
+ * provider, so the contract refuses a slice that still needs redaction.
+ */
+function cleanEvidence(record: EvidenceRecord): EvidenceRecord {
+  const { environment_fingerprint: environment } = record;
+  const cleaned = parseContract("evidence-record", {
+    ...record,
+    source_version: sanitizeField(record.source_version, 64),
+    environment_fingerprint: {
+      ...environment,
+      target_revision:
+        environment.target_revision === null ? null : sanitizeField(environment.target_revision, 128),
+    },
+    command_argv_sanitized: sanitizeArgv(record.command_argv_sanitized).map((argument) => sanitizeField(argument, 4096)),
+  });
+  // Checked as bytes by the contract: its base64 form is not text.
+  const { verbatim_slice: _slice, ...metadata } = cleaned;
+  requireSanitized(metadata, "evidence");
+  return cleaned;
+}
+
+function cleanFinding(finding: Finding): Finding {
+  const cleaned = parseContract("finding", {
+    ...finding,
+    ...findingIdentity({ ...finding, payload: finding.normalized_payload }),
+    title: sanitizeField(finding.title, 256),
+    remediation: finding.remediation === null ? null : sanitizeField(finding.remediation, 16_384),
+    regression_test_ref:
+      finding.regression_test_ref === null ? null : sanitizeField(finding.regression_test_ref, 1024),
+    refuted_by:
+      finding.refuted_by === null
+        ? null
+        : { ...finding.refuted_by, reason: sanitizeField(finding.refuted_by.reason, 4096) },
+  });
+  requireSanitized(cleaned, "finding");
+  return cleaned;
+}
+
+function cleanCoverage(entry: CoverageEntry): CoverageEntry {
+  const cleaned = parseContract("coverage-ledger", {
+    ...entry,
+    coverage_ref: sanitizeField(entry.coverage_ref, 2048),
+    reason: entry.reason === null ? null : sanitizeField(entry.reason, 2048),
+  });
+  requireSanitized(cleaned, "coverage");
+  return cleaned;
+}
+
+const isDecided = (finding: Finding) =>
+  finding.status === "reproduced" || (finding.refuted_by !== null && finding.refuted_by.kind !== "llm");
+
+/**
+ * Merges a repeated finding. A proof or a human decision is never undone by a
+ * later provider record, evidence only accumulates and severity never drops.
+ */
+function mergeFinding(existing: Finding, incoming: Finding): Finding {
+  const winner = isDecided(existing) && !isDecided(incoming) ? existing : incoming;
+  const severity =
+    SEVERITIES.indexOf(existing.severity) > SEVERITIES.indexOf(incoming.severity)
+      ? existing.severity
+      : incoming.severity;
+  return {
+    ...winner,
+    severity,
+    evidence_ids: [...new Set([...existing.evidence_ids, ...incoming.evidence_ids])],
+    remediation: winner.remediation ?? existing.remediation ?? incoming.remediation,
+    regression_test_ref: winner.regression_test_ref ?? existing.regression_test_ref ?? incoming.regression_test_ref,
+    created_at: existing.created_at,
+    updated_at: incoming.updated_at > existing.updated_at ? incoming.updated_at : existing.updated_at,
+  };
+}
+
+export class RedlineStore {
+  private constructor(
+    private readonly db: SqlDatabase,
+    private readonly clock: () => string,
+  ) {}
+
+  static open<Db extends SqlDatabase>(db: Db, migrate: Migrate<Db>, clock: () => string = nowUtc): RedlineStore {
+    db.pragma("journal_mode = WAL");
+    // A committed record must survive a power loss: resume relies on it.
+    db.pragma("synchronous = FULL");
+    db.pragma("foreign_keys = ON");
+    migrate(db, MIGRATIONS);
+    return new RedlineStore(db, clock);
+  }
+
+  // --- runs
+
+  createRun(input: { run_id: string; target_id: string; code_revision: string; token_budget_usd: number }): RunState {
+    const now = this.clock();
+    const run = parseContract("run-state", {
+      schema_version: SCHEMA_VERSION,
+      ...input,
+      state: "scheduled",
+      resume_token: null,
+      last_seq: 0,
+      final_balances: null,
+      created_at: now,
+      updated_at: now,
+    });
+    requireSanitized(run, "run");
+    const { changes } = this.db
+      .prepare(
+        `INSERT INTO runs (run_id, target_id, state, code_revision, token_budget_usd, created_at, updated_at)
+         VALUES (?, ?, 'scheduled', ?, ?, ?, ?) ON CONFLICT (run_id) DO NOTHING`,
+      )
+      .run(run.run_id, run.target_id, run.code_revision, run.token_budget_usd, now, now);
+    if (Number(changes) === 0) throw new StoreError("conflict", `Run ${run.run_id} already exists`);
+    return run;
+  }
+
+  getRun(runId: string): RunState | null {
+    const row = this.db.prepare("SELECT * FROM runs WHERE run_id = ?").get(runId) as RunRow | undefined;
+    return row === undefined ? null : this.toRun(row);
+  }
+
+  listRuns(options: Page = {}): RunState[] {
+    const rows = this.db
+      .prepare("SELECT * FROM runs ORDER BY created_at DESC, run_id LIMIT ? OFFSET ?")
+      .all(...page(options)) as RunRow[];
+    return rows.map((row) => this.toRun(row));
+  }
+
+  countRuns(): Record<RunPhase, number> {
+    const counts: Record<RunPhase, number> = {
+      scheduled: 0,
+      running: 0,
+      suspended: 0,
+      draining: 0,
+      completed: 0,
+      crashed: 0,
+    };
+    const rows = this.db.prepare("SELECT state, COUNT(*) AS n FROM runs GROUP BY state").all();
+    for (const { state, n } of rows as { state: RunPhase; n: number }[]) counts[state] = Number(n);
+    return counts;
+  }
+
+  startRun(runId: string): RunState {
+    return this.transition(runId, "running", ["scheduled"]);
+  }
+
+  suspendRun(runId: string): RunState {
+    return this.transition(runId, "suspended");
+  }
+
+  drainRun(runId: string): RunState {
+    return this.transition(runId, "draining");
+  }
+
+  crashRun(runId: string): RunState {
+    return this.transition(runId, "crashed");
+  }
+
+  /** Continues a suspended or crashed run. The token works once. */
+  resumeRun(runId: string, token: string): RunState {
+    return inTransaction(this.db, () => {
+      const run = this.requireRun(runId);
+      const expected = Buffer.from(run.resume_token ?? "");
+      const given = Buffer.from(token);
+      if (expected.length === 0 || expected.length !== given.length || !timingSafeEqual(expected, given)) {
+        throw new StoreError("invalid_token", "The resume token does not match");
+      }
+      return this.transition(runId, "running", ["suspended", "crashed"]);
+    });
+  }
+
+  /** After a restart no provider is alive, so active runs were interrupted. */
+  recoverInterruptedRuns(): string[] {
+    return inTransaction(this.db, () => {
+      const rows = this.db.prepare("SELECT run_id FROM runs WHERE state IN ('running','draining') ORDER BY run_id").all();
+      const ids = (rows as { run_id: string }[]).map((row) => row.run_id);
+      for (const id of ids) this.crashRun(id);
+      return ids;
+    });
+  }
+
+  addSpend(runId: string, usd: number): void {
+    if (!Number.isFinite(usd) || usd < 0) throw new RangeError("Spend must be a non-negative number");
+    this.requireActive(runId);
+    this.db.prepare("UPDATE runs SET spent_usd = spent_usd + ? WHERE run_id = ?").run(usd, runId);
+  }
+
+  /**
+   * Closes the run and computes its balances in one transaction. Every evidence
+   * id that a finding or a coverage entry names must be stored by then.
+   */
+  completeRun(runId: string): RunState {
+    return inTransaction(this.db, () => {
+      this.requireTransition(runId, "completed");
+      this.requireEvidence(runId);
+      const { spent_usd: spent } = this.db.prepare("SELECT spent_usd FROM runs WHERE run_id = ?").get(runId) as RunRow;
+      const balances = {
+        findings: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ?", runId),
+        evidence: this.count("SELECT COUNT(*) AS n FROM evidence WHERE run_id = ?", runId),
+        coverage: this.coverageSummary(runId).counts,
+        spent_usd: spent,
+      };
+      this.db
+        .prepare(
+          `UPDATE runs SET state = 'completed', resume_token = NULL, final_balances = ?, updated_at = ? WHERE run_id = ?`,
+        )
+        .run(JSON.stringify(balances), this.clock(), runId);
+      return this.requireRun(runId);
+    });
+  }
+
+  // --- provider records
+
+  /** Last durable seq of a provider: pass it as `resume_from_seq`. */
+  cursor(runId: string, source: string): number {
+    const row = this.db.prepare("SELECT last_seq FROM run_cursors WHERE run_id = ? AND source = ?").get(runId, source);
+    return Number((row as { last_seq: number } | undefined)?.last_seq ?? 0);
+  }
+
+  /**
+   * Applies one provider record exactly once. The record, the cursor and the
+   * run ordinal commit together, so a crash can neither lose nor repeat it.
+   */
+  applyProviderRecord(runId: string, source: string, seq: number, record: ProviderRecord): { applied: boolean } {
+    if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError("seq must be a positive integer");
+    requireSanitized(source, "source");
+    return inTransaction(this.db, () => {
+      this.requireActive(runId);
+      if (seq <= this.cursor(runId, source)) return { applied: false };
+      this.writeProviderRecord(runId, source, record);
+      this.db
+        .prepare(
+          `INSERT INTO run_cursors (run_id, source, last_seq) VALUES (?, ?, ?)
+           ON CONFLICT (run_id, source) DO UPDATE SET last_seq = excluded.last_seq`,
+        )
+        .run(runId, source, seq);
+      this.db
+        .prepare("UPDATE runs SET last_seq = last_seq + 1, updated_at = ? WHERE run_id = ?")
+        .run(this.clock(), runId);
+      return { applied: true };
+    });
+  }
+
+  private writeProviderRecord(runId: string, source: string, record: ProviderRecord): void {
+    const inner =
+      record.kind === "evidence" ? record.evidence : record.kind === "finding" ? record.finding : record.coverage;
+    if (inner.run_id !== runId) throw new StoreError("trust_violation", "The record belongs to another run");
+    switch (record.kind) {
+      case "evidence":
+        this.insertEvidence(record.evidence);
+        return;
+      case "finding":
+        if (record.finding.status === "reproduced") {
+          throw new StoreError("trust_violation", "Only the core re-executor can mark a finding as reproduced");
+        }
+        if (record.finding.refuted_by !== null && record.finding.refuted_by.kind !== "llm") {
+          throw new StoreError("trust_violation", "A provider cannot speak for a human or a deterministic check");
+        }
+        this.upsertFinding(record.finding);
+        return;
+      case "coverage":
+        if (record.coverage.source !== source) {
+          throw new StoreError("trust_violation", "A provider can only report its own coverage");
+        }
+        this.insertCoverage(record.coverage);
+    }
+  }
+
+  private insertEvidence(record: EvidenceRecord): void {
+    const clean = cleanEvidence(record);
+    const document = canonicalJson(clean);
+    const existing = this.db
+      .prepare("SELECT document FROM evidence WHERE run_id = ? AND evidence_id = ?")
+      .get(clean.run_id, clean.evidence_id) as { document: string } | undefined;
+    if (existing !== undefined) {
+      if (existing.document === document) return;
+      throw new StoreError("conflict", `Evidence ${clean.evidence_id} already exists with other content`);
+    }
+    this.db
+      .prepare("INSERT INTO evidence (run_id, evidence_id, redacted_sha256, captured_at, document) VALUES (?, ?, ?, ?, ?)")
+      .run(clean.run_id, clean.evidence_id, clean.redacted_sha256, clean.captured_at, document);
+  }
+
+  private upsertFinding(finding: Finding): Finding {
+    const clean = cleanFinding(finding);
+    const existing = this.getFinding(clean.run_id, clean.finding_id);
+    const next = existing === null ? clean : parseContract("finding", mergeFinding(existing, clean));
+    this.db
+      .prepare(
+        `INSERT INTO findings (run_id, finding_id, dedup_key, severity, status, refuted_by_kind, updated_at, document)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (run_id, finding_id) DO UPDATE SET severity = excluded.severity, status = excluded.status,
+           refuted_by_kind = excluded.refuted_by_kind, updated_at = excluded.updated_at, document = excluded.document`,
+      )
+      .run(
+        next.run_id,
+        next.finding_id,
+        next.dedup_key,
+        next.severity,
+        next.status,
+        next.refuted_by?.kind ?? null,
+        next.updated_at,
+        canonicalJson(next),
+      );
+    return next;
+  }
+
+  private insertCoverage(entry: CoverageEntry): void {
+    const clean = cleanCoverage(entry);
+    const document = canonicalJson(clean);
+    this.db
+      .prepare(
+        `INSERT INTO coverage_ledger (run_id, entry_sha256, source, coverage_ref, status, llm_status, ts, document)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run_id, entry_sha256) DO NOTHING`,
+      )
+      .run(
+        clean.run_id,
+        sha256Hex(document),
+        clean.source,
+        clean.coverage_ref,
+        clean.status,
+        clean.llm_status,
+        clean.ts,
+        document,
+      );
+  }
+
+  // --- core decisions: never reachable from a provider
+
+  /** Called by the deterministic re-executor. The proof must already be stored. */
+  recordReproduction(runId: string, findingId: string, proof: { version: string; evidence_id: string }): Finding {
+    return this.decide(runId, findingId, (finding, now) => {
+      if (this.getEvidence(runId, proof.evidence_id) === null) {
+        throw new StoreError("not_found", `Evidence ${proof.evidence_id} is not stored`);
+      }
+      return {
+        ...finding,
+        status: "reproduced",
+        refuted_by: null,
+        reproduced_by: { kind: "deterministic_reexecutor", ...proof, ts: now },
+        evidence_ids: [...new Set([...finding.evidence_ids, proof.evidence_id])],
+      };
+    });
+  }
+
+  /** The only way to hide a finding: a human or a deterministic check. */
+  recordRefutation(
+    runId: string,
+    findingId: string,
+    decision: { kind: "human" | "deterministic_check"; actor: string; reason: string },
+  ): Finding {
+    if (decision.kind !== "human" && decision.kind !== "deterministic_check") {
+      throw new StoreError("trust_violation", "Only a human or a deterministic check can hide a finding");
+    }
+    return this.decide(runId, findingId, (finding, now) => ({
+      ...finding,
+      status: "refuted",
+      reproduced_by: null,
+      refuted_by: { ...decision, ts: now },
+    }));
+  }
+
+  private decide(runId: string, findingId: string, change: (finding: Finding, now: string) => Finding): Finding {
+    return inTransaction(this.db, () => {
+      const finding = this.getFinding(runId, findingId);
+      if (finding === null) throw new StoreError("not_found", `Finding ${findingId} does not exist in ${runId}`);
+      const now = this.clock();
+      return this.upsertFinding({ ...change(finding, now), updated_at: now });
+    });
+  }
+
+  // --- reads
+
+  getFinding(runId: string, findingId: string): Finding | null {
+    const row = this.db.prepare("SELECT document FROM findings WHERE run_id = ? AND finding_id = ?").get(runId, findingId);
+    return row === undefined ? null : (JSON.parse((row as { document: string }).document) as Finding);
+  }
+
+  /** Hidden findings are left out unless requested, and they are always counted. */
+  listFindings(runId: string, options: Page & { includeHidden?: boolean } = {}): { items: Finding[]; hidden: number } {
+    const rows = this.db
+      .prepare(
+        `SELECT document FROM findings WHERE run_id = ? AND (hidden = 0 OR ? = 1)
+         ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
+           finding_id LIMIT ? OFFSET ?`,
+      )
+      .all(runId, options.includeHidden === true ? 1 : 0, ...page(options)) as { document: string }[];
+    return {
+      items: rows.map((row) => JSON.parse(row.document) as Finding),
+      hidden: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ? AND hidden = 1", runId),
+    };
+  }
+
+  getEvidence(runId: string, evidenceId: string): EvidenceRecord | null {
+    const row = this.db.prepare("SELECT document FROM evidence WHERE run_id = ? AND evidence_id = ?").get(runId, evidenceId);
+    return row === undefined ? null : (JSON.parse((row as { document: string }).document) as EvidenceRecord);
+  }
+
+  listCoverage(runId: string, options: Page = {}): CoverageEntry[] {
+    const rows = this.db
+      .prepare("SELECT document FROM coverage_ledger WHERE run_id = ? ORDER BY ordinal DESC LIMIT ? OFFSET ?")
+      .all(runId, ...page(options)) as { document: string }[];
+    return rows.map((row) => JSON.parse(row.document) as CoverageEntry);
+  }
+
+  /** Derives the verdict from the ledger instead of trusting a summary. */
+  coverageSummary(runId: string): CoverageSummary {
+    const counts: CoverageBalances = { pass: 0, fail: 0, no_data: 0, not_supported: 0 };
+    const rows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS n FROM coverage_ledger AS entry WHERE run_id = ? AND ordinal = (
+           SELECT MAX(ordinal) FROM coverage_ledger AS latest
+           WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
+         ) GROUP BY status`,
+      )
+      .all(runId) as { status: keyof CoverageBalances; n: number }[];
+    for (const row of rows) counts[row.status] = Number(row.n);
+    const visible = this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ? AND hidden = 0", runId);
+    const total = counts.pass + counts.fail + counts.no_data + counts.not_supported;
+    let verdict: CoverageSummary["verdict"] = "clean";
+    if (visible > 0 || counts.fail > 0) verdict = "findings";
+    else if (total === 0) verdict = "no_coverage";
+    else if (counts.pass !== total || this.getRun(runId)?.state !== "completed") verdict = "incomplete";
+    return { counts, verdict };
+  }
+
+  // --- internals
+
+  private count(sql: string, runId: string): number {
+    return Number((this.db.prepare(sql).get(runId) as { n: number }).n);
+  }
+
+  private requireEvidence(runId: string): void {
+    const missing = this.db
+      .prepare(
+        `SELECT evidence_id FROM (
+           SELECT item.value AS evidence_id FROM findings, json_each(findings.document, '$.evidence_ids') AS item
+             WHERE findings.run_id = @run
+           UNION
+           SELECT json_extract(document, '$.evidence_id') FROM coverage_ledger WHERE run_id = @run
+         ) WHERE evidence_id IS NOT NULL
+           AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
+         ORDER BY evidence_id LIMIT 6`,
+      )
+      .all({ run: runId }) as { evidence_id: string }[];
+    if (missing.length === 0) return;
+    const names = missing.slice(0, 5).map((row) => row.evidence_id);
+    const list = names.join(", ") + (missing.length > names.length ? " and more" : "");
+    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${list}`);
+  }
+
+  private toRun({ spent_usd: _spent, final_balances: balances, ...row }: RunRow): RunState {
+    return parseContract("run-state", {
+      schema_version: SCHEMA_VERSION,
+      ...row,
+      final_balances: balances === null ? null : JSON.parse(balances),
+    });
+  }
+
+  private requireRun(runId: string): RunState {
+    const run = this.getRun(runId);
+    if (run === null) throw new StoreError("not_found", `Run ${sanitizeBeforeHash(runId).slice(0, 80)} does not exist`);
+    return run;
+  }
+
+  private requireActive(runId: string): void {
+    const { state } = this.requireRun(runId);
+    if (!ACTIVE.includes(state)) throw new StoreError("invalid_state", `Run ${runId} is ${state}`);
+  }
+
+  private requireTransition(runId: string, next: RunPhase, from?: readonly RunPhase[]): void {
+    const { state } = this.requireRun(runId);
+    if (!TRANSITIONS[state].includes(next) || (from !== undefined && !from.includes(state))) {
+      throw new StoreError("invalid_state", `Run ${runId} cannot go from ${state} to ${next}`);
+    }
+  }
+
+  /** Every entry into `running` issues a fresh token; other states keep it. */
+  private transition(runId: string, next: RunPhase, from?: readonly RunPhase[]): RunState {
+    return inTransaction(this.db, () => {
+      this.requireTransition(runId, next, from);
+      const token = next === "running" ? `rt_${randomBytes(32).toString("hex")}` : null;
+      this.db
+        .prepare("UPDATE runs SET state = ?, resume_token = COALESCE(?, resume_token), updated_at = ? WHERE run_id = ?")
+        .run(next, token, this.clock(), runId);
+      return this.requireRun(runId);
+    });
+  }
+}

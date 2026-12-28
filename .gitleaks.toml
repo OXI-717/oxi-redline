@@ -1,0 +1,14 @@
+title = "OXI Redline"
+
+[extend]
+useDefault = true
+
+# Synthetic resume tokens and content hashes of the golden fixtures. Everything
+# else is stored in parts, so no other exception is needed.
+[[allowlists]]
+description = "Synthetic identifiers in golden fixtures"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['(^|/)schemas/v1/fixtures/[a-z.-]+\.json$', '(^|/)src/contracts/fixtures\.generated\.ts$']
+regexes = ['"(dedup_key|finding_id)": "[0-9a-f]{64}"', '"resume_token": "rt_(0123456789abcdef){4}"']

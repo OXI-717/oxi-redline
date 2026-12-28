@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0.0",
+  "type": "welcome",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "redline-engine",
+  "seq": 0,
+  "provider": {
+    "name": "redline-engine",
+    "version": "0.1.0"
+  },
+  "accepted_schema_version": "1.0.0",
+  "capabilities": [
+    {
+      "name": "handshake",
+      "state": "available"
+    },
+    {
+      "name": "tls-probe",
+      "state": "contract-only"
+    }
+  ],
+  "capability_bitmap": 3,
+  "max_line_bytes": 1048576
+}

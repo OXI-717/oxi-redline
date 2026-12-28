@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0.0",
+  "id": "example-provider",
+  "name": "Example provider",
+  "version": "1.2.3",
+  "license": "Apache-2.0",
+  "exec": {
+    "path": "bin/provider",
+    "args": [
+      "run",
+      "--stdio"
+    ],
+    "sha256": "659499bf8d3578180a7403e01d863e697fbe0accf07e91edb474d169b4f09280",
+    "env_allowlist": [
+      "LANG"
+    ]
+  },
+  "limits": {
+    "handshake_timeout_ms": 5000,
+    "idle_timeout_ms": 30000,
+    "kill_grace_ms": 500
+  },
+  "required_capabilities": [
+    "handshake"
+  ]
+}

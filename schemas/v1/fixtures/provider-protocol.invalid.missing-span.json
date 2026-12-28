@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "type": "hello",
+  "run_id": "run_00000000demo",
+  "source": "host",
+  "seq": 0,
+  "host": {
+    "name": "bb-plugin-oxi-redline",
+    "version": "0.1.0"
+  },
+  "supported_schema_versions": [
+    "1.0.0"
+  ],
+  "required_capabilities": [
+    "handshake"
+  ],
+  "max_line_bytes": 1048576
+}

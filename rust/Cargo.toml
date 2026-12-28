@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/redline-core", "crates/redline-engine", "crates/outpost-agent"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/OXI-717/oxi-redline"
+publish = false
+
+[workspace.dependencies]
+redline-core = { path = "crates/redline-core", version = "0.1.0" }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-perl"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.11"
+zeroize = "1.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"

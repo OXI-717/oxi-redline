@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run_00000000demo",
+  "source": "probe-engine",
+  "coverage_ref": "route:GET /api/orders/{id}",
+  "status": "pass",
+  "llm_status": null,
+  "guarantee_level": "sandbox-proxy-passthrough",
+  "reason": null,
+  "ts": "2026-13-01T00:00:00Z",
+  "evidence_id": "evd_00000001"
+}

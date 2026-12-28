@@ -1,0 +1,316 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/target-manifest.schema.json",
+  "title": "TargetManifest",
+  "description": "Human-approved scope of a run. Address policy (global unicast only, or an explicit CIDR allowlist for lab contours) is enforced by redline-core on top of this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "target_id",
+    "contour",
+    "allowed_hosts",
+    "allowed_ip_cidrs",
+    "allowed_ports",
+    "allowed_methods",
+    "excluded_paths",
+    "max_level",
+    "network_profile",
+    "global_rps_cap",
+    "max_concurrency",
+    "privacy_class",
+    "ownership_proof",
+    "window_utc",
+    "emergency_contact"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schema_version"
+    },
+    "target_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "contour": {
+      "enum": [
+        "external-owned",
+        "staging-copy",
+        "internal-contour",
+        "local-lab"
+      ]
+    },
+    "allowed_hosts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/host"
+      }
+    },
+    "allowed_ip_cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 43,
+        "pattern": "^[0-9a-f:.]+/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$"
+      }
+    },
+    "allowed_ports": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      }
+    },
+    "allowed_methods": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "GET",
+          "HEAD",
+          "OPTIONS",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE"
+        ]
+      }
+    },
+    "excluded_paths": {
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 2048,
+        "pattern": "^/[^ \\t\\r\\n]*$"
+      }
+    },
+    "max_level": {
+      "$ref": "common.schema.json#/$defs/level"
+    },
+    "network_profile": {
+      "enum": [
+        "dast-passthrough",
+        "dast-mitm",
+        "load"
+      ]
+    },
+    "global_rps_cap": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "max_concurrency": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "privacy_class": {
+      "enum": [
+        "cloud-allowed",
+        "zdr-contract",
+        "local-only",
+        "deterministic-only"
+      ]
+    },
+    "ownership_proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "authorization_ref",
+        "authorization_sha256",
+        "approved_at",
+        "checks"
+      ],
+      "properties": {
+        "authorization_ref": {
+          "description": "Opaque reference to the signed authorization. Never the document itself.",
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "authorization_sha256": {
+          "$ref": "common.schema.json#/$defs/sha256"
+        },
+        "approved_at": {
+          "$ref": "common.schema.json#/$defs/utc_timestamp"
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "method",
+              "subject",
+              "nonce_sha256",
+              "installation_key_id",
+              "verified_at",
+              "expires_at"
+            ],
+            "properties": {
+              "method": {
+                "enum": [
+                  "dns-txt",
+                  "well-known-pinned-ip",
+                  "lab-attestation"
+                ]
+              },
+              "subject": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 253
+              },
+              "nonce_sha256": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              },
+              "installation_key_id": {
+                "$ref": "common.schema.json#/$defs/identifier"
+              },
+              "verified_at": {
+                "$ref": "common.schema.json#/$defs/utc_timestamp"
+              },
+              "expires_at": {
+                "description": "At most 24 hours after verified_at.",
+                "$ref": "common.schema.json#/$defs/utc_timestamp"
+              }
+            }
+          }
+        }
+      }
+    },
+    "window_utc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
+      ],
+      "properties": {
+        "start": {
+          "$ref": "common.schema.json#/$defs/utc_timestamp"
+        },
+        "end": {
+          "$ref": "common.schema.json#/$defs/utc_timestamp"
+        }
+      }
+    },
+    "emergency_contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "channel",
+        "address"
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "channel": {
+          "enum": [
+            "phone",
+            "email",
+            "pager",
+            "chat"
+          ]
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Active levels, load and private contours need explicit address ownership.",
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "max_level": {
+                "enum": [
+                  "L2",
+                  "L3",
+                  "L4"
+                ]
+              }
+            },
+            "required": [
+              "max_level"
+            ]
+          },
+          {
+            "properties": {
+              "network_profile": {
+                "const": "load"
+              }
+            },
+            "required": [
+              "network_profile"
+            ]
+          },
+          {
+            "properties": {
+              "contour": {
+                "enum": [
+                  "internal-contour",
+                  "local-lab"
+                ]
+              }
+            },
+            "required": [
+              "contour"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "allowed_ip_cidrs": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Load and TLS interception are active: they need L2 or higher.",
+      "if": {
+        "properties": {
+          "network_profile": {
+            "enum": [
+              "dast-mitm",
+              "load"
+            ]
+          }
+        },
+        "required": [
+          "network_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "max_level": {
+            "enum": [
+              "L2",
+              "L3",
+              "L4"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

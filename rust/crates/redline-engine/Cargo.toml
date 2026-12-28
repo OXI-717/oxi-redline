@@ -1,0 +1,20 @@
+[package]
+name = "redline-engine"
+description = "Network engine of oxi-redline: scope-gated proxy, load, TLS probe and watchdog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+redline-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

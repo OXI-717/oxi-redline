@@ -1,0 +1,419 @@
+{
+  "description": "Raw NDJSON lines without the newline. Every reader must give the same verdict before any parser has rounded a number or dropped a key.",
+  "cases": [
+    {
+      "name": "hello-seq 0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "hello-seq 0.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0.0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "hello-seq 0e0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0e0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "hello-seq -0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":-0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "hello-seq 0.000E+5",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0.000E+5,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "hello-seq 1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "hello-seq 1.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1.0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "hello-seq 1e-400",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1e-400,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "hello-seq 0.1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0.1,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "hello-seq \"0\"",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":\"0\",\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "hello-seq null",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":null,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "welcome-seq 0.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"welcome\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":0.0,\"provider\":{\"name\":\"redline-engine\",\"version\":\"0.1.0\"},\"accepted_schema_version\":\"1.0.0\",\"capabilities\":[{\"name\":\"handshake\",\"state\":\"available\"},{\"name\":\"tls-probe\",\"state\":\"contract-only\"}],\"capability_bitmap\":1,\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "welcome-seq 0e0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"welcome\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":0e0,\"provider\":{\"name\":\"redline-engine\",\"version\":\"0.1.0\"},\"accepted_schema_version\":\"1.0.0\",\"capabilities\":[{\"name\":\"handshake\",\"state\":\"available\"},{\"name\":\"tls-probe\",\"state\":\"contract-only\"}],\"capability_bitmap\":1,\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "welcome-seq 1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"welcome\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":1,\"provider\":{\"name\":\"redline-engine\",\"version\":\"0.1.0\"},\"accepted_schema_version\":\"1.0.0\",\"capabilities\":[{\"name\":\"handshake\",\"state\":\"available\"},{\"name\":\"tls-probe\",\"state\":\"contract-only\"}],\"capability_bitmap\":1,\"max_line_bytes\":1048576}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 3.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":3.0}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 3e0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":3e0}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 30e-1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":30e-1}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 0.3e1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0.3e1}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 3.5",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":3.5}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 3.00000000000000000001",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":3.00000000000000000001}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq -1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":-1}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq -1.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":-1.0}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 9007199254740991",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9007199254740991}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 9007199254740991.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9007199254740991.0}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 9.007199254740991e15",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9.007199254740991e15}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 9007199254740990.9",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9007199254740990.9}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 9007199254740992",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9007199254740992}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 9007199254740993",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":9007199254740993}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 1e16",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1e16}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 1e400",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1e400}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 1e99999999999999999999",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1e99999999999999999999}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 0e99999999999999999999",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0e99999999999999999999}",
+      "accepted": true
+    },
+    {
+      "name": "ping-seq 03",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":03}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq +3",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":+3}",
+      "accepted": false
+    },
+    {
+      "name": "ping-seq 3.",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":3.}",
+      "accepted": false
+    },
+    {
+      "name": "constant as float",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"hello\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":0,\"host\":{\"name\":\"bb-plugin-oxi-redline\",\"version\":\"0.1.0\"},\"supported_schema_versions\":[\"1.0.0\"],\"required_capabilities\":[\"handshake\"],\"max_line_bytes\":1.048576e6}",
+      "accepted": true
+    },
+    {
+      "name": "bitmap as float",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"welcome\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":0,\"provider\":{\"name\":\"redline-engine\",\"version\":\"0.1.0\"},\"accepted_schema_version\":\"1.0.0\",\"capabilities\":[{\"name\":\"handshake\",\"state\":\"available\"},{\"name\":\"tls-probe\",\"state\":\"contract-only\"}],\"capability_bitmap\":1.0,\"max_line_bytes\":1048576}",
+      "accepted": true
+    },
+    {
+      "name": "metric-value 0.1",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":0.1,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": true
+    },
+    {
+      "name": "metric-value -2.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":-2.0,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": true
+    },
+    {
+      "name": "metric-value 9007199254740993",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":9007199254740993,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": true
+    },
+    {
+      "name": "metric-value 1e300",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":1e300,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": true
+    },
+    {
+      "name": "metric-value 1e400",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":1e400,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": false
+    },
+    {
+      "name": "metric-value 1e-400",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":1e-400,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": false
+    },
+    {
+      "name": "metric-value 4503599627370497.5",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":4503599627370497.5,\"window_ms\":1000,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": false
+    },
+    {
+      "name": "window as float",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"on_metric\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":2,\"name\":\"request_rate\",\"unit\":\"rps\",\"value\":12.5,\"window_ms\":1e3,\"labels\":{\"scenario\":\"smoke\"},\"metrics_dropped\":0}",
+      "accepted": true
+    },
+    {
+      "name": "parameter 3.0",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":3.0,\"verbose\":false}}",
+      "accepted": true
+    },
+    {
+      "name": "parameter 2.5",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":2.5,\"verbose\":false}}",
+      "accepted": true
+    },
+    {
+      "name": "parameter -9007199254740991",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":-9007199254740991,\"verbose\":false}}",
+      "accepted": true
+    },
+    {
+      "name": "parameter 9007199254740992",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":9007199254740992,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "parameter 9007199254740993",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":9007199254740993,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "parameter 1e300",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":1e300,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "parameter -1e16",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":-1e16,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "parameter 1e400",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":1e400,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "port as float",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443.0],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":3,\"verbose\":false}}",
+      "accepted": true
+    },
+    {
+      "name": "equal ports in two spellings",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443,443.0],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":3,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "duplicate key",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":2,\"seq\":2}",
+      "accepted": false
+    },
+    {
+      "name": "duplicate escaped key",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":2,\"\\u0073eq\":2}",
+      "accepted": false
+    },
+    {
+      "name": "duplicate parameter",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"run_start\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":1,\"target_manifest\":{\"schema_version\":\"1.0.0\",\"target_id\":\"demo-shop\",\"contour\":\"external-owned\",\"allowed_hosts\":[\"shop.example.com\",\"*.api.example.com\"],\"allowed_ip_cidrs\":[\"198.51.100.0/24\"],\"allowed_ports\":[443],\"allowed_methods\":[\"GET\",\"HEAD\",\"OPTIONS\"],\"excluded_paths\":[\"/admin/delete\"],\"max_level\":\"L1\",\"network_profile\":\"dast-passthrough\",\"global_rps_cap\":20,\"max_concurrency\":4,\"privacy_class\":\"deterministic-only\",\"ownership_proof\":{\"authorization_ref\":\"auth-2026-0001\",\"authorization_sha256\":\"d9030b2117c074c4de28a6d19a6b51ebe166a736522e9927b6fef8331fd3000c\",\"approved_at\":\"2026-01-15T09:00:00Z\",\"checks\":[{\"method\":\"dns-txt\",\"subject\":\"shop.example.com\",\"nonce_sha256\":\"59857136ec33dd104486724a3382ef561dad39d5c8f564543d8a80fea6b49253\",\"installation_key_id\":\"install-demo\",\"verified_at\":\"2026-01-15T09:00:00Z\",\"expires_at\":\"2026-01-16T09:00:00Z\"}]},\"window_utc\":{\"start\":\"2026-01-15T10:00:00Z\",\"end\":\"2026-01-15T12:00:00Z\"},\"emergency_contact\":{\"role\":\"on-call engineer\",\"channel\":\"email\",\"address\":\"oncall@example.com\"}},\"level\":\"L1\",\"resume_token\":null,\"resume_from_seq\":0,\"deadline_utc\":\"2026-01-15T12:00:00Z\",\"parameters\":{\"profile\":\"smoke\",\"samples\":3,\"samples\":4,\"verbose\":false}}",
+      "accepted": false
+    },
+    {
+      "name": "escaped surrogate pair",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"error\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":7,\"code\":\"target-unreachable\",\"message\":\"\\ud83d\\ude00\",\"fatal\":true,\"retryable\":false}",
+      "accepted": true
+    },
+    {
+      "name": "lone surrogate",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"error\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":7,\"code\":\"target-unreachable\",\"message\":\"\\ud83d\",\"fatal\":true,\"retryable\":false}",
+      "accepted": false
+    },
+    {
+      "name": "key text inside a string",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"error\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"redline-engine\",\"seq\":7,\"code\":\"target-unreachable\",\"message\":\"\\\"seq\\\":0.5,\\\"seq\\\":1e-400\",\"fatal\":true,\"retryable\":false}",
+      "accepted": true
+    },
+    {
+      "name": "deep nesting",
+      "kind": "provider-protocol",
+      "line": "{\"schema_version\":\"1.0.0\",\"type\":\"ping\",\"run_id\":\"run_00000000demo\",\"span_id\":\"00f067aa0ba902b7\",\"source\":\"host\",\"seq\":2,\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+      "accepted": false
+    },
+    {
+      "name": "bytes as float",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v0.1.0\",\"channel\":\"current\",\"minimum_version\":\"0.1.0\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v0.1.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576.0,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": true
+    },
+    {
+      "name": "largest version",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v999999999.999999999.999999999\",\"channel\":\"current\",\"minimum_version\":\"999999999.999999999.999999999\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v999999999.999999999.999999999\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": true
+    },
+    {
+      "name": "largest version, minimum below",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v999999999.0.0\",\"channel\":\"current\",\"minimum_version\":\"999999998.999999999.999999999\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v999999999.0.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": true
+    },
+    {
+      "name": "minimum above by one",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v999999998.0.0\",\"channel\":\"current\",\"minimum_version\":\"999999999.0.0\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v999999998.0.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": false
+    },
+    {
+      "name": "component above the limit",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v1000000000.0.0\",\"channel\":\"current\",\"minimum_version\":\"0.1.0\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v1000000000.0.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": false
+    },
+    {
+      "name": "components a double cannot tell apart",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v9007199254740992.0.0\",\"channel\":\"current\",\"minimum_version\":\"9007199254740993.0.0\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v9007199254740992.0.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": false
+    },
+    {
+      "name": "leading zero",
+      "kind": "binaries-manifest",
+      "line": "{\"schema_version\":\"1.0.0\",\"release\":\"v01.0.0\",\"channel\":\"current\",\"minimum_version\":\"0.1.0\",\"source_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"workflow_identity\":\"https://github.com/OXI-717/oxi-redline/.github/workflows/release.yml@refs/tags/v01.0.0\",\"generated_at\":\"2026-01-15T12:00:00Z\",\"artifacts\":[{\"name\":\"redline-engine\",\"target\":\"x86_64-unknown-linux-musl\",\"file\":\"redline-engine-x86_64-unknown-linux-musl\",\"bytes\":1048576,\"sha256\":\"b0606c7ba1220bd3076ac0d36a4cef93cbc17164233759f08c0b7d6b6ecaa1d2\"},{\"name\":\"outpost-agent\",\"target\":\"x86_64-pc-windows-msvc\",\"file\":\"outpost-agent-x86_64-pc-windows-msvc.exe\",\"bytes\":524288,\"sha256\":\"188ce6c84f919e380c9b1f87595bf7d9d9385cb3733241c80085155c89bf13e0\"}]}",
+      "accepted": false
+    }
+  ]
+}

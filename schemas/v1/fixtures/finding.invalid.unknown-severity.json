@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0.0",
+  "attack_class": "idor",
+  "asset": "shop.example.com",
+  "location": "GET /api/orders/{id}",
+  "normalized_payload": "id=1002 as user-a",
+  "finding_id": "aeb7ef3b04fafcd0a20090b5e36307402f84bf33644f8952327e7b8061ea385a",
+  "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba",
+  "run_id": "run_00000000demo",
+  "title": "Order of another user is readable",
+  "severity": "catastrophic",
+  "status": "candidate",
+  "reproduced_by": null,
+  "refuted_by": null,
+  "evidence_ids": [
+    "evd_00000001"
+  ],
+  "remediation": "Check order ownership on the server.",
+  "regression_test_ref": null,
+  "created_at": "2026-01-15T10:00:00Z",
+  "updated_at": "2026-01-15T10:05:00.250Z"
+}

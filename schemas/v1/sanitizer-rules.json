@@ -1,0 +1,145 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Ordered redaction rules shared by redline-core (Rust regex::bytes, Unicode off) and the TypeScript plugin (RegExp without the u flag). Allowed syntax: ASCII classes, bounded or class-delimited repeats, no look-around, no back-references, no \\s and no dot. Every rule must run in linear time in a backtracking engine. Applying the rules twice must equal applying them once.",
+  "argv_secret_flag": "^--?[a-z0-9_-]{0,32}(?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|[a-z0-9]-key|session[_-]?id)[A-Za-z0-9_-]{0,32}$",
+  "argv_userinfo_flags": [
+    "-u",
+    "--user",
+    "--proxy-user"
+  ],
+  "argv_replacement": "[REDACTED:secret]",
+  "rules": [
+    {
+      "id": "private-key",
+      "pattern": "-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[^-]*(?:-[^-]+)*(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----)?",
+      "ignore_case": false,
+      "replacement": "[REDACTED:private-key]"
+    },
+    {
+      "id": "quoted-header",
+      "pattern": "(\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-amz-security-token|api-key)\"[ \\t]*:[ \\t]*\")[^\"\\\\]*(?:\\\\[^\\r\\n][^\"\\\\]*)*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:header]"
+    },
+    {
+      "id": "escaped-header",
+      "pattern": "(\\\\\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-amz-security-token|api-key)\\\\\"[ \\t]*:[ \\t]*\\\\\")[^\"\\\\\\r\\n]*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:header]"
+    },
+    {
+      "id": "header-line",
+      "pattern": "(\\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-amz-security-token|api-key)[ \\t]*:[ \\t]*)[^ \\t\\r\\n][^\\r\\n]*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:header]"
+    },
+    {
+      "id": "url-credentials",
+      "pattern": "(://)[^/ \\t\\r\\n@\"'<>]+@",
+      "ignore_case": false,
+      "replacement": "$1[REDACTED:url-credentials]@"
+    },
+    {
+      "id": "jwt",
+      "pattern": "eyJ[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]+){0,4}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:jwt]"
+    },
+    {
+      "id": "github-token",
+      "pattern": "(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "gitlab-token",
+      "pattern": "glpat-[A-Za-z0-9_-]{16,}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "aws-access-key-id",
+      "pattern": "\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "slack-token",
+      "pattern": "xox[abeoprs]-[A-Za-z0-9-]{10,}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "google-api-key",
+      "pattern": "AIza[A-Za-z0-9_-]{30,}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "prefixed-api-key",
+      "pattern": "\\b(?:sk|rk|pk)[-_][A-Za-z0-9_-]{16,}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "registry-token",
+      "pattern": "(?:npm|hf|pypi)[_-][A-Za-z0-9_-]{30,}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "bot-token",
+      "pattern": "\\b[0-9]{8,10}:[A-Za-z0-9_-]{35}",
+      "ignore_case": false,
+      "replacement": "[REDACTED:token]"
+    },
+    {
+      "id": "bearer",
+      "pattern": "\\b(bearer[ \\t]+)[A-Za-z0-9._~+/=-]{8,}",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:token]"
+    },
+    {
+      "id": "basic",
+      "pattern": "\\b(basic[ \\t]+)(?:[A-Za-z0-9+/]{20,}={0,2}|[A-Za-z0-9+/]{6,}={1,2})",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:token]"
+    },
+    {
+      "id": "json-secret",
+      "pattern": "((?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|[_-]key|session[_-]?id)[A-Za-z0-9_-]{0,32}\"[ \\t]*:[ \\t]*\")[^\"\\\\]*(?:\\\\[^\\r\\n][^\"\\\\]*)*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:secret]"
+    },
+    {
+      "id": "assigned-secret",
+      "pattern": "((?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|[_-]key|session[_-]?id)[A-Za-z0-9_-]{0,32}\\\\{0,3}[\"']?[ \\t]*[:=][ \\t]*\\\\{0,3}[\"']?)[^= \\t\\r\\n\"'&;,<>\\\\][^ \\t\\r\\n\"'&;,<>\\\\]*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:secret]"
+    },
+    {
+      "id": "query-secret",
+      "pattern": "([?&](?:key|sig|signature|code|auth|sid)=)[^&# \\t\\r\\n\"'<>]+",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:secret]"
+    },
+    {
+      "id": "flag-secret",
+      "pattern": "(-(?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|[_-]key|session[_-]?id|[a-z0-9]{1,32}-(?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|[_-]key|session[_-]?id))[A-Za-z0-9_-]{0,32}[ \\t]+)[^- \\t\\r\\n\"'][^ \\t\\r\\n\"']*",
+      "ignore_case": true,
+      "replacement": "$1[REDACTED:secret]"
+    },
+    {
+      "id": "email",
+      "pattern": "[A-Za-z0-9._%+-]{1,64}(?:@|%40)(?:[A-Za-z0-9-]{1,63}\\.){1,8}[A-Za-z]{2,24}",
+      "ignore_case": true,
+      "replacement": "[REDACTED:email]"
+    },
+    {
+      "id": "phone",
+      "pattern": "\\+[1-9][0-9]{9,14}\\b",
+      "ignore_case": false,
+      "replacement": "[REDACTED:phone]"
+    }
+  ]
+}

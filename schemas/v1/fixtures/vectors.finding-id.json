@@ -1,0 +1,141 @@
+{
+  "description": "Preimage: 'oxi-redline:<domain>:v1\\n' followed by '<utf8 byte length>:<value>\\n' per field. Domains: finding-id over (attack_class, asset, location, normalized_payload), dedup-key over the first three. attack_class and asset are trimmed and ASCII-lowercased, location and payload are trimmed, payload line endings become LF. asset, location and payload are sanitized first.",
+  "cases": [
+    {
+      "name": "basic",
+      "input": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "payload": "id=1002 as user-a"
+      },
+      "expected": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "normalized_payload": "id=1002 as user-a",
+        "finding_id": "aeb7ef3b04fafcd0a20090b5e36307402f84bf33644f8952327e7b8061ea385a",
+        "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba"
+      }
+    },
+    {
+      "name": "case-and-whitespace",
+      "input": {
+        "attack_class": " IDOR ",
+        "asset": "Shop.Example.COM\n",
+        "location": "  GET /api/orders/{id}",
+        "payload": "id=1002 as user-a\r\n"
+      },
+      "expected": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "normalized_payload": "id=1002 as user-a",
+        "finding_id": "aeb7ef3b04fafcd0a20090b5e36307402f84bf33644f8952327e7b8061ea385a",
+        "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba"
+      }
+    },
+    {
+      "name": "empty-payload",
+      "input": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "payload": ""
+      },
+      "expected": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "normalized_payload": "",
+        "finding_id": "0141987a0ffb757e5a598bf4fa111183cc31960085f1b248088fbb10c1193d99",
+        "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba"
+      }
+    },
+    {
+      "name": "separator-injection-a",
+      "input": {
+        "attack_class": "xss",
+        "asset": "a|b",
+        "location": "c",
+        "payload": ""
+      },
+      "expected": {
+        "attack_class": "xss",
+        "asset": "a|b",
+        "location": "c",
+        "normalized_payload": "",
+        "finding_id": "04f3175175b9ffe1ddde92cbdc483a2cb33ee4e45105a4dc7ebaa84662c20ea5",
+        "dedup_key": "97905b07a4181c67b886d3a6867c134d779aeb1dc96ef82f39a845f97baa69b6"
+      }
+    },
+    {
+      "name": "separator-injection-b",
+      "input": {
+        "attack_class": "xss",
+        "asset": "a",
+        "location": "b|c",
+        "payload": ""
+      },
+      "expected": {
+        "attack_class": "xss",
+        "asset": "a",
+        "location": "b|c",
+        "normalized_payload": "",
+        "finding_id": "ddda826d8b2b72ba09f25371156b5d32518713770c91b79b68e885db2165bb74",
+        "dedup_key": "27b640f6df5334f3999fbcc13b03c0d7f257a737cc3c175da4f98439676f1235"
+      }
+    },
+    {
+      "name": "non-ascii",
+      "input": {
+        "attack_class": "xss",
+        "asset": "shop.example.com",
+        "location": "/поиск?q=日本",
+        "payload": "<b>ё</b>\r\nx\ry"
+      },
+      "expected": {
+        "attack_class": "xss",
+        "asset": "shop.example.com",
+        "location": "/поиск?q=日本",
+        "normalized_payload": "<b>ё</b>\nx\ny",
+        "finding_id": "7272ff786d8a833152a1481445874640efc48b5da482fe1d63b5f6733de0dfb0",
+        "dedup_key": "b4ede98bf15384849a2d69af2a7c6bc924c6f693e0e00b77b51d3da2e03e0341"
+      }
+    },
+    {
+      "name": "secret-in-payload-a",
+      "input": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "payload": "id=1 token=MARKERONE"
+      },
+      "expected": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "normalized_payload": "id=1 token=[REDACTED:secret]",
+        "finding_id": "2e063f4b1001cf3a449da42d72a0a99a721a5d2e059fe3a858b1ec60b926a232",
+        "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba"
+      }
+    },
+    {
+      "name": "secret-in-payload-b",
+      "input": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "payload": "id=1 token=MARKERTWO"
+      },
+      "expected": {
+        "attack_class": "idor",
+        "asset": "shop.example.com",
+        "location": "GET /api/orders/{id}",
+        "normalized_payload": "id=1 token=[REDACTED:secret]",
+        "finding_id": "2e063f4b1001cf3a449da42d72a0a99a721a5d2e059fe3a858b1ec60b926a232",
+        "dedup_key": "0074581d1660a74e05fae8914fd3649f642341fc8f4dedfc38e1db85536b00ba"
+      }
+    }
+  ]
+}

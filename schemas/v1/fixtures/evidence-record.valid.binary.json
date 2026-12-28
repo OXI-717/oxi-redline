@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0.0",
+  "evidence_id": "evd_00000002",
+  "run_id": "run_00000000demo",
+  "source_tool": "probe-engine",
+  "source_version": "0.1.0",
+  "environment_fingerprint": {
+    "tool_semver": "0.1.0",
+    "target_revision": "release-42",
+    "template_sha256": null,
+    "captured_on": "2026-01-15"
+  },
+  "command_argv_sanitized": [
+    "probe-engine",
+    "--case",
+    "idor",
+    "--token",
+    "[REDACTED:secret]"
+  ],
+  "slice_encoding": "base64",
+  "verbatim_slice": "//4AAYA=",
+  "slice_start": 128,
+  "slice_end": 133,
+  "full_artifact_ref": null,
+  "redacted_sha256": "ffe9522f1974f1cfa62443057b34a8ace30da276e95a84b509d8c49426864862",
+  "raw_sha256": "bd44e64946703059311ba1d9486ecbdd9b502ebf237ced3141f5f67c51034888",
+  "captured_at": "2026-01-15T10:00:00Z"
+}

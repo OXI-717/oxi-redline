@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/evidence-record.schema.json",
+  "title": "EvidenceRecord",
+  "description": "Bounded, sanitized evidence slice. Sanitizing happens before storage, before the public hash and before any model call.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "evidence_id",
+    "run_id",
+    "source_tool",
+    "source_version",
+    "environment_fingerprint",
+    "command_argv_sanitized",
+    "slice_encoding",
+    "verbatim_slice",
+    "slice_start",
+    "slice_end",
+    "full_artifact_ref",
+    "redacted_sha256",
+    "raw_sha256",
+    "captured_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schema_version"
+    },
+    "evidence_id": {
+      "$ref": "common.schema.json#/$defs/evidence_id"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "source_tool": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "source_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "environment_fingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool_semver",
+        "target_revision",
+        "template_sha256",
+        "captured_on"
+      ],
+      "properties": {
+        "tool_semver": {
+          "$ref": "common.schema.json#/$defs/semver"
+        },
+        "target_revision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template_sha256": {
+          "anyOf": [
+            {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "captured_on": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        }
+      }
+    },
+    "command_argv_sanitized": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "minLength": 0,
+        "maxLength": 4096
+      }
+    },
+    "slice_encoding": {
+      "description": "base64 is used when the sanitized bytes are not valid UTF-8.",
+      "enum": [
+        "utf-8",
+        "base64"
+      ]
+    },
+    "verbatim_slice": {
+      "description": "Sanitized slice. Its UTF-8 encoding is at most 65536 bytes (maxLength counts characters, so the byte limit is a semantic rule). Readers refuse a slice that the sanitizer rules would still change, before they compute its public hash.",
+      "type": "string",
+      "maxLength": 65536
+    },
+    "slice_start": {
+      "description": "Byte offset of the slice in the sanitized artifact.",
+      "$ref": "common.schema.json#/$defs/counter"
+    },
+    "slice_end": {
+      "description": "Exclusive end offset: slice_start plus the decoded slice length.",
+      "$ref": "common.schema.json#/$defs/counter"
+    },
+    "full_artifact_ref": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "sha256",
+            "bytes"
+          ],
+          "properties": {
+            "path": {
+              "description": "Relative path inside the artifact store. No parent segments.",
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$"
+            },
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "bytes": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "redacted_sha256": {
+      "description": "SHA-256 of the decoded sanitized slice. Safe to publish.",
+      "$ref": "common.schema.json#/$defs/sha256"
+    },
+    "raw_sha256": {
+      "description": "SHA-256 of the raw artifact before sanitizing. Local integrity only: never exported to models, reports or agents.",
+      "$ref": "common.schema.json#/$defs/sha256"
+    },
+    "captured_at": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    }
+  }
+}

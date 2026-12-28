@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "type": "error",
+  "run_id": "run_00000000demo",
+  "span_id": "00f067aa0ba902b7",
+  "source": "redline-engine",
+  "seq": 7,
+  "code": "target-unreachable",
+  "message": "Connection refused",
+  "fatal": true,
+  "retryable": false
+}

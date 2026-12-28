@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Contract kinds and the schema location of each. Fixture files are named <kind>.<verdict>.<case>.json, where the verdict is valid, invalid (breaks the schema) or semantic (passes the schema, breaks a rule on top of it).",
+  "kinds": {
+    "target-manifest": "target-manifest.schema.json",
+    "run-state": "run-state.schema.json",
+    "finding": "finding.schema.json",
+    "evidence-record": "evidence-record.schema.json",
+    "coverage-ledger": "coverage-ledger.schema.json",
+    "provider-protocol": "provider-protocol.schema.json",
+    "provider-descriptor": "provider-protocol.schema.json#/$defs/provider_descriptor",
+    "binaries-manifest": "provider-protocol.schema.json#/$defs/binaries_manifest"
+  }
+}

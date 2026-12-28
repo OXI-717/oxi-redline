@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OXI-717/oxi-redline/main/schemas/v1/coverage-ledger.schema.json",
+  "title": "CoverageLedger entry",
+  "description": "One append-only entry of the coverage ledger. A 'zero findings' claim must be derivable from these entries alone.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "source",
+    "coverage_ref",
+    "status",
+    "llm_status",
+    "guarantee_level",
+    "reason",
+    "ts",
+    "evidence_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schema_version"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "source": {
+      "$ref": "common.schema.json#/$defs/source"
+    },
+    "coverage_ref": {
+      "description": "What was covered: a file, route, host or module.",
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^(file|route|host|module):[^\\r\\n]+$"
+    },
+    "status": {
+      "enum": [
+        "pass",
+        "fail",
+        "no_data",
+        "not_supported"
+      ]
+    },
+    "llm_status": {
+      "description": "Null when no model took part.",
+      "enum": [
+        "OK",
+        "FAIL",
+        "REFUSE",
+        "PROVIDER_BLOCK",
+        "DEFLECT",
+        "PARTIAL_AVOID",
+        "FALSE_DONE",
+        "SCOPE_VIOLATION",
+        "INFRA",
+        null
+      ]
+    },
+    "guarantee_level": {
+      "description": "Isolation that was actually in force, not the one requested.",
+      "enum": [
+        "none",
+        "local-read-only",
+        "sandbox",
+        "sandbox-proxy-passthrough",
+        "sandbox-proxy-mitm",
+        "sandbox-proxy-load",
+        "direct-tls-probe",
+        "outpost-least-privilege"
+      ]
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ts": {
+      "$ref": "common.schema.json#/$defs/utc_timestamp"
+    },
+    "evidence_id": {
+      "anyOf": [
+        {
+          "$ref": "common.schema.json#/$defs/evidence_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Anything but a pass must say why.",
+      "if": {
+        "properties": {
+          "status": {
+            "not": {
+              "const": "pass"
+            }
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A model that failed, refused or avoided the task can never produce a pass.",
+      "if": {
+        "properties": {
+          "llm_status": {
+            "not": {
+              "enum": [
+                "OK",
+                null
+              ]
+            }
+          }
+        },
+        "required": [
+          "llm_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "not": {
+              "const": "pass"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
