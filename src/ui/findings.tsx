@@ -30,8 +30,8 @@ function Evidence({ runId, evidenceId }: { runId: string; evidenceId: string }) 
         evidence === null ? (
           <Note>This evidence is not stored.</Note>
         ) : (
-          <figure className="w-full">
-            <figcaption className="text-xs text-muted-foreground">
+          <figure className="w-full min-w-0">
+            <figcaption className="break-all text-xs text-muted-foreground">
               {evidence.evidence_id} from {evidence.source_tool} {evidence.source_version}, sanitized
               {evidence.slice_encoding === "base64" ? ", binary shown as base64" : ""}
             </figcaption>
@@ -63,10 +63,13 @@ function Finding({ runId, finding }: { runId: string; finding: FindingView }) {
               key={id}
               variant="ghost"
               size="sm"
+              className="max-w-full font-mono"
               aria-expanded={open === id}
               onClick={() => setOpen(open === id ? null : id)}
             >
-              {id}
+              <span className="min-w-0 truncate" title={id}>
+                {id}
+              </span>
             </Button>
           ))}
           {open === null ? null : <Evidence key={open} runId={runId} evidenceId={open} />}
