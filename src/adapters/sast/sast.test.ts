@@ -35,8 +35,12 @@ afterEach(() => {
 });
 
 function writeExecutableScript(dir: string, name: string, body: string): { path: string; sha256: string } {
+  // The child env is a closed allowlist without PATH, so the shebang must pin
+  // the exact interpreter binary instead of relying on `env` resolving `node`
+  // (host-dependent and unavailable on CI runners where node lives outside
+  // /usr/bin).
   const filePath = join(dir, name);
-  const content = `#!/usr/bin/env node\n${body}\n`;
+  const content = `#!${process.execPath}\n${body}\n`;
   writeFileSync(filePath, content, { mode: 0o700 });
   chmodSync(filePath, 0o700);
   const sha256 = createHash("sha256").update(content).digest("hex");
