@@ -20,7 +20,11 @@ fn invalid(error: &serde_json::Error) -> ContractError {
 
 /// Rewrites integral numbers as plain integers. Refuses duplicate keys and
 /// fractions that would turn into an integer.
-pub(crate) fn normalize(text: &str) -> Result<String, ContractError> {
+///
+/// External JSON — tool output and report files — must pass through this
+/// normalizer (or `parse`) instead of a bare parser, so that a duplicated key
+/// cannot silently hide the first value.
+pub fn normalize(text: &str) -> Result<String, ContractError> {
     // After this check the scanner below can rely on the syntax.
     serde_json::from_str::<IgnoredAny>(text).map_err(|error| invalid(&error))?;
     let bytes = text.as_bytes();
@@ -114,6 +118,13 @@ fn number(token: &str) -> Result<Cow<'_, str>, ContractError> {
     Ok(Cow::Borrowed(token))
 }
 
+/// Strictly parses an external JSON document: `normalize` first, then a typed
+/// value. A duplicated key or a number that a double would round is refused.
+pub fn parse(text: &str) -> Result<serde_json::Value, ContractError> {
+    let normalized = normalize(text)?;
+    serde_json::from_str(&normalized).map_err(|error| invalid(&error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +161,15 @@ mod tests {
     fn keys_are_unique_per_object() {
         assert!(normalize(r#"[{"a":1},{"a":1},{"b":{"a":1},"a":"a"}]"#).is_ok());
         assert!(normalize(r#"{"a":{"b":1,"b":1}}"#).is_err());
+    }
+
+    #[test]
+    fn parse_refuses_duplicate_keys() {
+        assert!(parse(r#"{"Results":[1],"Results":[2]}"#).is_err());
+        assert!(parse(r#"{"Results":[1]}"#).is_ok());
+        assert_eq!(
+            parse(r#"{"a":1.0,"b":"text"}"#).expect("json")["a"],
+            serde_json::json!(1)
+        );
     }
 }

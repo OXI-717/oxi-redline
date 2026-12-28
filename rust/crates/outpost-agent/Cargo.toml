@@ -9,8 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 # No HTTP client, proxy or load generator may ever be linked here;
-# tests/isolation.rs checks the resolved dependency tree.
+# tests/isolation.rs checks the resolved dependency tree. `nix` is only the
+# safe signal wrapper used to terminate a timed-out tool process group.
 [dependencies]
+nix.workspace = true
 redline-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

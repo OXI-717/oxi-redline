@@ -1,15 +1,21 @@
 //! Executes strictly read-only external adapters by absolute path.
+//!
+//! The exit code of a tool is part of its answer: a run that exits nonzero
+//! after partial output is not a clean result. OpenSCAP is the one exception,
+//! because `xccdf eval` exits 2 when a rule failed, which is a real result.
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::backup;
 use crate::osquery;
-use crate::report::ModuleReport;
+use crate::report::{ModuleReport, Status};
 use crate::sources;
-use crate::tools::{ToolError, run_readonly};
+use crate::tools::{self, ToolError, run_readonly, run_readonly_limited};
 use crate::trivy;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AdapterSpec {
     pub name: String,
@@ -28,11 +34,11 @@ pub enum AdapterFailure {
 }
 
 impl AdapterFailure {
-    pub fn status(&self) -> Option<(&'static str, &'static str)> {
+    pub fn status(&self) -> Option<(Status, &'static str)> {
         match self {
             Self::Rejected => None,
-            Self::NoData(reason) => Some(("no_data", reason)),
-            Self::NotSupported(reason) => Some(("not_supported", reason)),
+            Self::NoData(reason) => Some((Status::NoData, reason)),
+            Self::NotSupported(reason) => Some((Status::NotSupported, reason)),
         }
     }
 }
@@ -53,6 +59,36 @@ fn map_tool_error(error: ToolError, lynis: bool) -> AdapterFailure {
         ToolError::OutputTooLarge => AdapterFailure::NoData("output_too_large"),
         ToolError::Read | ToolError::Wait => AdapterFailure::NoData("tool_failed"),
     }
+}
+
+fn hash_file_bounded(path: &str) -> Option<String> {
+    const MAX_TOOL_BYTES: u64 = 1024 * 1024 * 1024;
+    use std::io::Read as _;
+    let file = std::fs::File::open(Path::new(path)).ok()?;
+    let mut buffer = Vec::new();
+    let read = file
+        .take(MAX_TOOL_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    if read as u64 > MAX_TOOL_BYTES {
+        return None;
+    }
+    Some(redline_core::sha256_hex(&buffer))
+}
+
+/// Hashes the tool binary and asks it for its version, so the module can
+/// compare both with the pinned values instead of trusting the input.
+fn observe_trivy_tool(tool: &str) -> Option<(String, String)> {
+    if !tools::valid_absolute_path(tool) {
+        return None;
+    }
+    let digest = hash_file_bounded(tool)?;
+    let run = run_readonly(tool, &["--version".to_owned()], VERSION_TIMEOUT).ok()?;
+    if !run.success {
+        return None;
+    }
+    let version = trivy::parse_version_output(&run.stdout)?;
+    Some((version, digest))
 }
 
 pub fn run_backup(spec: &AdapterSpec, now: u64) -> Result<ModuleReport, AdapterFailure> {
@@ -84,8 +120,13 @@ pub fn run_backup(spec: &AdapterSpec, now: u64) -> Result<ModuleReport, AdapterF
         }
         _ => return Err(AdapterFailure::Rejected),
     };
-    let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-        .map_err(|error| map_tool_error(error, false))?;
+    let run = run_readonly_limited(
+        &spec.tool,
+        &args,
+        TOOL_TIMEOUT,
+        tools::MAX_TOOL_OUTPUT_MEDIUM,
+    )
+    .map_err(|error| map_tool_error(error, false))?;
     backup::adapter_report(source, &run.stdout, run.success, now)
         .map_err(|_| AdapterFailure::NoData("unparsed_output"))
 }
@@ -96,20 +137,38 @@ pub fn run_evidence(module: &str, spec: &AdapterSpec) -> Result<Vec<String>, Ada
             let target = spec.target.as_deref().ok_or(AdapterFailure::Rejected)?;
             let args = trivy::scan_args(target, spec.cache_dir.as_deref())
                 .map_err(|_| AdapterFailure::Rejected)?;
-            let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-                .map_err(|error| map_tool_error(error, false))?;
+            let observed = observe_trivy_tool(&spec.tool);
+            let run = run_readonly_limited(
+                &spec.tool,
+                &args,
+                TOOL_TIMEOUT,
+                tools::MAX_TOOL_OUTPUT_LARGE,
+            )
+            .map_err(|error| map_tool_error(error, false))?;
             if !run.success {
                 return Err(AdapterFailure::NoData("scan_failed"));
             }
-            trivy::report_evidence(&run.stdout)
-                .map_err(|_| AdapterFailure::NoData("unparsed_output"))
+            let mut lines = Vec::new();
+            if let Some((version, digest)) = observed {
+                lines.push(format!("tool_observed {version} {digest}"));
+            }
+            lines.extend(
+                trivy::report_evidence(&run.stdout)
+                    .map_err(|_| AdapterFailure::NoData("unparsed_output"))?,
+            );
+            Ok(lines)
         }
         ("osquery", "osquery") => {
             let mut lines = Vec::new();
             for id in ["disk_encryption", "secure_boot", "os_version"] {
                 let args = osquery::args(id).map_err(|_| AdapterFailure::Rejected)?;
-                let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-                    .map_err(|error| map_tool_error(error, false))?;
+                let run = run_readonly_limited(
+                    &spec.tool,
+                    &args,
+                    TOOL_TIMEOUT,
+                    tools::MAX_TOOL_OUTPUT_MEDIUM,
+                )
+                .map_err(|error| map_tool_error(error, false))?;
                 if !run.success {
                     return Err(AdapterFailure::NoData("query_failed"));
                 }
@@ -126,8 +185,17 @@ pub fn run_evidence(module: &str, spec: &AdapterSpec) -> Result<Vec<String>, Ada
             let datastream = spec.target.as_deref().ok_or(AdapterFailure::Rejected)?;
             let args = sources::openscap_args(profile, datastream)
                 .map_err(|_| AdapterFailure::Rejected)?;
-            let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-                .map_err(|error| map_tool_error(error, false))?;
+            let run = run_readonly_limited(
+                &spec.tool,
+                &args,
+                TOOL_TIMEOUT,
+                tools::MAX_TOOL_OUTPUT_LARGE,
+            )
+            .map_err(|error| map_tool_error(error, false))?;
+            // `oscap xccdf eval` exits 2 when a rule failed: a result, not an error.
+            if !(run.success || run.code == Some(2)) {
+                return Err(AdapterFailure::NoData("tool_failed"));
+            }
             let (checked, failed, not_checked) = sources::parse_openscap_xml(&run.stdout)
                 .map_err(|_| AdapterFailure::NoData("unparsed_output"))?;
             Ok(vec![format!(
@@ -139,16 +207,32 @@ pub fn run_evidence(module: &str, spec: &AdapterSpec) -> Result<Vec<String>, Ada
             let output = spec.target.as_deref().ok_or(AdapterFailure::Rejected)?;
             let args = sources::hardeningkitty_args(&spec.tool, script, output)
                 .map_err(|_| AdapterFailure::Rejected)?;
-            let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-                .map_err(|error| map_tool_error(error, false))?;
+            let run = run_readonly_limited(
+                &spec.tool,
+                &args,
+                TOOL_TIMEOUT,
+                tools::MAX_TOOL_OUTPUT_MEDIUM,
+            )
+            .map_err(|error| map_tool_error(error, false))?;
+            if !run.success {
+                return Err(AdapterFailure::NoData("tool_failed"));
+            }
             let (checked, failed) = sources::parse_hardeningkitty_csv(&run.stdout)
                 .map_err(|_| AdapterFailure::NoData("unparsed_output"))?;
             Ok(vec![format!("hk_result {checked} {failed}")])
         }
         ("baseline", "lynis") => {
             let args = sources::lynis_args();
-            let run = run_readonly(&spec.tool, &args, TOOL_TIMEOUT)
-                .map_err(|error| map_tool_error(error, true))?;
+            let run = run_readonly_limited(
+                &spec.tool,
+                &args,
+                TOOL_TIMEOUT,
+                tools::MAX_TOOL_OUTPUT_MEDIUM,
+            )
+            .map_err(|error| map_tool_error(error, true))?;
+            if !run.success {
+                return Err(AdapterFailure::NoData("tool_failed"));
+            }
             let (warnings, index) = sources::parse_lynis_output(&run.stdout)
                 .map_err(|_| AdapterFailure::NoData("unparsed_output"))?;
             Ok(vec![format!("lynis_summary {warnings} {index}")])

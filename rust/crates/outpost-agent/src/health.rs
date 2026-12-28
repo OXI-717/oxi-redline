@@ -22,7 +22,7 @@ pub fn evaluate(lines: &[String], now: u64) -> Result<(String, bool), ()> {
     let [raw_mode, interval, jitter, threshold, cycles, total, drill] = fields.as_slice() else {
         return Err(());
     };
-    let Some((mode, topology)) = topology(raw_mode) else {
+    let Some((mode, policy_topology)) = topology(raw_mode) else {
         return Err(());
     };
     let threshold = integer(threshold)?;
@@ -68,7 +68,11 @@ pub fn evaluate(lines: &[String], now: u64) -> Result<(String, bool), ()> {
             integer(missing)?,
             integer(unsupported)?,
         ];
-        if event != raw_mode
+        // The event may use either alias of the policy's topology.
+        let Some((_, event_topology)) = topology(event) else {
+            return Err(());
+        };
+        if event_topology != policy_topology
             || at <= last
             || at > now
             || updated > at
@@ -114,7 +118,7 @@ pub fn evaluate(lines: &[String], now: u64) -> Result<(String, bool), ()> {
     let ok = healthy && !missing && !alarm && !due;
     Ok((
         format!(
-            r#"{{"mode":"{mode}","topology":"{topology}","at":{now},"last_receipt":{last},"missing":{missing},"streak":{streak},"coverage_alarm":{alarm},"drill_due":{due},"heartbeat":{details},"healthy":{ok}}}"#
+            r#"{{"mode":"{mode}","topology":"{policy_topology}","at":{now},"last_receipt":{last},"missing":{missing},"streak":{streak},"coverage_alarm":{alarm},"drill_due":{due},"heartbeat":{details},"healthy":{ok}}}"#
         ),
         ok,
     ))
@@ -373,6 +377,43 @@ mod tests {
             ],
         ] {
             assert!(heartbeat(&bad, NOW).is_err());
+        }
+    }
+    #[test]
+    fn heartbeats_are_accepted_across_topology_aliases() {
+        let at = NOW - 60;
+        for mode in ["ingest", "arrival", "air-gap", "collector"] {
+            let lines = vec![
+                format!("config {mode} {at} valid {} 1.2.3 sealed", at - 3600),
+                "module docker-user pass".to_owned(),
+                "module active-directory pass".to_owned(),
+                "module backups no_data".to_owned(),
+                "module vulnerabilities not_supported".to_owned(),
+            ];
+            let (json, ok) = heartbeat(&lines, NOW).expect("heartbeat");
+            assert!(ok, "{mode}: {json}");
+            let ledger = json
+                .split(r#""ledger_line":""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("ledger line");
+            for policy in ["ingest", "air-gap", "arrival", "collector"] {
+                let same_topology = matches!(
+                    (mode, policy),
+                    ("ingest" | "air-gap", "ingest" | "air-gap")
+                        | ("arrival" | "collector", "arrival" | "collector")
+                );
+                let history = vec![
+                    format!("{policy} 60 5 25 2 4 {}", NOW - 1),
+                    ledger.to_owned(),
+                ];
+                let result = evaluate(&history, NOW);
+                if same_topology {
+                    assert!(result.expect("valid").1, "{mode} under {policy}");
+                } else {
+                    assert!(result.is_err(), "{mode} under {policy}");
+                }
+            }
         }
     }
 }

@@ -85,22 +85,6 @@ impl ModuleReport {
         }
     }
 
-    pub fn forced(
-        module: &str,
-        at: u64,
-        status: Status,
-        reason: &'static str,
-        results: Vec<RuleResult>,
-    ) -> Self {
-        Self {
-            module: module.to_owned(),
-            at,
-            status,
-            reason,
-            results,
-        }
-    }
-
     pub fn short(module: &str, at: u64, status: Status, reason: &'static str) -> Self {
         Self::from_results(module, at, vec![RuleResult::new(module, status, reason)])
     }

@@ -5,6 +5,7 @@ use std::process::Command;
 
 const ALLOWED: &[&str] = &[
     "aho-corasick",
+    "bitflags",
     "block-buffer",
     "cfg-if",
     "const-oid",
@@ -15,6 +16,7 @@ const ALLOWED: &[&str] = &[
     "itoa",
     "libc",
     "memchr",
+    "nix",
     "outpost-agent",
     "redline-core",
     "regex",

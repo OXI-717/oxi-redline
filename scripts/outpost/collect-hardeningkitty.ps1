@@ -26,7 +26,13 @@ if ($Mode -ne 'Audit') {
 if (-not [System.IO.Path]::IsPathRooted($ConfigPath) -or -not [System.IO.Path]::IsPathRooted($OutputFile)) {
   throw 'Absolute paths are required'
 }
+# HardeningKitty writes its report only when -Report is given, and appends to
+# an existing file. A pre-existing report would mix old rows into this audit,
+# so the wrapper refuses to run over one and the operator picks a new name.
+if (Test-Path -LiteralPath $OutputFile) {
+  throw 'The report file must not exist before the audit'
+}
 
 Import-Module HardeningKitty -ErrorAction Stop
-Invoke-HardeningKitty -Mode Audit -File $ConfigPath -ReportFile $OutputFile
+Invoke-HardeningKitty -Mode Audit -File $ConfigPath -Report $OutputFile
 Get-Content -LiteralPath $OutputFile

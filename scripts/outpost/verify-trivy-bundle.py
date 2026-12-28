@@ -38,13 +38,24 @@ def validate(bundle_dir, manifest, signature, signer):
         stderr=subprocess.DEVNULL,
         check=False,
     )
-    valid = False
+    # A revoked or expired key still prints VALIDSIG with exit code 0, so only
+    # GOODSIG plus the absence of revocation and expiry marks proves a valid
+    # signature from the expected signer.
+    revoked_or_expired = False
+    goodsig = False
+    validsig = False
     for line in verify.stdout.decode("utf-8", "replace").splitlines():
-        if line.startswith("[GNUPG:] VALIDSIG "):
-            fields = line.split()
-            if len(fields) >= 3 and fields[2].lower() == signer.lower():
-                valid = True
-    if verify.returncode != 0 or not valid:
+        if not line.startswith("[GNUPG:] "):
+            continue
+        fields = line.split()
+        tag = fields[1] if len(fields) > 1 else ""
+        if tag in ("REVKEYSIG", "EXPKEYSIG", "EXPSIG", "KEYREVOKED"):
+            revoked_or_expired = True
+        if tag == "GOODSIG" and len(fields) >= 3 and signer.lower().endswith(fields[2].lower()):
+            goodsig = True
+        if tag == "VALIDSIG" and len(fields) >= 3 and fields[2].lower() == signer.lower():
+            validsig = True
+    if verify.returncode != 0 or not (goodsig and validsig) or revoked_or_expired:
         print("bundle_signature invalid")
         return 1
     try:

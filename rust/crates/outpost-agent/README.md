@@ -26,7 +26,11 @@ echoed. Exit code 0 means every selected module passed, 1 means an adverse or
 incomplete result, 2 means rejected input or arguments.
 
 Input is bounded to 1025 lines of at most 512 bytes, LF terminated, on standard
-input. Use Unix seconds.
+input. Use Unix seconds. Tool output is bounded too: 64 KiB by default, 4 MiB
+for medium-sized auditor reports, 64 MiB for Trivy JSON and OpenSCAP XML, and
+`--report` files share the 64 MiB bound. A tool runs in its own process group
+and the whole run — exit and output — is bounded by the adapter deadline; a
+descendant that keeps the pipe open is killed with its group.
 
 ## Shared snapshots and exceptions
 
@@ -58,31 +62,47 @@ Reads normalized evidence: `runtime`, `cap_net_admin`, optional `backend`
 (`auto`, `iptables`, `nftables`), IPv4/IPv6 `DOCKER-USER` rules (`v4 -A
 DOCKER-USER ...`, `v6 ...`, `nft4 add rule ip filter DOCKER-USER ...`,
 `nft6 ...`) and `conntrack max <n> count <n>`. The backend is detected from the
-rule syntax. Both address families need a chain and an explicit drop. Rootless
-Docker, Podman, containerd and Kubernetes CNI return `not_supported` with a
-reason; a missing `CAP_NET_ADMIN` returns `no_data`.
+rule syntax. Both address families need a chain and a default deny: a drop
+counts only when it is unconditional (interface matches are allowed) and no
+earlier unconditional accept or return shadows it; a comment is never a
+verdict. A conntrack table at or above its limit fails. Rootless Docker,
+Podman, containerd and Kubernetes CNI return `not_supported` with a reason; a
+missing `CAP_NET_ADMIN` returns `no_data`.
 
 ### `active-directory`
 
-Reads normalized evidence from a Windows domain account or gMSA:
-`os`, `domain_joined`, `privileged`, `delegation`, `gpo` hashes, `adcs`
-templates, `smb_signing`, `ldap_signing`, `laps_coverage` and
-`laps_expiration`. LAPS rotation freshness is checked only through
-`ms-Mcs-AdmPwdExpirationTime`. The parser rejects any input naming a LAPS
-password attribute, and `scripts/outpost/collect-ad.ps1` only uses `Get-*`
-cmdlets with absolute paths, `-NoProfile`, `AllSigned` and a fixed
-`PSModulePath`.
+Reads normalized evidence from a Windows domain account or gMSA: `os`,
+`domain_joined`, `delegation`, `adcs` templates, `smb_signing`, `ldap_signing`,
+`laps_coverage` and `laps_expiration`. Privileged group sizes and GPO content
+hashes arrive as shared snapshot `obs` lines (`obs privileged_<group> <count>`,
+`obs gpo_<n> <sha256>`): supply matching `ref` lines with the expected values,
+and without a reference the module reports `no_data` instead of a pass. LAPS
+rotation freshness is checked only through `ms-Mcs-AdmPwdExpirationTime`. The
+parser rejects any input naming a LAPS password attribute, and
+`scripts/outpost/collect-ad.ps1` only uses `Get-*` cmdlets with absolute
+paths, `-NoProfile`, `AllSigned` and a fixed `PSModulePath`. The collector
+decides domain membership locally; a domain query that fails prints no line,
+so the module reports `no_data` instead of a clean result, and it excludes
+domain controllers from the delegation and LAPS coverage counts.
 
 ### `vulnerabilities` (Trivy)
 
-Reads `os linux`, `tool trivy <version> <sha256>`, `db_updated`, bundle
-signature and file hash lines, and `finding <severity> <count>` lines (or a
-Trivy JSON report with `--report`). The tool must be version 0.72.0 or newer
-with a pinned SHA-256. A database older than seven days makes the module
-`no_data` regardless of findings. Windows, Astra, RED OS and ALT are
+Reads `os linux`, `tool trivy <version> <sha256>`, `tool_observed <version>
+<sha256>`, `db_updated`, bundle signature and file hash lines, and `finding
+<severity> <count>` lines (or a Trivy JSON report with `--report`). The tool
+must be version 0.72.0 or newer with a pinned SHA-256. The pin is only
+verified when the binary that really ran was hashed and asked for its
+version: in adapter mode the agent does both and feeds the module a
+`tool_observed` line, and without that line `tool_pinned` stays `no_data`
+instead of passing on a bare declaration. A database older than seven days
+makes the module `no_data` regardless of findings, but never hides a `fail`.
+A clean Trivy report counts as zero findings only when it proves that OS
+packages were scanned (`Metadata.OS` or an `os-pkgs` result); otherwise the
+findings stay `no_data`. Windows, Astra, RED OS and ALT are
 `not_supported`. The read-only adapter runs `trivy rootfs` with
-`--skip-db-update --offline-scan`, never `trivy plugin` and never a Docker
-socket.
+`--skip-db-update --offline-scan --disable-telemetry --skip-version-check
+--skip-java-db-update`, never `trivy plugin` and never a Docker socket.
+Duplicate keys in a Trivy report are refused.
 
 ### `osquery`
 
@@ -101,6 +121,16 @@ and read-only Wazuh/Fleet API responses (`--api-kind wazuh|fleet --report
 gets `-Mode Audit` with `-NoProfile` and `AllSigned`, OpenSCAP never gets
 `--remediate`, and Lynis runs `audit system --quick` without upload options.
 The helper scripts in `scripts/outpost/` carry the same static restrictions.
+
+Verdicts come from the real tool output: HardeningKitty's `TestResult` column
+compared exactly against `Passed`/`Failed` (the report file must not exist
+before the audit, because HardeningKitty appends), OpenSCAP's `notselected`
+and `unknown` rule results count as not checked, and Lynis's real summary
+layout (`Hardening index : 65 [#### ]`, `Warnings (2):`) is parsed. A tool
+that exits nonzero after partial output is `no_data`, except OpenSCAP exit 2,
+which means a rule failed. Wazuh and Fleet responses must declare a total
+that matches the returned page and no failed items, otherwise the page is
+`no_data`. Duplicate keys in any API response are refused.
 
 ### `backups` and LAB `RESTORE`
 
@@ -129,7 +159,9 @@ attestation is always a failure.
 
 Read-only backup adapters:
 
-- `pgbackrest`: `pgbackrest --stanza <name> verify`
+- `pgbackrest`: `pgbackrest --stanza <name> verify --output=text --verbose`;
+  a pass requires `status: ok` with zero missing or invalid files in the
+  verify report
 - `restic`: always `restic --no-lock -r <repo> check --read-data-subset <spec>`
   with a bounded subset such as `1/4` or `10%`; no lock is created
 - `wal-g`: `wal-g backup-list`
@@ -150,7 +182,9 @@ It returns module counts, credentials validity, database age, tool version,
 envelope readiness, the delivery topology (`air-gap` or `collector`) and a
 `ledger_line` that the receiver can append to its per-host ledger. Air-gap
 delivery requires a sealed envelope; collector delivery requires a signed or
-sealed envelope.
+sealed envelope. The receiver accepts a ledger event written with either alias
+of its topology: `ingest` and `air-gap` are the same topology, as are
+`arrival` and `collector`.
 
 `outpost-agent self-test --history-stdin` evaluates the receiver ledger. Start
 with one policy line

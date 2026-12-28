@@ -17,7 +17,11 @@ Two rules shape everything here:
 
 ## Status
 
-This is the foundation release. It does not scan or load anything yet.
+This is the foundation release plus the first collection wave. The plugin,
+the contracts and `redline-engine` are covered by tests; `outpost-agent`
+collects read-only host evidence (baseline, Active Directory, Docker, backups,
+vulnerabilities, osquery) and reports through sealed envelopes, while the
+engine still loads no evidence.
 
 | Part | State |
 | --- | --- |

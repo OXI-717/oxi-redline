@@ -74,7 +74,7 @@ fn truthy(value: &serde_json::Value) -> Option<bool> {
 }
 
 pub fn rows_evidence(id: &str, json: &str) -> Result<Vec<String>, ()> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| ())?;
+    let value = redline_core::json::parse(json).map_err(|_| ())?;
     let rows = value.as_array().ok_or(())?;
     match id {
         "disk_encryption" => {
@@ -155,14 +155,30 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
                 sql_hashes.insert((*id).to_owned(), (*hash).to_owned());
             }
             ["curl_tables_disabled", value] => match *value {
-                "yes" => curl_disabled = Some(true),
-                "no" => curl_disabled = Some(false),
+                "yes" => {
+                    if curl_disabled.is_some() {
+                        return Err(());
+                    }
+                    curl_disabled = Some(true);
+                }
+                "no" => {
+                    if curl_disabled.is_some() {
+                        return Err(());
+                    }
+                    curl_disabled = Some(false);
+                }
                 _ => return Err(()),
             },
             ["extensions", value] if matches!(*value, "none" | "present") => {
+                if extensions.is_some() {
+                    return Err(());
+                }
                 extensions = Some((*value).to_owned());
             }
             ["carver", value] if matches!(*value, "disabled" | "enabled") => {
+                if carver.is_some() {
+                    return Err(());
+                }
                 carver = Some((*value).to_owned());
             }
             ["disk_encryption", encrypted, total] => {
@@ -182,24 +198,24 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         }
     }
 
-    let Some(version) = version else {
-        return Ok(ModuleReport::short(
-            "osquery",
-            now,
-            Status::NoData,
-            "tool_missing",
-        ));
+    let snapshot_results = snapshot.evaluate(now);
+    let mut results = Vec::new();
+    let Some(version) = version.as_deref() else {
+        results.push(RuleResult::new("tool", Status::NoData, "tool_missing"));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("osquery", now, results));
     };
-    if !version_supported(&version)? {
-        return Ok(ModuleReport::short(
-            "osquery",
-            now,
+    if !version_supported(version)? {
+        results.push(RuleResult::new(
+            "tool",
             Status::NotSupported,
             "tool_version_unsupported",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("osquery", now, results));
     }
 
-    let mut results = vec![RuleResult::new("tool", Status::Pass, "supported")];
+    results.push(RuleResult::new("tool", Status::Pass, "supported"));
     if sql_hashes.is_empty() {
         results.push(RuleResult::new("sql", Status::NoData, "sql_unverified"));
     } else {
@@ -260,7 +276,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             "secure_boot_enabled",
         )),
     }
-    results.extend(snapshot.evaluate(now));
+    results.extend(snapshot_results);
     Ok(ModuleReport::from_results("osquery", now, results))
 }
 
@@ -336,5 +352,24 @@ mod tests {
         assert_eq!(secure, vec!["secure_boot enabled".to_owned()]);
         assert!(rows_evidence("secure_boot", "[]").is_err());
         assert!(rows_evidence("unknown", "[]").is_err());
+    }
+
+    #[test]
+    fn duplicate_flag_lines_are_rejected() {
+        for extra in [
+            "curl_tables_disabled no",
+            "extensions present",
+            "carver enabled",
+        ] {
+            let mut lines = healthy();
+            lines.push((*extra).to_owned());
+            assert!(check(&lines, 100).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn duplicate_row_keys_are_refused() {
+        let rows = r#"[{"name":"a","encrypted":1,"encrypted":0}]"#;
+        assert!(rows_evidence("disk_encryption", rows).is_err());
     }
 }

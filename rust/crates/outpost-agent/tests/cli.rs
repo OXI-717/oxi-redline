@@ -265,12 +265,17 @@ fn active_directory_accepts_healthy_snapshot_and_refuses_laps_passwords() {
     let healthy = format!(
         "os windows-server-2022\n\
          domain_joined yes\n\
-         privileged domain-admins 3\n\
-         privileged enterprise-admins 1\n\
-         privileged schema-admins 1\n\
-         privileged administrators 2\n\
+         ref privileged_domain-admins 3 0\n\
+         obs privileged_domain-admins 3\n\
+         ref privileged_enterprise-admins 1 0\n\
+         obs privileged_enterprise-admins 1\n\
+         ref privileged_schema-admins 1 0\n\
+         obs privileged_schema-admins 1\n\
+         ref privileged_administrators 2 0\n\
+         obs privileged_administrators 2\n\
          delegation unconstrained 0\n\
-         gpo g0001 {hash}\n\
+         ref gpo_0001 {hash} 0\n\
+         obs gpo_0001 {hash}\n\
          adcs t0001 safe\n\
          smb_signing required\n\
          ldap_signing required\n\
@@ -331,6 +336,7 @@ fn trivy_module_and_report_gate_on_database_age_and_platform() {
     let healthy = format!(
         "os linux\n\
          tool trivy 0.72.0 {hash}\n\
+         tool_observed 0.72.0 {hash}\n\
          db_updated {}\n\
          bundle_signature valid\n\
          bundle_file trivy.db {hash}\n\
@@ -345,6 +351,7 @@ fn trivy_module_and_report_gate_on_database_age_and_platform() {
     let stale = format!(
         "os linux\n\
          tool trivy 0.72.0 {hash}\n\
+         tool_observed 0.72.0 {hash}\n\
          db_updated {}\n\
          bundle_signature valid\n\
          bundle_file trivy.db {hash}\n\
@@ -371,12 +378,13 @@ fn trivy_module_and_report_gate_on_database_age_and_platform() {
     let report_path = dir.join("report.json");
     fs::write(
         &report_path,
-        r#"{"Results":[{"Vulnerabilities":[{"Severity":"CRITICAL"}]}]}"#,
+        r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.10.0"}},"Results":[{"Vulnerabilities":[{"Severity":"CRITICAL"}]}]}"#,
     )
     .unwrap();
     let input = format!(
         "os linux\n\
          tool trivy 0.72.0 {hash}\n\
+         tool_observed 0.72.0 {hash}\n\
          db_updated {}\n\
          bundle_signature valid\n\
          bundle_file trivy.db {hash}\n",
@@ -580,7 +588,7 @@ fn read_only_adapters_launch_with_strict_arguments() {
         &dir,
         "pwsh",
         &format!(
-            "printf '%s\\n' \"$@\" > '{}'\nprintf 'ID,Result\\n1,Passed\\n'",
+            "printf '%s\\n' \"$@\" > '{}'\nprintf 'ID,TestResult\\n1,Passed\\n'",
             hk_log.display()
         ),
     );
@@ -636,15 +644,16 @@ fn read_only_adapters_launch_with_strict_arguments() {
         &dir,
         "trivy",
         &format!(
-            "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' '{{\"Results\":[{{\"Vulnerabilities\":[{{\"Severity\":\"LOW\"}}]}}]}}'",
+            "case \"$1\" in --version) printf 'Version: 0.72.0\\n' ;; *) printf '%s\\n' \"$@\" > '{}' ; printf '%s' '{{\"Results\":[{{\"Vulnerabilities\":[{{\"Severity\":\"LOW\"}}]}}]}}' ;; esac",
             trivy_log.display()
         ),
     );
+    let trivy_digest = redline_core::sha256_hex(&fs::read(&trivy).unwrap());
     let t = now();
     let hash = "a".repeat(64);
     let trivy_input = format!(
         "os linux\n\
-         tool trivy 0.72.0 {hash}\n\
+         tool trivy 0.72.0 {trivy_digest}\n\
          db_updated {}\n\
          bundle_signature valid\n\
          bundle_file trivy.db {hash}\n",
@@ -709,7 +718,7 @@ fn read_only_adapters_launch_with_strict_arguments() {
         &dir,
         "pgbackrest",
         &format!(
-            "printf '%s\\n' \"$@\" > '{}'\necho 'P00 INFO: verify backup: ok'",
+            "printf '%s\\n' \"$@\" > '{}'\nprintf 'stanza: synthetic\\nstatus: ok\\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\\n'",
             pg_log.display()
         ),
     );
@@ -731,7 +740,13 @@ fn read_only_adapters_launch_with_strict_arguments() {
     let args = fs::read_to_string(&pg_log).unwrap();
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
-        vec!["--stanza", "synthetic", "verify"]
+        vec![
+            "--stanza",
+            "synthetic",
+            "verify",
+            "--output=text",
+            "--verbose"
+        ]
     );
 
     let wal_log = dir.join("wal-g.log");
@@ -858,7 +873,9 @@ fn trivy_bundle_validator_checks_signature_and_hashes() {
     fake_tool(
         &dir,
         "gpg",
-        &format!("printf '[GNUPG:] VALIDSIG {signer} 0 0 0 0 0 0 0 0 0\\n'"),
+        &format!(
+            "printf '[GNUPG:] GOODSIG {signer} outpost\\n[GNUPG:] VALIDSIG {signer} 0 0 0 0 0 0 0 0 0\\n'"
+        ),
     );
     let path = format!(
         "{}:{}",
@@ -894,6 +911,465 @@ fn trivy_bundle_validator_checks_signature_and_hashes() {
             .contains("bundle_signature invalid")
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn trivy_bundle_validator_rejects_a_revoked_key_status() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("bundle-revoked-status");
+    let bundle_dir = dir.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let payload = "synthetic database";
+    fs::write(bundle_dir.join("trivy.db"), payload).unwrap();
+    let digest = redline_core::sha256_hex(payload.as_bytes());
+    let manifest = dir.join("manifest.txt");
+    fs::write(&manifest, format!("{digest}  trivy.db\n")).unwrap();
+    let signature = dir.join("manifest.sig");
+    fs::write(&signature, "synthetic-signature").unwrap();
+    let signer = "a".repeat(40);
+    // A revoked key still prints VALIDSIG, so only the revocation mark and a
+    // GOODSIG can separate a valid signature from a revoked one.
+    fake_tool(
+        &dir,
+        "gpg",
+        &format!(
+            "printf '[GNUPG:] REVKEYSIG {signer} 0 0 0 0 0 0 0 0 0\\n[GNUPG:] VALIDSIG {signer} 0 0 0 0 0 0 0 0 0\\n'"
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new("python3")
+        .args([
+            "../../../scripts/outpost/verify-trivy-bundle.py",
+            bundle_dir.to_str().unwrap(),
+            manifest.to_str().unwrap(),
+            signature.to_str().unwrap(),
+            &signer,
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("bundle_signature invalid")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_revoked_gpg_key_is_rejected_by_the_bundle_validator() {
+    if Command::new("python3").arg("--version").output().is_err()
+        || Command::new("gpg").arg("--version").output().is_err()
+    {
+        return;
+    }
+    fn gpg_run(home: &Path, args: &[&str]) -> Output {
+        Command::new("gpg")
+            .args(args)
+            .env("GNUPGHOME", home)
+            .output()
+            .unwrap()
+    }
+    let dir = temp_dir("bundle-real-gpg");
+    let home = dir.join("gnupg");
+    fs::create_dir_all(&home).unwrap();
+    let generate = gpg_run(
+        &home,
+        &[
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-gen-key",
+            "outpost test <outpost@example.invalid>",
+            "default",
+            "default",
+            "never",
+        ],
+    );
+    assert!(
+        generate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generate.stderr)
+    );
+    let listed = gpg_run(&home, &["--batch", "--list-keys", "--with-colons"]);
+    let text = String::from_utf8(listed.stdout).unwrap();
+    let signer = text
+        .lines()
+        .find(|line| line.starts_with("fpr:"))
+        .and_then(|line| {
+            line.split(':')
+                .find(|field| field.len() == 40 && field.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .expect("fingerprint")
+        .to_owned();
+    let bundle_dir = dir.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let payload = "synthetic database";
+    fs::write(bundle_dir.join("trivy.db"), payload).unwrap();
+    let digest = redline_core::sha256_hex(payload.as_bytes());
+    let manifest = dir.join("manifest.txt");
+    fs::write(&manifest, format!("{digest}  trivy.db\n")).unwrap();
+    let signature = dir.join("manifest.sig");
+    let signed = gpg_run(
+        &home,
+        &[
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--detach-sign",
+            "--output",
+            signature.to_str().unwrap(),
+            manifest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let verify = || {
+        Command::new("python3")
+            .args([
+                "../../../scripts/outpost/verify-trivy-bundle.py",
+                bundle_dir.to_str().unwrap(),
+                manifest.to_str().unwrap(),
+                signature.to_str().unwrap(),
+                &signer,
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("GNUPGHOME", &home)
+            .output()
+            .unwrap()
+    };
+    let output = verify();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("bundle_signature valid")
+    );
+
+    // Importing the revocation certificate that gpg generated with the key.
+    // The certificate file carries a protective colon before the armor header.
+    let revocation_source = home.join("openpgp-revocs.d").join(format!("{signer}.rev"));
+    assert!(
+        revocation_source.is_file(),
+        "{}",
+        revocation_source.display()
+    );
+    let raw_certificate = fs::read_to_string(&revocation_source).unwrap();
+    let certificate = raw_certificate
+        .lines()
+        .map(|line| {
+            if line.starts_with(":-----") {
+                &line[1..]
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let revocation = dir.join("revocation.asc");
+    fs::write(&revocation, format!("{certificate}\n")).unwrap();
+    let revoked = gpg_run(
+        &home,
+        &["--batch", "--import", revocation.to_str().unwrap()],
+    );
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    let output = verify();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("bundle_signature invalid")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn adapters_enforce_tool_exit_codes() {
+    let dir = temp_dir("exit-codes");
+
+    // HardeningKitty exits 1 after printing a partial CSV.
+    let hardeningkitty = fake_tool(
+        &dir,
+        "pwsh-partial",
+        "printf 'ID,TestResult\\n1,Passed\\n'; exit 1",
+    );
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "baseline",
+            "--adapter",
+            "hardeningkitty",
+            "--tool",
+            hardeningkitty.to_str().unwrap(),
+            "--script",
+            "/opt/example/x.ps1",
+            "--target",
+            "/var/tmp/example-hk.csv",
+        ],
+        "hardeningkitty Audit 1.0.0\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "no_data");
+    assert_eq!(report["reason"], "tool_failed");
+
+    // OpenSCAP exit 1 is a failed run, not a clean result.
+    let oscap_error = fake_tool(
+        &dir,
+        "oscap-exit1",
+        "echo '<Benchmark><rule-result><result>pass</result></rule-result></Benchmark>'; exit 1",
+    );
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "baseline",
+            "--adapter",
+            "openscap",
+            "--tool",
+            oscap_error.to_str().unwrap(),
+            "--profile",
+            "standard",
+            "--target",
+            "/opt/example-ds.xml",
+        ],
+        "openscap eval 1.3.0\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "no_data");
+    assert_eq!(report["reason"], "tool_failed");
+
+    // OpenSCAP exit 2 means at least one rule failed: a real result.
+    let oscap_failed = fake_tool(
+        &dir,
+        "oscap-exit2",
+        "echo '<Benchmark><rule-result><result>fail</result></rule-result></Benchmark>'; exit 2",
+    );
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "baseline",
+            "--adapter",
+            "openscap",
+            "--tool",
+            oscap_failed.to_str().unwrap(),
+            "--profile",
+            "standard",
+            "--target",
+            "/opt/example-ds.xml",
+        ],
+        "openscap eval 1.3.0\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "fail");
+    assert_eq!(report["reason"], "openscap_failed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn trivy_adapter_accepts_large_reports_and_verifies_the_tool() {
+    let dir = temp_dir("trivy-large");
+    let entries: Vec<String> = (0..200)
+        .map(|_| {
+            format!(
+                r#"{{"Severity":"LOW","Description":"{}"}}"#,
+                "synthetic-scan-padding-".repeat(20)
+            )
+        })
+        .collect();
+    let report_json = format!(
+        r#"{{"SchemaVersion":2,"Metadata":{{"OS":{{"Family":"alpine","Name":"3.10.0"}}}},"Results":[{{"Vulnerabilities":[{}]}}]}}"#,
+        entries.join(",")
+    );
+    assert!(report_json.len() > 70 * 1024);
+    let report_path = dir.join("big.json");
+    fs::write(&report_path, &report_json).unwrap();
+
+    let trivy_log = dir.join("trivy.log");
+    let body = format!(
+        "printf '%s\\n' \"$@\" > '{}'\ncase \"$1\" in --version) printf 'Version: 0.72.0\\n' ;; *) cat '{}' ;; esac",
+        trivy_log.display(),
+        report_path.display()
+    );
+    let trivy = fake_tool(&dir, "trivy", &body);
+    let digest = redline_core::sha256_hex(&fs::read(&trivy).unwrap());
+    let t = now();
+    let hash = "a".repeat(64);
+    let input = format!(
+        "os linux\n\
+         tool trivy 0.72.0 {digest}\n\
+         db_updated {}\n\
+         bundle_signature valid\n\
+         bundle_file trivy.db {hash}\n",
+        t - 100
+    );
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "vulnerabilities",
+            "--adapter",
+            "trivy",
+            "--tool",
+            trivy.to_str().unwrap(),
+            "--target",
+            "/var/lib/example-root",
+        ],
+        &input,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "pass");
+
+    // The declared digest does not match the binary that really ran.
+    let mismatched = input.replacen(&digest, &"b".repeat(64), 1);
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "vulnerabilities",
+            "--adapter",
+            "trivy",
+            "--tool",
+            trivy.to_str().unwrap(),
+            "--target",
+            "/var/lib/example-root",
+        ],
+        &mismatched,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "fail");
+    assert_eq!(report["reason"], "tool_mismatch");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn oscap_adapter_accepts_large_results() {
+    let dir = temp_dir("oscap-large");
+    let xml = format!(
+        "<Benchmark>{}<rule-result><result>pass</result></rule-result></Benchmark>",
+        "<rule-result><result>pass</result></rule-result>".repeat(5000)
+    );
+    assert!(xml.len() > 70 * 1024);
+    let xml_path = dir.join("big.xml");
+    fs::write(&xml_path, &xml).unwrap();
+    let oscap = fake_tool(&dir, "oscap", &format!("cat '{}'", xml_path.display()));
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "baseline",
+            "--adapter",
+            "openscap",
+            "--tool",
+            oscap.to_str().unwrap(),
+            "--profile",
+            "standard",
+            "--target",
+            "/opt/example-ds.xml",
+        ],
+        "openscap eval 1.3.0\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "pass");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn heartbeat_reaches_the_receiver_for_every_topology_name() {
+    let t = now();
+    for mode in ["ingest", "arrival", "air-gap", "collector"] {
+        let input = format!(
+            "config {mode} {} valid {} 1.2.3 sealed\n\
+             module docker-user pass\n\
+             module active-directory pass\n\
+             module backups no_data\n\
+             module vulnerabilities not_supported\n",
+            t - 60,
+            t - 3600
+        );
+        let output = run_stdin(&["heartbeat", "--stdin"], &input);
+        assert!(output.status.success(), "{mode}: {output:?}");
+        let ledger = json_lines(&output)[0]["ledger_line"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for policy in ["ingest", "air-gap", "arrival", "collector"] {
+            let same_topology = matches!(
+                (mode, policy),
+                ("ingest" | "air-gap", "ingest" | "air-gap")
+                    | ("arrival" | "collector", "arrival" | "collector")
+            );
+            let history = format!("{policy} 60 5 25 2 4 {}\n{ledger}\n", t - 1);
+            let output = run_stdin(&["self-test", "--history-stdin"], &history);
+            if same_topology {
+                assert!(output.status.success(), "{mode} under {policy}: {output:?}");
+            } else {
+                assert_eq!(output.status.code(), Some(2), "{mode} under {policy}");
+            }
+        }
+    }
+}
+
+#[test]
+fn collector_scripts_match_the_reviewed_policies() {
+    let ad = include_str!("../../../../scripts/outpost/collect-ad.ps1");
+    // Membership is decided locally, a failed domain query prints no line.
+    assert!(ad.contains("PartOfDomain"));
+    assert!(ad.contains("-ErrorAction Stop"));
+    // Domain controllers are excluded from delegation and LAPS coverage.
+    assert!(ad.contains("OU=Domain Controllers"));
+    // GPO drift is compared through real SYSVOL {GUID} folders.
+    assert!(ad.contains("GPT.INI"));
+    assert!(ad.contains("obs gpo_"));
+    assert!(ad.contains("obs privileged_"));
+
+    let hk = include_str!("../../../../scripts/outpost/collect-hardeningkitty.ps1");
+    // HardeningKitty writes the report only with -Report and appends to an
+    // existing file, so the target must not exist before the audit.
+    assert!(hk.contains("-Report $OutputFile"));
+    assert!(hk.contains("Test-Path -LiteralPath $OutputFile"));
+
+    let bundle = include_str!("../../../../scripts/outpost/verify-trivy-bundle.py");
+    assert!(bundle.contains("GOODSIG"));
+    assert!(bundle.contains("REVKEYSIG"));
+    assert!(bundle.contains("EXPKEYSIG"));
+    assert!(bundle.contains("KEYREVOKED"));
 }
 
 #[cfg(unix)]

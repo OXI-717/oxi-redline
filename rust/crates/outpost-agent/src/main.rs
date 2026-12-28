@@ -27,7 +27,7 @@ use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
 
 use adapter::AdapterSpec;
-use report::{ModuleReport, Status};
+use report::ModuleReport;
 
 const NAME: &str = "outpost-agent";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -63,7 +63,9 @@ const MODULES: &[&str] = &[
 
 const MAX_INPUT_LINES: usize = 1025;
 const MAX_INPUT_LINE_BYTES: usize = 512;
-const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+/// Aligned with the large tool-output bound: a Trivy JSON or OpenSCAP XML
+/// report of a real host is far bigger than a few KiB.
+const MAX_REPORT_BYTES: u64 = tools::MAX_TOOL_OUTPUT_LARGE as u64;
 
 pub(crate) const PROVIDER: Provider<'static> = Provider {
     name: NAME,
@@ -326,15 +328,7 @@ fn adapter_failure_report(
 ) -> Result<ModuleReport, &'static str> {
     match failure.status() {
         None => Err("adapter options rejected"),
-        Some((status, reason)) => {
-            let status = match status {
-                "no_data" => Status::NoData,
-                "not_supported" => Status::NotSupported,
-                "fail" => Status::Fail,
-                _ => Status::Pass,
-            };
-            Ok(ModuleReport::short(module, now, status, reason))
-        }
+        Some((status, reason)) => Ok(ModuleReport::short(module, now, status, reason)),
     }
 }
 

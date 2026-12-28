@@ -7,14 +7,8 @@ use std::collections::BTreeMap;
 
 use crate::baseline::Snapshot;
 use crate::report::{ModuleReport, RuleResult, Status};
-use crate::util::{DAY, is_name, is_sha256, is_token, number};
+use crate::util::{DAY, is_name, is_token, number};
 
-const REQUIRED_GROUPS: &[&str] = &[
-    "domain-admins",
-    "enterprise-admins",
-    "schema-admins",
-    "administrators",
-];
 const MAX_LAPS_ROTATION_DAYS: u64 = 90;
 
 /// True when the text names a LAPS password attribute instead of an expiration
@@ -42,9 +36,7 @@ pub fn requests_laps_password_attribute(text: &str) -> bool {
 struct Evidence {
     os: Option<String>,
     domain_joined: Option<bool>,
-    privileged: BTreeMap<String, u64>,
     delegation_unconstrained: Option<u64>,
-    gpos: Vec<(String, String)>,
     adcs: Vec<(String, bool)>,
     smb_signing: Option<String>,
     ldap_signing: Option<String>,
@@ -65,16 +57,13 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     let mut evidence = Evidence {
         os: None,
         domain_joined: None,
-        privileged: BTreeMap::new(),
         delegation_unconstrained: None,
-        gpos: Vec::new(),
         adcs: Vec::new(),
         smb_signing: None,
         ldap_signing: None,
         laps_coverage: None,
         laps_expirations: Vec::new(),
     };
-    let mut gpo_names = BTreeMap::new();
     let mut adcs_names = BTreeMap::new();
     let mut laps_hosts = BTreeMap::new();
 
@@ -94,18 +83,20 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
                 evidence.os = Some((*value).to_owned());
             }
             ["domain_joined", value] => match *value {
-                "yes" => evidence.domain_joined = Some(true),
-                "no" => evidence.domain_joined = Some(false),
+                "yes" => {
+                    if evidence.domain_joined.is_some() {
+                        return Err(());
+                    }
+                    evidence.domain_joined = Some(true);
+                }
+                "no" => {
+                    if evidence.domain_joined.is_some() {
+                        return Err(());
+                    }
+                    evidence.domain_joined = Some(false);
+                }
                 _ => return Err(()),
             },
-            ["privileged", group, count] => {
-                if !is_name(group, 32) || evidence.privileged.contains_key(*group) {
-                    return Err(());
-                }
-                evidence
-                    .privileged
-                    .insert((*group).to_owned(), number(count)?);
-            }
             ["delegation", "unconstrained", count] => {
                 if evidence.delegation_unconstrained.is_some() {
                     return Err(());
@@ -114,12 +105,6 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             }
             ["delegation", "constrained", _] | ["delegation", "none", _] => {
                 let _ = number(tokens[2])?;
-            }
-            ["gpo", name, hash] => {
-                if !is_name(name, 64) || !is_sha256(hash) || gpo_names.insert(*name, ()).is_some() {
-                    return Err(());
-                }
-                evidence.gpos.push(((*name).to_owned(), (*hash).to_owned()));
             }
             ["adcs", name, state] => {
                 if !is_name(name, 64) || adcs_names.insert(*name, ()).is_some() {
@@ -164,62 +149,53 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         }
     }
 
+    let snapshot_results = snapshot.evaluate(now);
+    let mut results = Vec::new();
     let Some(os) = evidence.os.as_deref() else {
-        return Ok(ModuleReport::short(
-            "active-directory",
-            now,
-            Status::NoData,
-            "os_missing",
-        ));
+        results.push(RuleResult::new("os", Status::NoData, "os_missing"));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("active-directory", now, results));
     };
     if !os.starts_with("windows") {
-        return Ok(ModuleReport::short(
-            "active-directory",
-            now,
+        results.push(RuleResult::new(
+            "os",
             Status::NotSupported,
             "unsupported_os",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("active-directory", now, results));
     }
     match evidence.domain_joined {
         None => {
-            return Ok(ModuleReport::short(
-                "active-directory",
-                now,
+            results.push(RuleResult::new(
+                "domain_joined",
                 Status::NoData,
                 "domain_joined_missing",
             ));
+            results.extend(snapshot_results);
+            return Ok(ModuleReport::from_results("active-directory", now, results));
         }
         Some(false) => {
-            return Ok(ModuleReport::short(
-                "active-directory",
-                now,
+            results.push(RuleResult::new(
+                "domain_joined",
                 Status::NotSupported,
                 "not_domain_joined",
             ));
+            results.extend(snapshot_results);
+            return Ok(ModuleReport::from_results("active-directory", now, results));
         }
         Some(true) => {}
     }
 
-    let mut results = vec![
-        RuleResult::new("os_supported", Status::Pass, "windows_supported"),
-        RuleResult::new("domain_joined", Status::Pass, "joined"),
-    ];
-    if REQUIRED_GROUPS
-        .iter()
-        .all(|group| evidence.privileged.contains_key(*group))
-    {
-        results.push(RuleResult::new(
-            "privileged_groups",
-            Status::Pass,
-            "reported",
-        ));
-    } else {
-        results.push(RuleResult::new(
-            "privileged_groups",
-            Status::NoData,
-            "privileged_groups_missing",
-        ));
-    }
+    // Privileged group sizes and GPO content hashes arrive as shared snapshot
+    // `obs` lines: without a `ref` they are `no_data`, never a pass.
+    results.extend(snapshot_results);
+    results.push(RuleResult::new(
+        "os_supported",
+        Status::Pass,
+        "windows_supported",
+    ));
+    results.push(RuleResult::new("domain_joined", Status::Pass, "joined"));
     match evidence.delegation_unconstrained {
         None => results.push(RuleResult::new(
             "delegation",
@@ -236,11 +212,6 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             Status::Fail,
             "unconstrained_delegation",
         )),
-    }
-    if evidence.gpos.is_empty() {
-        results.push(RuleResult::new("gpo_sysvol", Status::NoData, "gpo_missing"));
-    } else {
-        results.push(RuleResult::new("gpo_sysvol", Status::Pass, "hash_recorded"));
     }
     if evidence.adcs.is_empty() {
         results.push(RuleResult::new(
@@ -330,7 +301,6 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             "rotation_fresh",
         ));
     }
-    results.extend(snapshot.evaluate(now));
     Ok(ModuleReport::from_results("active-directory", now, results))
 }
 
@@ -343,13 +313,18 @@ mod tests {
         vec![
             "os windows-server-2022".to_owned(),
             "domain_joined yes".to_owned(),
-            "privileged domain-admins 4".to_owned(),
-            "privileged enterprise-admins 2".to_owned(),
-            "privileged schema-admins 1".to_owned(),
-            "privileged administrators 3".to_owned(),
+            "ref privileged_domain-admins 4 0".to_owned(),
+            "obs privileged_domain-admins 4".to_owned(),
+            "ref privileged_enterprise-admins 2 0".to_owned(),
+            "obs privileged_enterprise-admins 2".to_owned(),
+            "ref privileged_schema-admins 1 0".to_owned(),
+            "obs privileged_schema-admins 1".to_owned(),
+            "ref privileged_administrators 3 0".to_owned(),
+            "obs privileged_administrators 3".to_owned(),
             "delegation unconstrained 0".to_owned(),
             "delegation constrained 2".to_owned(),
-            format!("gpo g0001 {hash}"),
+            format!("ref gpo_0001 {hash} 0"),
+            format!("obs gpo_0001 {hash}"),
             "adcs t0001 safe".to_owned(),
             "smb_signing required".to_owned(),
             "ldap_signing required".to_owned(),
@@ -483,6 +458,7 @@ mod tests {
     fn non_windows_or_unjoined_domain_is_not_supported() {
         let report = check(&["os linux".to_owned()], 100).expect("valid");
         assert_eq!(report.status, Status::NotSupported);
+        assert_eq!(report.reason, "unsupported_os");
         let report = check(
             &[
                 "os windows-server-2022".to_owned(),
@@ -493,5 +469,94 @@ mod tests {
         .expect("valid");
         assert_eq!(report.status, Status::NotSupported);
         assert_eq!(report.reason, "not_domain_joined");
+    }
+
+    fn domain(now: u64) -> Vec<String> {
+        vec![
+            "os windows-server-2022".to_owned(),
+            "domain_joined yes".to_owned(),
+            "delegation unconstrained 0".to_owned(),
+            "delegation constrained 2".to_owned(),
+            "adcs t0001 safe".to_owned(),
+            "smb_signing required".to_owned(),
+            "ldap_signing required".to_owned(),
+            "laps_coverage 10 10".to_owned(),
+            format!("laps_expiration c00001 {}", now + 10 * DAY),
+        ]
+    }
+
+    #[test]
+    fn drift_facts_need_references() {
+        let now = 10_000;
+        let hash = "a".repeat(64);
+        // The module-specific fact lines are gone; only shared snapshot lines
+        // carry privileged counts and GPO hashes.
+        let mut legacy = domain(now);
+        legacy.push("privileged domain-admins 4".to_owned());
+        assert!(check(&legacy, now).is_err(), "privileged line");
+        let mut legacy_gpo = domain(now);
+        legacy_gpo.push(format!("gpo g0001 {hash}"));
+        assert!(check(&legacy_gpo, now).is_err(), "gpo line");
+
+        // Facts without a reference are no data, never a pass.
+        let mut unref = domain(now);
+        unref.push("obs privileged_domain-admins 4".to_owned());
+        unref.push(format!("obs gpo_0001 {hash}"));
+        let report = check(&unref, now).expect("valid");
+        assert_eq!(report.status, Status::NoData);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "privileged_domain-admins"
+                    && entry.reason == "missing_reference"),
+            "{:?}",
+            report.results
+        );
+
+        let mut matched = domain(now);
+        matched.push("ref privileged_domain-admins 4 0".to_owned());
+        matched.push("obs privileged_domain-admins 4".to_owned());
+        matched.push(format!("ref gpo_0001 {hash} 0"));
+        matched.push(format!("obs gpo_0001 {hash}"));
+        let report = check(&matched, now).expect("valid");
+        assert!(report.is_pass(), "{:?}", report.results);
+
+        let mut drifted = domain(now);
+        drifted.push("ref privileged_domain-admins 4 0".to_owned());
+        drifted.push("obs privileged_domain-admins 7".to_owned());
+        let report = check(&drifted, now).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.reason == "mismatch"),
+            "{:?}",
+            report.results
+        );
+    }
+
+    #[test]
+    fn duplicate_domain_joined_is_rejected() {
+        let now = 10_000;
+        let mut lines = domain(now);
+        lines.push("domain_joined no".to_owned());
+        assert!(check(&lines, now).is_err());
+    }
+
+    #[test]
+    fn expired_exception_beats_unsupported_platforms() {
+        let mut lines = vec![
+            "ref rule_a value 100".to_owned(),
+            "obs rule_a value".to_owned(),
+            "os other".to_owned(),
+        ];
+        let report = check(&lines, 100).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        lines[2] = "os windows-server-2022".to_owned();
+        lines.push("domain_joined no".to_owned());
+        let report = check(&lines, 100).expect("valid");
+        assert_eq!(report.status, Status::Fail);
     }
 }

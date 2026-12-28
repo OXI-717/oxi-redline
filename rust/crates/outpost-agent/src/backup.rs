@@ -135,6 +135,8 @@ pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
 }
 
 /// `pgbackrest verify` is read-only: it checks repositories and backups.
+/// `--output=text --verbose` makes verify print its per-section status, which
+/// is required to tell a verified repository from a silent one.
 pub fn pgbackrest_args(stanza: &str) -> Result<Vec<String>> {
     if !is_name(stanza, 64) {
         return Err(());
@@ -143,6 +145,8 @@ pub fn pgbackrest_args(stanza: &str) -> Result<Vec<String>> {
         "--stanza".to_owned(),
         stanza.to_owned(),
         "verify".to_owned(),
+        "--output=text".to_owned(),
+        "--verbose".to_owned(),
     ])
 }
 
@@ -216,12 +220,55 @@ fn text_has_failure(text: &str) -> bool {
     lower.contains("error") || lower.contains("failed") || lower.contains("failure")
 }
 
+/// Parses `pgbackrest verify --output=text --verbose` output: a top-level
+/// `status:` line plus per-section error counts. A pass requires
+/// `status: ok` and zero `missing`/invalid counts; anything else — including
+/// output without a status — is not a pass.
 fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
     if !success || text_has_failure(stdout) {
         return (Status::Fail, "verify_failed");
     }
-    if stdout.trim().is_empty() {
-        return (Status::NoData, "empty_output");
+    let mut top_status: Option<&str> = None;
+    let mut adverse = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "status: ok" {
+            top_status = Some("ok");
+        } else if trimmed == "status: error" {
+            top_status = Some("error");
+            adverse = true;
+        } else if let Some(rest) = line.split("status:").nth(1) {
+            // Per-backup sections: `status: valid`, `status: in-progress`,
+            // `status: invalid`, `status: manifest missing`, ...
+            let value = rest
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(value.as_str(), "valid" | "in-progress") {
+                adverse = true;
+            }
+        } else if trimmed.starts_with("missing:") {
+            for segment in trimmed.split(", ") {
+                let Some((name, value)) = segment.split_once(':') else {
+                    continue;
+                };
+                if matches!(
+                    name.trim(),
+                    "missing" | "checksum invalid" | "size invalid" | "other"
+                ) && value.trim().parse::<u64>() != Ok(0)
+                {
+                    adverse = true;
+                }
+            }
+        }
+    }
+    let Some(status) = top_status else {
+        return (Status::NoData, "unparsed_output");
+    };
+    if status != "ok" || adverse {
+        return (Status::Fail, "verify_failed");
     }
     (Status::Pass, "verified")
 }
@@ -259,7 +306,7 @@ fn parse_dbatools(stdout: &str, success: bool) -> (Status, &'static str) {
     if !success {
         return (Status::Fail, "collection_failed");
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
+    let Ok(value) = redline_core::json::parse(stdout) else {
         return (Status::NoData, "unparsed_output");
     };
     let Some(items) = value.as_array() else {
@@ -386,7 +433,16 @@ mod tests {
         assert!(restic_args("/var/lib/restic", "0/4").is_err());
         assert!(restic_args("relative", "1/4").is_err());
         let pgbackrest = pgbackrest_args("synthetic").expect("pgbackrest");
-        assert_eq!(pgbackrest, vec!["--stanza", "synthetic", "verify"]);
+        assert_eq!(
+            pgbackrest,
+            vec![
+                "--stanza",
+                "synthetic",
+                "verify",
+                "--output=text",
+                "--verbose"
+            ]
+        );
         assert!(pgbackrest_args("bad stanza").is_err());
         assert_eq!(wal_g_args(), vec!["backup-list"]);
         let dbatools = dbatools_args(
@@ -401,8 +457,8 @@ mod tests {
     }
     #[test]
     fn adapter_parsers_do_not_echo_tool_output() {
-        let report = adapter_report("pgbackrest", "P00 INFO: verify backup: ok\n", true, 10)
-            .expect("report");
+        let verified = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
+        let report = adapter_report("pgbackrest", verified, true, 10).expect("report");
         assert!(report.is_pass());
         let report =
             adapter_report("pgbackrest", "ERROR: secret-value\n", false, 10).expect("report");
@@ -422,5 +478,41 @@ mod tests {
         assert!(report.is_pass());
         let report = adapter_report("dbatools", "[]", true, 10).expect("report");
         assert_eq!(report.status, Status::Fail);
+    }
+    #[test]
+    fn pgbackrest_verify_reports_its_status() {
+        let args = pgbackrest_args("synthetic").expect("args");
+        assert!(args.contains(&"--output=text".to_owned()));
+        assert!(args.contains(&"--verbose".to_owned()));
+        let healthy = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
+        let report = adapter_report("pgbackrest", healthy, true, 10).expect("report");
+        assert!(report.is_pass());
+        // Output without a verify status is not a clean verdict.
+        let warnings = adapter_report(
+            "pgbackrest",
+            "WARN: missing 'archive/synthetic/000000010000000000000001'\n",
+            true,
+            10,
+        )
+        .expect("report");
+        assert_eq!(warnings.status, Status::NoData);
+        let missing = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 2, checksum invalid: 0, size invalid: 0, other: 0\n";
+        let report = adapter_report("pgbackrest", missing, true, 10).expect("report");
+        assert_eq!(report.status, Status::Fail);
+        let errored = adapter_report("pgbackrest", "stanza: synthetic\nstatus: error\n", true, 10)
+            .expect("report");
+        assert_eq!(errored.status, Status::Fail);
+        let invalid_backup = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: invalid, total files checked: 10, total valid files: 8\n    missing: 0, checksum invalid: 2, size invalid: 0, other: 0\n";
+        let report = adapter_report("pgbackrest", invalid_backup, true, 10).expect("report");
+        assert_eq!(report.status, Status::Fail);
+        let silent = adapter_report("pgbackrest", "", true, 10).expect("report");
+        assert_eq!(silent.status, Status::NoData);
+    }
+    #[test]
+    fn duplicate_dbatools_keys_are_refused() {
+        let duplicated =
+            r#"[{"Database":"app","BackupFinishDate":"2026-01-01T00:00:00Z","Database":"old"}]"#;
+        let report = adapter_report("dbatools", duplicated, true, 10).expect("report");
+        assert_eq!(report.status, Status::NoData);
     }
 }

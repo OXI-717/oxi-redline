@@ -2,6 +2,9 @@
 //!
 //! The input is normalized evidence collected by a read-only helper. Rules
 //! are never executed here and rule text is never echoed in the report.
+//! A drop only counts as a default deny when it is unconditional and no
+//! earlier unconditional accept or return shadows it; comments are never
+//! verdicts. A `fail` result is never hidden behind a `not_supported` exit.
 
 use crate::baseline::Snapshot;
 use crate::report::{ModuleReport, RuleResult, Status};
@@ -13,16 +16,174 @@ enum Backend {
     Nftables,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Accept,
+    Drop,
+    Return,
+    Other,
+}
+
 struct RuleLine {
     family: Family,
     backend: Backend,
-    drop: bool,
+    verdict: Option<Verdict>,
+    /// The rule matches less than all traffic: only interface matches are
+    /// narrow enough to still count as a default deny.
+    narrowed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     V4,
     V6,
+}
+
+fn verdict_of(target: &str) -> Verdict {
+    match target {
+        "ACCEPT" => Verdict::Accept,
+        "DROP" | "REJECT" => Verdict::Drop,
+        "RETURN" => Verdict::Return,
+        _ => Verdict::Other,
+    }
+}
+
+/// Walks the iptables match options after `DOCKER-USER`.
+fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> {
+    let mut verdict = None;
+    let mut narrowed = false;
+    let mut comment_module = false;
+    let mut at = 0;
+    while at < tokens.len() {
+        let token = tokens[at];
+        if !token.starts_with('-') {
+            return Err(());
+        }
+        match token {
+            "-j" | "-g" => {
+                let target = tokens.get(at + 1).ok_or(())?;
+                if verdict.is_some() {
+                    return Err(());
+                }
+                verdict = Some(verdict_of(target));
+                at += 2;
+            }
+            "-i" | "-o" | "--in-interface" | "--out-interface" => {
+                tokens.get(at + 1).ok_or(())?;
+                at += 2;
+            }
+            "-s" | "-d" | "-p" | "--source" | "--destination" | "--protocol" => {
+                tokens.get(at + 1).ok_or(())?;
+                narrowed = true;
+                at += 2;
+            }
+            "-f" | "--fragment" => {
+                narrowed = true;
+                at += 1;
+            }
+            "-m" | "--match" => {
+                let module = tokens.get(at + 1).ok_or(())?;
+                comment_module = module.eq_ignore_ascii_case("comment");
+                at += 2;
+            }
+            "--comment" if comment_module => {
+                tokens.get(at + 1).ok_or(())?;
+                at += 2;
+                // A quoted comment may have been split by whitespace.
+                while at < tokens.len() && !tokens[at].starts_with('-') {
+                    at += 1;
+                }
+            }
+            other if other.starts_with("--") => {
+                tokens.get(at + 1).ok_or(())?;
+                narrowed = true;
+                at += 2;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok((verdict, narrowed))
+}
+
+/// Walks the nft statements after `DOCKER-USER`. Verdict words are statements,
+/// comment strings are never verdicts, and any match except the interface
+/// narrows the rule.
+fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> {
+    fn quoted(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
+        tokens.get(*at).ok_or(())?;
+        if tokens[*at].starts_with('"') && !tokens[*at].ends_with('"') {
+            *at += 1;
+            while *at < tokens.len() && !tokens[*at].ends_with('"') {
+                *at += 1;
+            }
+            if *at == tokens.len() {
+                return Err(());
+            }
+        }
+        *at += 1;
+        Ok(())
+    }
+    fn value(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
+        tokens.get(*at).ok_or(())?;
+        if tokens[*at].starts_with('"') {
+            quoted(tokens, at)
+        } else {
+            *at += 1;
+            Ok(())
+        }
+    }
+    let mut verdict = None;
+    let mut narrowed = false;
+    let mut at = 0;
+    while at < tokens.len() {
+        match tokens[at].to_ascii_lowercase().as_str() {
+            "accept" => {
+                verdict = Some(Verdict::Accept);
+                at += 1;
+            }
+            "drop" | "reject" => {
+                verdict = Some(Verdict::Drop);
+                at += 1;
+            }
+            "return" => {
+                verdict = Some(Verdict::Return);
+                at += 1;
+            }
+            "counter" => {
+                at += 1;
+                while at + 1 < tokens.len() && matches!(tokens[at], "packets" | "bytes") {
+                    at += 2;
+                }
+            }
+            "comment" => {
+                at += 1;
+                quoted(tokens, &mut at)?;
+            }
+            "iifname" | "oifname" | "iif" | "oif" => {
+                at += 1;
+                value(tokens, &mut at)?;
+            }
+            // Match expressions: a keyword, a match name and one value.
+            "ct" | "ip" | "ip6" | "tcp" | "udp" | "icmp" | "icmpv6" | "ether" | "meta" | "arp"
+            | "limit" => {
+                at += 2;
+                value(tokens, &mut at)?;
+                narrowed = true;
+            }
+            // Logging does not narrow, and its arguments are optional.
+            "log" => {
+                at += 1;
+                while at < tokens.len()
+                    && matches!(tokens[at].to_ascii_lowercase().as_str(), "prefix" | "level")
+                {
+                    at += 1;
+                    value(tokens, &mut at)?;
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok((verdict, narrowed))
 }
 
 fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
@@ -42,9 +203,7 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
             if !matches!(rest.first().copied(), Some("-A" | "-I")) || chain != Some("DOCKER-USER") {
                 return Err(());
             }
-            let drop = rest
-                .windows(2)
-                .any(|pair| pair[0] == "-j" && matches!(pair[1], "DROP" | "REJECT"));
+            let (verdict, narrowed) = parse_iptables_matches(&rest[2..])?;
             Ok(RuleLine {
                 family: if *kind == "v4" {
                     Family::V4
@@ -52,12 +211,13 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
                     Family::V6
                 },
                 backend: Backend::Iptables,
-                drop,
+                verdict,
+                narrowed,
             })
         }
         "nft4" | "nft6" => {
             let expected_family = if *kind == "nft4" { "ip" } else { "ip6" };
-            let [add, rule, family, filter, chain, rest @ ..] = rest else {
+            let [add, rule, family, filter, chain, statements @ ..] = rest else {
                 return Err(());
             };
             if *add != "add"
@@ -68,9 +228,7 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
             {
                 return Err(());
             }
-            let drop = rest
-                .iter()
-                .any(|token| matches!(token.to_ascii_lowercase().as_str(), "drop" | "reject"));
+            let (verdict, narrowed) = parse_nft_statements(statements)?;
             Ok(RuleLine {
                 family: if *kind == "nft4" {
                     Family::V4
@@ -78,7 +236,8 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
                     Family::V6
                 },
                 backend: Backend::Nftables,
-                drop,
+                verdict,
+                narrowed,
             })
         }
         _ => Err(()),
@@ -109,16 +268,25 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
                 runtime = Some((*value).to_owned());
             }
             ["cap_net_admin", value] => match *value {
-                "present" => cap_present = Some(true),
-                "missing" => cap_present = Some(false),
+                "present" | "missing" => {
+                    if cap_present.is_some() {
+                        return Err(());
+                    }
+                    cap_present = Some(*value == "present");
+                }
                 _ => return Err(()),
             },
-            ["backend", value] => match *value {
-                "auto" => explicit_backend = Some(None),
-                "iptables" => explicit_backend = Some(Some(Backend::Iptables)),
-                "nftables" => explicit_backend = Some(Some(Backend::Nftables)),
-                _ => return Err(()),
-            },
+            ["backend", value] => {
+                if explicit_backend.is_some() {
+                    return Err(());
+                }
+                match *value {
+                    "auto" => explicit_backend = Some(None),
+                    "iptables" => explicit_backend = Some(Some(Backend::Iptables)),
+                    "nftables" => explicit_backend = Some(Some(Backend::Nftables)),
+                    _ => return Err(()),
+                }
+            }
             ["conntrack", "max", max, "count", count] => {
                 let max = number(max)?;
                 let count = number(count)?;
@@ -132,70 +300,41 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         }
     }
 
+    let snapshot_results = snapshot.evaluate(now);
+    let mut results = Vec::new();
     let Some(runtime) = runtime else {
-        return Ok(ModuleReport::short(
-            "docker-user",
-            now,
+        results.push(RuleResult::new(
+            "runtime",
             Status::NoData,
             "runtime_missing",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("docker-user", now, results));
     };
-    match runtime.as_str() {
-        "docker" => {}
-        "rootless-docker" => {
-            return Ok(ModuleReport::short(
-                "docker-user",
-                now,
-                Status::NotSupported,
-                "rootless_docker",
-            ));
-        }
-        "podman" => {
-            return Ok(ModuleReport::short(
-                "docker-user",
-                now,
-                Status::NotSupported,
-                "podman",
-            ));
-        }
-        "containerd" => {
-            return Ok(ModuleReport::short(
-                "docker-user",
-                now,
-                Status::NotSupported,
-                "containerd",
-            ));
-        }
-        "k8s-cni" => {
-            return Ok(ModuleReport::short(
-                "docker-user",
-                now,
-                Status::NotSupported,
-                "k8s_cni",
-            ));
-        }
-        _ => {
-            return Ok(ModuleReport::short(
-                "docker-user",
-                now,
-                Status::NotSupported,
-                "unsupported_runtime",
-            ));
-        }
+    let unsupported = match runtime.as_str() {
+        "docker" => None,
+        "rootless-docker" => Some("rootless_docker"),
+        "podman" => Some("podman"),
+        "containerd" => Some("containerd"),
+        "k8s-cni" => Some("k8s_cni"),
+        _ => Some("unsupported_runtime"),
+    };
+    if let Some(reason) = unsupported {
+        results.push(RuleResult::new("runtime", Status::NotSupported, reason));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("docker-user", now, results));
     }
     if cap_present != Some(true) {
-        return Ok(ModuleReport::from_results(
-            "docker-user",
-            now,
-            vec![RuleResult::new(
-                "cap_net_admin",
-                Status::NoData,
-                "capability_net_admin_missing",
-            )],
+        results.push(RuleResult::new(
+            "cap_net_admin",
+            Status::NoData,
+            "capability_net_admin_missing",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("docker-user", now, results));
     }
 
-    let mut results = vec![RuleResult::new("cap_net_admin", Status::Pass, "present")];
+    results.push(RuleResult::new("cap_net_admin", Status::Pass, "present"));
     let seen_iptables = rules.iter().any(|rule| rule.backend == Backend::Iptables);
     let seen_nft = rules.iter().any(|rule| rule.backend == Backend::Nftables);
     let detected = match (seen_iptables, seen_nft) {
@@ -226,7 +365,23 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             out.push(RuleResult::new(drop_name, Status::Fail, "default_allow"));
         } else {
             out.push(RuleResult::new(rule_name, Status::Pass, "chain_present"));
-            if family_rules.iter().any(|rule| rule.drop) {
+            // Rules apply in order: once an unconditional accept or return
+            // matched, no later rule is reached by any packet.
+            let mut shadowed = false;
+            let mut default_drop = false;
+            for rule in family_rules {
+                if shadowed {
+                    break;
+                }
+                match rule.verdict {
+                    Some(Verdict::Accept) | Some(Verdict::Return) if !rule.narrowed => {
+                        shadowed = true;
+                    }
+                    Some(Verdict::Drop) if !rule.narrowed => default_drop = true,
+                    _ => {}
+                }
+            }
+            if default_drop {
                 out.push(RuleResult::new(
                     drop_name,
                     Status::Pass,
@@ -249,7 +404,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         "docker_user_v6_drop",
     ));
     match conntrack {
-        Some((max, count)) if count > max => {
+        Some((max, count)) if count >= max => {
             results.push(RuleResult::new("conntrack", Status::Fail, "table_full"));
         }
         Some(_) => results.push(RuleResult::new("conntrack", Status::Pass, "within_limit")),
@@ -259,7 +414,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             "conntrack_missing",
         )),
     }
-    results.extend(snapshot.evaluate(now));
+    results.extend(snapshot_results);
     Ok(ModuleReport::from_results("docker-user", now, results))
 }
 
@@ -278,6 +433,16 @@ mod tests {
             "conntrack max 65536 count 128".to_owned(),
         ];
         all.extend(extra.iter().map(|line| (*line).to_owned()));
+        all
+    }
+
+    fn input(rules: &[&str]) -> Vec<String> {
+        let mut all = vec![
+            "runtime docker".to_owned(),
+            "cap_net_admin present".to_owned(),
+        ];
+        all.extend(rules.iter().map(|line| (*line).to_owned()));
+        all.push("conntrack max 65536 count 128".to_owned());
         all
     }
 
@@ -316,7 +481,8 @@ mod tests {
         ];
         let report = check(&nft, 100).expect("valid");
         assert!(report.is_pass());
-        let mut wrong = nft;
+        let mut wrong = nft.clone();
+        wrong.retain(|line| !line.starts_with("backend "));
         wrong.push("backend iptables".to_owned());
         let report = check(&wrong, 100).expect("valid");
         assert!(
@@ -361,6 +527,122 @@ mod tests {
             assert_eq!(report.status, Status::NoData);
             assert_eq!(report.reason, "capability_net_admin_missing");
         }
+    }
+
+    #[test]
+    fn narrow_or_shadowed_drop_is_not_a_default_deny() {
+        // A DROP narrowed to one address denies that address only.
+        let narrow = input(&[
+            "v4 -A DOCKER-USER -s 198.51.100.7/32 -j DROP",
+            "v6 -A DOCKER-USER -s 2001:db8::7/128 -j DROP",
+        ]);
+        let report = check(&narrow, 100).expect("valid");
+        for rule in ["docker_user_v4_drop", "docker_user_v6_drop"] {
+            assert!(
+                report
+                    .results
+                    .iter()
+                    .any(|entry| entry.rule == rule && entry.reason == "default_allow"),
+                "{rule}: {:?}",
+                report.results
+            );
+        }
+        // An unconditional ACCEPT before the DROP means the DROP never runs.
+        let shadowed = input(&[
+            "v4 -A DOCKER-USER -j ACCEPT",
+            "v4 -A DOCKER-USER -j DROP",
+            "v6 -A DOCKER-USER -j ACCEPT",
+            "v6 -A DOCKER-USER -j DROP",
+        ]);
+        let report = check(&shadowed, 100).expect("valid");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "docker_user_v4_drop" && entry.reason == "default_allow"),
+            "{:?}",
+            report.results
+        );
+        // A comment is never a verdict.
+        let commented = input(&[
+            "nft4 add rule ip filter DOCKER-USER accept comment \"never drop this\"",
+            "nft6 add rule ip6 filter DOCKER-USER accept comment \"never drop this\"",
+        ]);
+        let report = check(&commented, 100).expect("valid");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "docker_user_v4_drop" && entry.reason == "default_allow"),
+            "{:?}",
+            report.results
+        );
+    }
+
+    #[test]
+    fn interface_narrowed_drops_still_count() {
+        let rules = input(&[
+            "v4 -A DOCKER-USER -i eth0 -j DROP",
+            "v6 -A DOCKER-USER -i eth0 -j DROP",
+        ]);
+        let report = check(&rules, 100).expect("valid");
+        assert!(report.is_pass(), "{:?}", report.results);
+        let nft = input(&[
+            "nft4 add rule ip filter DOCKER-USER iifname \"eth0\" drop",
+            "nft6 add rule ip6 filter DOCKER-USER iifname \"eth0\" drop",
+        ]);
+        let report = check(&nft, 100).expect("valid");
+        assert!(report.is_pass(), "{:?}", report.results);
+    }
+
+    #[test]
+    fn exactly_full_conntrack_table_fails() {
+        let full = vec![
+            "runtime docker".to_owned(),
+            "cap_net_admin present".to_owned(),
+            "v4 -A DOCKER-USER -j DROP".to_owned(),
+            "v6 -A DOCKER-USER -j DROP".to_owned(),
+            "conntrack max 100 count 100".to_owned(),
+        ];
+        let report = check(&full, 100).expect("valid");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "conntrack" && entry.reason == "table_full"),
+            "{:?}",
+            report.results
+        );
+    }
+
+    #[test]
+    fn duplicate_capability_or_backend_lines_are_rejected() {
+        let mut cap = input(&[]);
+        cap.push("cap_net_admin missing".to_owned());
+        assert!(check(&cap, 100).is_err(), "duplicate cap_net_admin");
+        let mut backend = input(&[]);
+        backend.push("backend auto".to_owned());
+        backend.push("backend iptables".to_owned());
+        assert!(check(&backend, 100).is_err(), "duplicate backend");
+    }
+
+    #[test]
+    fn expired_exception_beats_not_supported() {
+        let lines = vec![
+            "ref rule_a value 100".to_owned(),
+            "obs rule_a value".to_owned(),
+            "runtime podman".to_owned(),
+        ];
+        let report = check(&lines, 100).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.reason == "exception_expired"),
+            "{:?}",
+            report.results
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! A database older than seven days makes the whole CVE module `no_data`,
 //! regardless of findings. Windows, Astra, RED OS and ALT are not supported.
 //! The read-only wrapper never uses `docker.sock` or the `trivy plugin` path.
+//! A `fail` result is never hidden behind a `no_data` or `not_supported` exit.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +21,7 @@ pub fn version_supported(version: &str) -> Result<bool, ()> {
 }
 
 /// Argument list of a read-only filesystem scan. Never a shell, never a
-/// plugin, never a Docker socket.
+/// plugin, never a Docker socket, never a telemetry or update attempt.
 pub fn scan_args(target: &str, cache_dir: Option<&str>) -> Result<Vec<String>, ()> {
     if !valid_absolute_path(target)
         || target.starts_with('-')
@@ -34,6 +35,9 @@ pub fn scan_args(target: &str, cache_dir: Option<&str>) -> Result<Vec<String>, (
         "vuln".to_owned(),
         "--skip-db-update".to_owned(),
         "--offline-scan".to_owned(),
+        "--disable-telemetry".to_owned(),
+        "--skip-version-check".to_owned(),
+        "--skip-java-db-update".to_owned(),
         "--format".to_owned(),
         "json".to_owned(),
         "--no-progress".to_owned(),
@@ -56,57 +60,114 @@ pub fn scan_args(target: &str, cache_dir: Option<&str>) -> Result<Vec<String>, (
     Ok(args)
 }
 
-/// Counts vulnerabilities by severity in a Trivy JSON report.
-pub fn parse_report(json: &str) -> Result<BTreeMap<&'static str, u64>, ()> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| ())?;
+/// Counts vulnerabilities by severity in a Trivy JSON report and records
+/// whether the report proves that OS packages were scanned.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ScanCounts {
+    pub counts: BTreeMap<&'static str, u64>,
+    pub os_packages_scanned: bool,
+}
+
+pub fn parse_report(json: &str) -> Result<ScanCounts, ()> {
+    let value = redline_core::json::parse(json).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
-    let results = object
-        .get("Results")
-        .and_then(serde_json::Value::as_array)
-        .ok_or(())?;
-    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for result in results {
-        let result = result.as_object().ok_or(())?;
-        let Some(vulnerabilities) = result.get("Vulnerabilities") else {
-            continue;
-        };
-        if vulnerabilities.is_null() {
-            continue;
-        }
-        let vulnerabilities = vulnerabilities.as_array().ok_or(())?;
-        for vulnerability in vulnerabilities {
-            let vulnerability = vulnerability.as_object().ok_or(())?;
-            let severity = vulnerability
-                .get("Severity")
+    // Without results the document must still look like a Trivy report.
+    if !object.contains_key("Results") && !object.contains_key("SchemaVersion") {
+        return Err(());
+    }
+    let mut report = ScanCounts::default();
+    if let Some(metadata) = object
+        .get("Metadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        report.os_packages_scanned = metadata
+            .get("OS")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|os| os.get("Family"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|family| !family.is_empty());
+    }
+    if let Some(results) = object.get("Results") {
+        let results = results.as_array().ok_or(())?;
+        for result in results {
+            let result = result.as_object().ok_or(())?;
+            report.os_packages_scanned |= result
+                .get("Class")
                 .and_then(serde_json::Value::as_str)
-                .ok_or(())?
-                .to_ascii_lowercase();
-            let label = SEVERITIES
-                .iter()
-                .find(|known| **known == severity)
-                .copied()
-                .unwrap_or("unknown");
-            *counts.entry(label).or_insert(0) += 1;
+                .is_some_and(|class| class == "os-pkgs");
+            let Some(vulnerabilities) = result.get("Vulnerabilities") else {
+                continue;
+            };
+            if vulnerabilities.is_null() {
+                continue;
+            }
+            let vulnerabilities = vulnerabilities.as_array().ok_or(())?;
+            for vulnerability in vulnerabilities {
+                let vulnerability = vulnerability.as_object().ok_or(())?;
+                let severity = vulnerability
+                    .get("Severity")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(())?
+                    .to_ascii_lowercase();
+                let label = SEVERITIES
+                    .iter()
+                    .find(|known| **known == severity)
+                    .copied()
+                    .unwrap_or("unknown");
+                *report.counts.entry(label).or_insert(0) += 1;
+            }
         }
     }
-    Ok(counts)
+    Ok(report)
 }
 
 pub fn report_evidence(json: &str) -> Result<Vec<String>, ()> {
-    let counts = parse_report(json)?;
+    let report = parse_report(json)?;
     let mut lines = Vec::new();
-    for severity in SEVERITIES {
-        if let Some(count) = counts.get(severity) {
-            lines.push(format!("finding {severity} {count}"));
+    if report.os_packages_scanned {
+        // A proven scan turns zero findings into a clean result.
+        for severity in SEVERITIES {
+            lines.push(format!(
+                "finding {severity} {}",
+                report.counts.get(severity).copied().unwrap_or(0)
+            ));
+        }
+    } else {
+        // Without that proof only real findings are reported, so a clean
+        // report stays `no_data` instead of passing on nothing.
+        for severity in SEVERITIES {
+            if report.counts.get(severity).is_some_and(|count| *count > 0) {
+                lines.push(format!("finding {severity} {}", report.counts[severity]));
+            }
         }
     }
     Ok(lines)
+}
+
+/// Extracts the Trivy version from `trivy --version` output.
+pub fn parse_version_output(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some((major, minor, patch)) = line
+            .trim()
+            .strip_prefix("Version:")
+            .and_then(|rest| semver(rest.trim()).ok())
+        {
+            return Some(format!("{major}.{minor}.{patch}"));
+        }
+    }
+    for token in text.split_ascii_whitespace() {
+        if let Ok((major, minor, patch)) = semver(token) {
+            return Some(format!("{major}.{minor}.{patch}"));
+        }
+    }
+    None
 }
 
 pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     let mut snapshot = Snapshot::new();
     let mut os: Option<String> = None;
     let mut tool: Option<(String, String)> = None;
+    let mut tool_observed: Option<(String, String)> = None;
     let mut db_updated: Option<u64> = None;
     let mut bundle_signature: Option<String> = None;
     let mut bundle_files: BTreeMap<String, String> = BTreeMap::new();
@@ -131,8 +192,15 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
                 if tool.is_some() || !is_sha256(digest) {
                     return Err(());
                 }
-                let _ = semver(version)?;
-                tool = Some(((*version).to_owned(), (*digest).to_owned()));
+                let (major, minor, patch) = semver(version)?;
+                tool = Some((format!("{major}.{minor}.{patch}"), (*digest).to_owned()));
+            }
+            ["tool_observed", version, digest] => {
+                if tool_observed.is_some() || !is_sha256(digest) {
+                    return Err(());
+                }
+                let (major, minor, patch) = semver(version)?;
+                tool_observed = Some((format!("{major}.{minor}.{patch}"), (*digest).to_owned()));
             }
             ["db_updated", updated] => {
                 let updated = number(updated)?;
@@ -163,43 +231,69 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         }
     }
 
+    let snapshot_results = snapshot.evaluate(now);
+    let mut results = Vec::new();
     let Some(os) = os.as_deref() else {
-        return Ok(ModuleReport::short(
-            "vulnerabilities",
-            now,
-            Status::NoData,
-            "os_missing",
-        ));
+        results.push(RuleResult::new("os", Status::NoData, "os_missing"));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     };
     if os != "linux" {
-        return Ok(ModuleReport::short(
-            "vulnerabilities",
-            now,
+        results.push(RuleResult::new(
+            "os",
             Status::NotSupported,
             "unsupported_os",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     }
-    let Some((version, _digest)) = tool.as_ref() else {
-        return Ok(ModuleReport::short(
-            "vulnerabilities",
-            now,
-            Status::NoData,
-            "tool_missing",
-        ));
+    results.push(RuleResult::new(
+        "os_supported",
+        Status::Pass,
+        "linux_supported",
+    ));
+    let Some((declared_version, declared_digest)) = tool.as_ref() else {
+        results.push(RuleResult::new("tool", Status::NoData, "tool_missing"));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     };
-    if !version_supported(version)? {
-        return Ok(ModuleReport::short(
-            "vulnerabilities",
-            now,
+    match tool_observed.as_ref() {
+        Some((version, digest)) if version == declared_version && digest == declared_digest => {
+            results.push(RuleResult::new("tool_pinned", Status::Pass, "pinned"));
+        }
+        Some((version, _)) if version != declared_version => {
+            results.push(RuleResult::new(
+                "tool_pinned",
+                Status::Fail,
+                "tool_version_mismatch",
+            ));
+        }
+        Some(_) => results.push(RuleResult::new(
+            "tool_pinned",
+            Status::Fail,
+            "tool_mismatch",
+        )),
+        None => results.push(RuleResult::new(
+            "tool_pinned",
+            Status::NoData,
+            "tool_unverified",
+        )),
+    }
+    // The version of the binary that really ran, when it was observed.
+    let effective_version = tool_observed
+        .as_ref()
+        .map(|(version, _)| version.as_str())
+        .unwrap_or(declared_version);
+    if !version_supported(effective_version)? {
+        results.push(RuleResult::new(
+            "tool",
             Status::NotSupported,
             "tool_version_unsupported",
         ));
+        results.extend(snapshot_results);
+        return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     }
 
-    let mut results = vec![
-        RuleResult::new("os_supported", Status::Pass, "linux_supported"),
-        RuleResult::new("tool_pinned", Status::Pass, "pinned"),
-    ];
     let stale = match db_updated {
         None => {
             results.push(RuleResult::new(
@@ -247,21 +341,14 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     }
 
     if stale {
+        // Findings from a stale database are no data, but a `fail` in the
+        // results above still decides the module verdict.
         results.push(RuleResult::new(
             "findings",
             Status::NoData,
             "database_stale",
         ));
-        return Ok(ModuleReport::forced(
-            "vulnerabilities",
-            now,
-            Status::NoData,
-            "database_stale",
-            results,
-        ));
-    }
-
-    if findings.is_empty() {
+    } else if findings.is_empty() {
         results.push(RuleResult::new(
             "findings",
             Status::NoData,
@@ -282,7 +369,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             "no_critical_high",
         ));
     }
-    results.extend(snapshot.evaluate(now));
+    results.extend(snapshot_results);
     Ok(ModuleReport::from_results("vulnerabilities", now, results))
 }
 
@@ -295,6 +382,7 @@ mod tests {
         vec![
             "os linux".to_owned(),
             format!("tool trivy 0.72.0 {hash}"),
+            format!("tool_observed 0.72.0 {hash}"),
             format!("db_updated {}", now - DAY),
             "bundle_signature valid".to_owned(),
             format!("bundle_file trivy.db {hash}"),
@@ -314,7 +402,7 @@ mod tests {
     fn stale_database_is_always_no_data() {
         let now = 1_000_000;
         let mut lines = healthy(now);
-        lines[2] = format!("db_updated {}", now - 7 * DAY - 1);
+        lines[3] = format!("db_updated {}", now - 7 * DAY - 1);
         if let Some(line) = lines
             .iter_mut()
             .find(|line| line.starts_with("finding critical "))
@@ -332,7 +420,7 @@ mod tests {
         );
         let boundary = healthy(now);
         let mut exact = boundary;
-        exact[2] = format!("db_updated {}", now - 7 * DAY);
+        exact[3] = format!("db_updated {}", now - 7 * DAY);
         assert!(check(&exact, now).expect("valid").is_pass());
     }
 
@@ -352,12 +440,13 @@ mod tests {
         let now = 1_000_000;
         let mut old = healthy(now);
         old[1] = format!("tool trivy 0.71.9 {}", "a".repeat(64));
+        old[2] = format!("tool_observed 0.71.9 {}", "a".repeat(64));
         let report = check(&old, now).expect("valid");
         assert_eq!(report.status, Status::NotSupported);
         assert_eq!(report.reason, "tool_version_unsupported");
 
         let mut unsigned = healthy(now);
-        unsigned[3] = "bundle_signature missing".to_owned();
+        unsigned[4] = "bundle_signature missing".to_owned();
         let report = check(&unsigned, now).expect("valid");
         assert!(
             report
@@ -367,7 +456,7 @@ mod tests {
         );
 
         let mut tampered = healthy(now);
-        tampered[3] = "bundle_signature invalid".to_owned();
+        tampered[4] = "bundle_signature invalid".to_owned();
         let report = check(&tampered, now).expect("valid");
         assert_eq!(report.status, Status::Fail);
         assert!(
@@ -392,11 +481,113 @@ mod tests {
     #[test]
     fn report_parser_counts_severities() {
         let json = r#"{"Results":[{"Vulnerabilities":[{"Severity":"CRITICAL"},{"Severity":"HIGH"},{"Severity":"HIGH"}]},{"Vulnerabilities":null}]}"#;
-        let counts = parse_report(json).expect("report");
-        assert_eq!(counts.get("critical"), Some(&1));
-        assert_eq!(counts.get("high"), Some(&2));
+        let report = parse_report(json).expect("report");
+        assert_eq!(report.counts.get("critical"), Some(&1));
+        assert_eq!(report.counts.get("high"), Some(&2));
+        assert!(!report.os_packages_scanned);
         assert!(parse_report("{}").is_err());
         assert!(parse_report("not json").is_err());
+    }
+
+    #[test]
+    fn duplicate_report_keys_are_refused() {
+        let duplicated = r#"{"Results":[{"Vulnerabilities":[{"Severity":"CRITICAL"}]}],"Results":[{"Vulnerabilities":[{"Severity":"LOW"}]}]}"#;
+        assert!(parse_report(duplicated).is_err());
+    }
+
+    #[test]
+    fn clean_reports_and_scan_proof() {
+        let proven = r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.10.0"}},"Results":[{"Vulnerabilities":[]}]}"#;
+        let lines = report_evidence(proven).expect("report");
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(lines.iter().any(|line| line == "finding critical 0"));
+        // Without proof that OS packages were scanned a clean report is no data.
+        let unproven = r#"{"Results":[{"Vulnerabilities":[]}]}"#;
+        assert!(report_evidence(unproven).expect("report").is_empty());
+        let omitted = r#"{"SchemaVersion":2}"#;
+        assert!(report_evidence(omitted).expect("report").is_empty());
+    }
+
+    #[test]
+    fn tool_pin_is_verified_not_declared() {
+        let now = 1_000_000;
+        let hash = "a".repeat(64);
+        let verified = healthy(now);
+        let report = check(&verified, now).expect("valid");
+        assert!(report.is_pass(), "{:?}", report.results);
+        let mut unverified = healthy(now);
+        unverified.remove(2);
+        let report = check(&unverified, now).expect("valid");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "tool_pinned"
+                    && entry.status == Status::NoData
+                    && entry.reason == "tool_unverified"),
+            "{:?}",
+            report.results
+        );
+        let mut wrong_digest = healthy(now);
+        wrong_digest[2] = format!("tool_observed 0.72.0 {}", "b".repeat(64));
+        let report = check(&wrong_digest, now).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "tool_pinned" && entry.reason == "tool_mismatch"),
+            "{:?}",
+            report.results
+        );
+        let mut wrong_version = healthy(now);
+        wrong_version[2] = format!("tool_observed 0.70.0 {hash}");
+        let report = check(&wrong_version, now).expect("valid");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.rule == "tool_pinned" && entry.reason == "tool_version_mismatch"),
+            "{:?}",
+            report.results
+        );
+    }
+
+    #[test]
+    fn failures_are_never_hidden_by_no_data_exits() {
+        let now = 1_000_000;
+        // A stale database never hides an expired exception.
+        let mut stale = healthy(now);
+        stale[3] = format!("db_updated {}", now - 8 * DAY);
+        stale.push("ref rule_a value 100".to_owned());
+        stale.push("obs rule_a value".to_owned());
+        let report = check(&stale, now).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|entry| entry.reason == "exception_expired"),
+            "{:?}",
+            report.results
+        );
+        // A stale database never hides an invalid bundle signature.
+        let mut tampered = healthy(now);
+        tampered[3] = format!("db_updated {}", now - 8 * DAY);
+        tampered[4] = "bundle_signature invalid".to_owned();
+        let report = check(&tampered, now).expect("valid");
+        assert_eq!(report.status, Status::Fail);
+        assert_eq!(report.reason, "bundle_signature_invalid");
+    }
+
+    #[test]
+    fn tool_versions_are_extracted_from_version_output() {
+        assert_eq!(
+            parse_version_output("Version: 0.72.0\nVulnerability DB:\n  Version: 2\n"),
+            Some("0.72.0".to_owned())
+        );
+        assert_eq!(parse_version_output("0.58.1\n"), Some("0.58.1".to_owned()));
+        assert_eq!(parse_version_output("no version here\n"), None);
     }
 
     #[test]
@@ -405,6 +596,9 @@ mod tests {
         assert_eq!(args[0], "rootfs");
         assert!(args.contains(&"--skip-db-update".to_owned()));
         assert!(args.contains(&"--offline-scan".to_owned()));
+        assert!(args.contains(&"--disable-telemetry".to_owned()));
+        assert!(args.contains(&"--skip-version-check".to_owned()));
+        assert!(args.contains(&"--skip-java-db-update".to_owned()));
         assert!(!args.iter().any(|arg| arg == "plugin"));
         assert!(!args.iter().any(|arg| arg.contains("docker.sock")));
         assert!(scan_args("relative", None).is_err());

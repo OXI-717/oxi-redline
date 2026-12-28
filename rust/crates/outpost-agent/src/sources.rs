@@ -135,7 +135,9 @@ pub fn parse_openscap_xml(xml: &str) -> Result<(u64, u64, u64), ()> {
                 checked += 1;
                 failed += 1;
             }
-            "notchecked" | "error" => not_checked += 1,
+            // `notselected` and `unknown` are normal OpenSCAP results: the
+            // rule was not evaluated on this platform or could not decide.
+            "notchecked" | "notselected" | "unknown" | "error" => not_checked += 1,
             "notapplicable" | "informational" | "fixed" => {}
             _ => return Err(()),
         }
@@ -143,7 +145,9 @@ pub fn parse_openscap_xml(xml: &str) -> Result<(u64, u64, u64), ()> {
     Ok((checked, failed, not_checked))
 }
 
-/// Counts HardeningKitty rows: `(checked, failed)`.
+/// Counts HardeningKitty rows: `(checked, failed)`. The verdict is the
+/// `TestResult` column, compared exactly; the `Result` column only holds the
+/// current value of the setting.
 pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
     let mut lines = csv.lines().filter(|line| !line.trim().is_empty());
     let header = lines.next().ok_or(())?;
@@ -154,7 +158,7 @@ pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
         .collect();
     let result_index = columns
         .iter()
-        .position(|column| column == "result")
+        .position(|column| column == "testresult")
         .ok_or(())?;
     let mut checked = 0u64;
     let mut failed = 0u64;
@@ -172,9 +176,9 @@ pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
         {
             continue;
         }
-        if value.contains("pass") || value == "ok" {
+        if value == "passed" {
             checked += 1;
-        } else if value.contains("fail") || value.contains("warn") || value.contains("error") {
+        } else if value == "failed" {
             checked += 1;
             failed += 1;
         } else {
@@ -184,22 +188,37 @@ pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
     Ok((checked, failed))
 }
 
-/// Parses Lynis output into `(warnings, hardening_index)`.
+/// Parses Lynis output into `(warnings, hardening_index)`. Both values are the
+/// first number on their line, so the real layout
+/// `Hardening index : 65 [#### ]` and `Warnings (2):` both parse.
 pub fn parse_lynis_output(text: &str) -> Result<(u64, u64), ()> {
+    fn first_number(line: &str) -> Option<u64> {
+        let mut digits = String::new();
+        let mut started = false;
+        for character in line.chars() {
+            if character.is_ascii_digit() {
+                started = true;
+                digits.push(character);
+            } else if started {
+                break;
+            }
+        }
+        digits.parse().ok()
+    }
     let mut warnings = None;
     let mut index = None;
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("hardening index")
-            && let Some(value) = lower.rsplit(':').next()
-            && let Ok(parsed) = number(value.trim())
+        if lower.contains("hardening index") {
+            if let Some(value) = first_number(line) {
+                index = Some(value);
+            }
+        } else if let Some(value) = lower
+            .contains("warnings")
+            .then(|| first_number(line))
+            .flatten()
         {
-            index = Some(parsed);
-        } else if lower.contains("warnings")
-            && let Some(value) = lower.rsplit(':').next()
-            && let Ok(parsed) = number(value.trim())
-        {
-            warnings = Some(parsed);
+            warnings = Some(value);
         }
     }
     match (warnings, index) {
@@ -215,7 +234,7 @@ fn parse_time(text: &str) -> Result<i64, ()> {
 }
 
 fn parse_wazuh_api(text: &str, now: u64) -> Result<Vec<RuleResult>, ()> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+    let value = redline_core::json::parse(text).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
     if let Some(error) = object.get("error").and_then(serde_json::Value::as_i64)
         && error != 0
@@ -226,12 +245,30 @@ fn parse_wazuh_api(text: &str, now: u64) -> Result<Vec<RuleResult>, ()> {
             "wazuh_api_error",
         )]);
     }
-    let items = object
+    let data = object
         .get("data")
         .and_then(serde_json::Value::as_object)
-        .and_then(|data| data.get("affected_items"))
+        .ok_or(())?;
+    let items = data
+        .get("affected_items")
         .and_then(serde_json::Value::as_array)
         .ok_or(())?;
+    // A page is only the whole answer when the server says so.
+    let total = data
+        .get("total_affected_items")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(())?;
+    let failed_items = data
+        .get("total_failed_items")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(())?;
+    if total != items.len() as u64 || failed_items != 0 {
+        return Ok(vec![RuleResult::new(
+            "wazuh_agents",
+            Status::NoData,
+            "wazuh_incomplete",
+        )]);
+    }
     if items.is_empty() {
         return Ok(vec![RuleResult::new(
             "wazuh_agents",
@@ -271,13 +308,32 @@ fn parse_wazuh_api(text: &str, now: u64) -> Result<Vec<RuleResult>, ()> {
 }
 
 fn parse_fleet_api(text: &str, now: u64) -> Result<Vec<RuleResult>, ()> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+    let value = redline_core::json::parse(text).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
     let items = object
         .get("items")
         .or_else(|| object.get("data"))
         .and_then(serde_json::Value::as_array)
         .ok_or(())?;
+    // A page is only the whole answer when a total is declared and matches.
+    let Some(total) = ["count", "total", "total_affected_items"]
+        .iter()
+        .find_map(|field| object.get(*field))
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Ok(vec![RuleResult::new(
+            "fleet_agents",
+            Status::NoData,
+            "fleet_incomplete",
+        )]);
+    };
+    if total != items.len() as u64 {
+        return Ok(vec![RuleResult::new(
+            "fleet_agents",
+            Status::NoData,
+            "fleet_incomplete",
+        )]);
+    }
     if items.is_empty() {
         return Ok(vec![RuleResult::new(
             "fleet_agents",
@@ -545,7 +601,7 @@ mod tests {
         assert_eq!(parse_openscap_xml(xml), Ok((2, 1, 1)));
         assert!(parse_openscap_xml("plain text").is_err());
 
-        let csv = "ID;Result\n1;Passed\n2;Failed\n3;Not applicable\n";
+        let csv = "ID;TestResult\n1;Passed\n2;Failed\n3;Not applicable\n";
         assert_eq!(parse_hardeningkitty_csv(csv), Ok((2, 1)));
         assert!(parse_hardeningkitty_csv("no header\n1,2\n").is_err());
 
@@ -588,16 +644,58 @@ mod tests {
     #[test]
     fn wazuh_and_fleet_responses_are_read_only_parsed() {
         let now = 1_768_471_200u64;
-        let wazuh = r#"{"error":0,"data":{"affected_items":[{"id":"001","status":"active","version":"4.10.0","last_keep_alive":"2026-01-15T09:55:00Z"}]}}"#;
+        let wazuh = r#"{"error":0,"data":{"total_affected_items":1,"total_failed_items":0,"affected_items":[{"id":"001","status":"active","version":"4.10.0","last_keep_alive":"2026-01-15T09:55:00Z"}]}}"#;
         let report = check(&[], now, Some(("wazuh", wazuh))).expect("valid");
         assert!(report.is_pass(), "{:?}", report.results);
-        let stale = r#"{"error":0,"data":{"affected_items":[{"id":"001","status":"active","version":"4.10.0","last_keep_alive":"2026-01-15T08:00:00Z"}]}}"#;
+        let stale = r#"{"error":0,"data":{"total_affected_items":1,"total_failed_items":0,"affected_items":[{"id":"001","status":"active","version":"4.10.0","last_keep_alive":"2026-01-15T08:00:00Z"}]}}"#;
         let report = check(&[], now, Some(("wazuh", stale))).expect("valid");
         assert_eq!(report.reason, "wazuh_agent_stale");
-        let fleet = r#"{"items":[{"id":"h1","status":"online","version":"8.15.0","last_checkin":"2026-01-15T09:59:00Z"}]}"#;
+        let fleet = r#"{"count":1,"items":[{"id":"h1","status":"online","version":"8.15.0","last_checkin":"2026-01-15T09:59:00Z"}]}"#;
         let report = check(&[], now, Some(("fleet", fleet))).expect("valid");
         assert!(report.is_pass(), "{:?}", report.results);
         assert!(check(&[], now, Some(("wazuh", "not json"))).is_err());
         assert!(!report.to_json().expect("json").contains("h1"));
+    }
+
+    #[test]
+    fn hardeningkitty_verdicts_come_from_the_testresult_column() {
+        let real = "\"ID\",\"Category\",\"Name\",\"Severity\",\"Result\",\"Recommended\",\"TestResult\",\"SeverityFinding\"\n\
+                    \"1\",\"c\",\"n\",\"Medium\",\"1\",\"1\",\"Passed\",\"Medium\"\n\
+                    \"2\",\"c\",\"n\",\"High\",\"PassThrough\",\"Block\",\"Failed\",\"High\"\n";
+        assert_eq!(parse_hardeningkitty_csv(real), Ok((2, 1)));
+        let passed_only = "\"ID\",\"Category\",\"Name\",\"Severity\",\"Result\",\"Recommended\",\"TestResult\",\"SeverityFinding\"\n\
+                    \"1\",\"c\",\"n\",\"Medium\",\"1\",\"1\",\"Passed\",\"Medium\"\n";
+        assert_eq!(parse_hardeningkitty_csv(passed_only), Ok((1, 0)));
+    }
+
+    #[test]
+    fn openscap_accepts_notselected_and_unknown_results() {
+        let xml = "<TestResult><rule-result><result>pass</result></rule-result>\
+                   <rule-result><result>notselected</result></rule-result>\
+                   <rule-result><result>unknown</result></rule-result></TestResult><Benchmark/>";
+        assert_eq!(parse_openscap_xml(xml), Ok((1, 0, 2)));
+    }
+
+    #[test]
+    fn lynis_reports_parse_in_the_real_layout() {
+        let real = "  Warnings (2):\n  ----\n\n  Hardening index : 65 [#############       ]\n";
+        assert_eq!(parse_lynis_output(real), Ok((2, 65)));
+    }
+
+    #[test]
+    fn incomplete_api_pages_are_no_data() {
+        let now = 1_768_471_200u64;
+        let wazuh = r#"{"error":0,"data":{"total_affected_items":900,"total_failed_items":3,"affected_items":[{"id":"001","status":"active","version":"4.10.0","last_keep_alive":"2026-01-15T09:55:00Z"}]}}"#;
+        let report = check(&[], now, Some(("wazuh", wazuh))).expect("valid");
+        assert_eq!(report.status, Status::NoData);
+        assert_eq!(report.reason, "wazuh_incomplete");
+        let fleet = r#"{"count":900,"items":[{"id":"h1","status":"online","version":"8.15.0","last_checkin":"2026-01-15T09:59:00Z"}]}"#;
+        let report = check(&[], now, Some(("fleet", fleet))).expect("valid");
+        assert_eq!(report.status, Status::NoData);
+        assert_eq!(report.reason, "fleet_incomplete");
+        let unpaged =
+            r#"{"items":[{"id":"h1","status":"online","last_checkin":"2026-01-15T09:59:00Z"}]}"#;
+        let report = check(&[], now, Some(("fleet", unpaged))).expect("valid");
+        assert_eq!(report.reason, "fleet_incomplete");
     }
 }
