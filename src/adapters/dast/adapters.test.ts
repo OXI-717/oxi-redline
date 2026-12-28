@@ -208,6 +208,50 @@ describe("katana adapter", () => {
     expect(result.coverage).toMatchObject([{ coverage_ref: "module:katana", status: "no_data" }]);
     expect(() => parseKatanaOutput("{not json}\n")).toThrow(/not valid JSON/);
   });
+
+  it("never marks a host pass when requests failed or the process exited non-zero", () => {
+    const command = buildKatanaCommand({
+      proxyUrl: PROXY,
+      targetUrls: [TARGET],
+      allowedHosts: ALLOWED,
+      binaryPath: "/opt/tools/katana",
+    });
+    const failedOnly = JSON.stringify({ url: "https://example.com/broken", error: "connection reset" });
+    const failedResult = convertKatanaOutput({
+      runId: RUN,
+      tool: "katana",
+      toolVersion: VERSION,
+      argv: command.argv,
+      rawOutput: failedOnly,
+      capturedAt: CLOCK,
+    });
+    expect(failedResult.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "host:example.com", status: "no_data" }),
+    );
+    const ok = JSON.stringify({ url: "https://example.com/api/orders", method: "GET", status_code: 200 });
+    const exitResult = convertKatanaOutput({
+      runId: RUN,
+      tool: "katana",
+      toolVersion: VERSION,
+      argv: command.argv,
+      rawOutput: ok,
+      capturedAt: CLOCK,
+      exitCode: 1,
+    });
+    expect(exitResult.coverage).toContainEqual(
+      expect.objectContaining({
+        coverage_ref: "host:example.com",
+        status: "no_data",
+        reason: expect.stringContaining("exited with code 1"),
+      }),
+    );
+    expect(exitResult.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "module:katana", status: "no_data" }),
+    );
+    for (const entry of [...failedResult.coverage, ...exitResult.coverage]) {
+      expectValid("coverage-ledger", entry);
+    }
+  });
 });
 
 describe("httpx adapter", () => {
@@ -391,6 +435,70 @@ describe("nuclei adapter", () => {
     expect(result.coverage).toContainEqual(expect.objectContaining({ coverage_ref: "module:nuclei", status: "pass" }));
     expect(() => parseNucleiOutput('{"type":"http","host":"example.com"}')).toThrow(/template-id/);
   });
+
+  it("marks target hosts no_data when nuclei exits non-zero, including empty output", () => {
+    const command = buildNucleiCommand({
+      proxyUrl: PROXY,
+      targetUrls: [TARGET],
+      allowedHosts: ALLOWED,
+      templatePath,
+      templateSha256: templateSha,
+      binaryPath: "/opt/tools/nuclei",
+    });
+    const empty = convertNucleiOutput({
+      runId: RUN,
+      tool: "nuclei",
+      toolVersion: VERSION,
+      argv: command.argv,
+      rawOutput: "",
+      capturedAt: CLOCK,
+      templateSha256: templateSha,
+      targets: [TARGET],
+      exitCode: 1,
+    });
+    expect(empty.findings).toEqual([]);
+    expect(empty.coverage).toContainEqual(
+      expect.objectContaining({
+        coverage_ref: "host:example.com",
+        status: "no_data",
+        reason: expect.stringContaining("exited with code 1"),
+      }),
+    );
+    expect(empty.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "module:nuclei", status: "no_data" }),
+    );
+    for (const entry of empty.coverage) expectValid("coverage-ledger", entry);
+
+    const partialRaw = JSON.stringify({
+      "template-id": "example-path-disclosure",
+      type: "http",
+      host: "https://example.com",
+      "matched-at": "https://example.com/api/orders/1002",
+      info: { name: "Example path disclosure", severity: "high" },
+    });
+    const partial = convertNucleiOutput({
+      runId: RUN,
+      tool: "nuclei",
+      toolVersion: VERSION,
+      argv: command.argv,
+      rawOutput: partialRaw,
+      capturedAt: CLOCK,
+      templateSha256: templateSha,
+      targets: [TARGET, "https://other.example.org"],
+      exitCode: 1,
+    });
+    expect(partial.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "host:example.com", status: "fail" }),
+    );
+    expect(partial.coverage).toContainEqual(
+      expect.objectContaining({
+        coverage_ref: "host:other.example.org",
+        status: "no_data",
+        reason: expect.stringContaining("exited with code 1"),
+      }),
+    );
+    for (const entry of partial.coverage) expectValid("coverage-ledger", entry);
+  });
 });
 
 describe("Schemathesis adapter", () => {
@@ -480,6 +588,25 @@ describe("Schemathesis adapter", () => {
     ).toBe("invalid_option");
   });
 
+  it("rejects role header names that start with a hyphen", () => {
+    expect(
+      codeOf(() =>
+        buildSchemathesisCommands({
+          proxyUrl: PROXY,
+          schemaPath: join(directory, "openapi.json"),
+          schemaDocument: schema,
+          baseUrl: TARGET,
+          allowedHosts: ALLOWED,
+          roles: [
+            { label: "role-a", headers: { "-x": "value" } },
+            { label: "role-b", headers: { authorization: `Bearer ${TOKEN_B}` } },
+          ],
+          binaryPath: "/opt/tools/schemathesis",
+        }),
+      ),
+    ).toBe("invalid_option");
+  });
+
   it("blocks file://, relative and non-allowlisted external $ref before any fetch", async () => {
     const withRef = (ref: string) => ({ openapi: "3.0.0", paths: { "/x": { get: { $ref: ref } } } });
     for (const [ref, reason] of [
@@ -542,6 +669,47 @@ describe("Schemathesis adapter", () => {
     expect(calls).toEqual(["https://example.com/schemas/order.json"]);
     expect(JSON.stringify(resolved.document)).not.toContain("$ref");
     expect(JSON.stringify(resolved.document)).toContain('"id":{"type":"string"}');
+  });
+
+  it("resolves local $ref inside an inlined external document against that document's root", async () => {
+    const document = {
+      openapi: "3.0.0",
+      paths: {
+        "/orders": {
+          get: {
+            responses: {
+              "200": {
+                content: {
+                  "application/json": {
+                    schema: { $ref: "https://example.com/models.json#/components/schemas/Order" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const calls: string[] = [];
+    const resolved = await resolveOpenApiRefs(document, {
+      allowedHosts: ALLOWED,
+      fetchDocument: async (url) => {
+        calls.push(url);
+        return JSON.stringify({
+          components: {
+            schemas: {
+              Order: { type: "object", properties: { user: { $ref: "#/components/schemas/User" } } },
+              User: { type: "object", properties: { id: { type: "string" } } },
+            },
+          },
+        });
+      },
+    });
+    expect(calls).toEqual(["https://example.com/models.json"]);
+    expect(resolved.externalRefs).toBe(1);
+    const serialized = JSON.stringify(resolved.document);
+    expect(serialized).not.toContain("$ref");
+    expect(serialized).toContain('"user":{"type":"object","properties":{"id":{"type":"string"}}}');
   });
 
   it("parses NDJSON failures into candidate findings without leaking role tokens", () => {
@@ -607,6 +775,73 @@ describe("Schemathesis adapter", () => {
     expect(refs).toContainEqual(["module:schemathesis", "fail"]);
     for (const entry of result.coverage) expectValid("coverage-ledger", entry);
     expect(() => parseSchemathesisOutput('{"type":"unknown"}')).toThrow(/unknown/);
+  });
+
+  it("marks the module no_data when only informational events were emitted", () => {
+    const raw = [
+      JSON.stringify({ type: "suite_started" }),
+      JSON.stringify({ type: "case_skipped" }),
+      JSON.stringify({ type: "summary" }),
+    ].join("\n");
+    const commands = buildSchemathesisCommands({
+      proxyUrl: PROXY,
+      schemaPath: join(directory, "openapi.json"),
+      schemaDocument: schema,
+      baseUrl: TARGET,
+      allowedHosts: ALLOWED,
+      roles: roles(),
+      binaryPath: "/opt/tools/schemathesis",
+    });
+    const result = convertSchemathesisOutput({
+      runId: RUN,
+      tool: "schemathesis",
+      toolVersion: VERSION,
+      argv: commands[0]!.argv,
+      rawOutput: raw,
+      baseUrl: TARGET,
+      capturedAt: CLOCK,
+      exitCode: 0,
+    });
+    expect(result.findings).toEqual([]);
+    expect(result.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "module:schemathesis", status: "no_data" }),
+    );
+    for (const entry of result.coverage) expectValid("coverage-ledger", entry);
+  });
+
+  it("marks the module pass only when at least one check completed", () => {
+    const raw = [
+      JSON.stringify({ type: "suite_started" }),
+      JSON.stringify({ type: "case_passed", operation: "GET /api/orders/{id}", role: "role-a" }),
+      JSON.stringify({ type: "suite_finished" }),
+    ].join("\n");
+    const commands = buildSchemathesisCommands({
+      proxyUrl: PROXY,
+      schemaPath: join(directory, "openapi.json"),
+      schemaDocument: schema,
+      baseUrl: TARGET,
+      allowedHosts: ALLOWED,
+      roles: roles(),
+      binaryPath: "/opt/tools/schemathesis",
+    });
+    const result = convertSchemathesisOutput({
+      runId: RUN,
+      tool: "schemathesis",
+      toolVersion: VERSION,
+      argv: commands[0]!.argv,
+      rawOutput: raw,
+      baseUrl: TARGET,
+      capturedAt: CLOCK,
+      exitCode: 0,
+    });
+    expect(result.findings).toEqual([]);
+    expect(result.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "module:schemathesis", status: "pass" }),
+    );
+    expect(result.coverage).toContainEqual(
+      expect.objectContaining({ coverage_ref: "route:GET /api/orders/{id}", status: "pass" }),
+    );
+    for (const entry of result.coverage) expectValid("coverage-ledger", entry);
   });
 });
 

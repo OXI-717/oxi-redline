@@ -242,6 +242,8 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
       }),
     );
   }
+  const exitCode = options.exitCode ?? null;
+  const incomplete = exitCode !== null && exitCode !== 0;
   const findingHosts = new Set(results.map((result) => result.host));
   const targetHosts = new Set<string>();
   for (const target of options.targets ?? []) {
@@ -255,8 +257,13 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
         runId: options.runId,
         source: "nuclei",
         coverageRef: hostRef(host),
-        status: count > 0 ? "fail" : "pass",
-        reason: count > 0 ? `${count} nuclei findings` : null,
+        status: count > 0 ? "fail" : incomplete ? "no_data" : "pass",
+        reason:
+          count > 0
+            ? `${count} nuclei findings`
+            : incomplete
+              ? `nuclei exited with code ${exitCode} before coverage completed`
+              : null,
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
@@ -301,8 +308,7 @@ export function convertNucleiOutput(options: NucleiConversionOptions): DastConve
       ts: capturedAt,
     }),
   );
-  const exitCode = options.exitCode ?? null;
-  if (exitCode !== null && exitCode !== 0) {
+  if (incomplete) {
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,

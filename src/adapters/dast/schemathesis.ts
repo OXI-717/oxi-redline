@@ -72,6 +72,9 @@ function validateRole(role: SchemathesisRole): void {
     if (!HEADER_NAME.test(name)) {
       throw new DastAdapterError("invalid_option", "a test role header name is not valid");
     }
+    if (name.startsWith("-")) {
+      throw new DastAdapterError("invalid_option", "a test role header name must not start with a hyphen");
+    }
     if (typeof value !== "string" || value.trim() === "" || /[\r\n\0]/.test(value)) {
       throw new DastAdapterError("invalid_option", "a test role header value is empty or contains control characters");
     }
@@ -410,6 +413,7 @@ export function convertSchemathesisOutput(options: SchemathesisConversionOptions
     );
   }
   const exitCode = options.exitCode ?? null;
+  const completed = parsed.passed.length + parsed.failures.length;
   if (exitCode !== null && exitCode !== 0) {
     coverage.push(
       buildCoverageEntry({
@@ -436,14 +440,14 @@ export function convertSchemathesisOutput(options: SchemathesisConversionOptions
         ts: capturedAt,
       }),
     );
-  } else if (parsed.events === 0) {
+  } else if (completed === 0) {
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
         source: "schemathesis",
         coverageRef: "module:schemathesis",
         status: "no_data",
-        reason: "schemathesis produced no NDJSON events",
+        reason: "schemathesis completed no checks",
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,

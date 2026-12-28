@@ -151,16 +151,21 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
   });
   const guaranteeLevel = options.guaranteeLevel ?? "sandbox-proxy-passthrough";
   const routes = new Map<string, { method: string; path: string; ok: boolean; error: string | null }>();
-  const hosts = new Set<string>();
+  const hosts = new Map<string, { ok: boolean; error: string | null }>();
   for (const endpoint of endpoints) {
-    hosts.add(endpoint.host);
+    const ok = endpoint.error === null;
+    const previousHost = hosts.get(endpoint.host);
+    if (previousHost === undefined || (!previousHost.ok && ok)) {
+      hosts.set(endpoint.host, { ok, error: endpoint.error });
+    }
     const ref = routeRef(endpoint.method, endpoint.path);
     const previous = routes.get(ref);
-    const ok = endpoint.error === null;
     if (previous === undefined || (!previous.ok && ok)) {
       routes.set(ref, { method: endpoint.method, path: endpoint.path, ok, error: endpoint.error });
     }
   }
+  const exitCode = options.exitCode ?? null;
+  const incomplete = exitCode !== null && exitCode !== 0;
   const coverage = [];
   for (const [ref, route] of routes) {
     coverage.push(
@@ -176,14 +181,18 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
       }),
     );
   }
-  for (const host of hosts) {
+  for (const [host, result] of hosts) {
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
         source: "katana",
         coverageRef: hostRef(host),
-        status: "pass",
-        reason: null,
+        status: incomplete ? "no_data" : result.ok ? "pass" : "no_data",
+        reason: incomplete
+          ? `katana exited with code ${exitCode} before coverage completed`
+          : result.ok
+            ? null
+            : (result.error ?? "crawl request failed"),
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,
@@ -205,8 +214,7 @@ export function convertKatanaOutput(options: KatanaConversionOptions): DastConve
       }),
     );
   }
-  const exitCode = options.exitCode ?? null;
-  if (exitCode !== null && exitCode !== 0) {
+  if (incomplete) {
     coverage.push(
       buildCoverageEntry({
         runId: options.runId,
