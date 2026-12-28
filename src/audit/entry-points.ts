@@ -33,6 +33,35 @@ function routeMatchesAllowlist(routePath: string, allowlist: readonly string[]):
   return DEFAULT_PUBLIC_PATHS.some((re) => re.test(routePath));
 }
 
+/**
+ * Collects the argument body of one route-registration call by walking forward
+ * until the opening parenthesis balance closes (bounded). Auth-guard detection
+ * then stays inside this registration: a guard belonging to the NEXT route on a
+ * following line can never satisfy an unguarded route.
+ */
+function collectRegistrationBody(lines: readonly string[], startIdx: number, startCol: number): string {
+  const MAX_LINES = 20;
+  const MAX_CHARS = 2048;
+  let body = "";
+  let depth = 0;
+  let started = false;
+  for (let i = startIdx; i < Math.min(lines.length, startIdx + MAX_LINES); i += 1) {
+    const chunk = lines[i]!.slice(i === startIdx ? startCol : 0);
+    for (const ch of chunk) {
+      if (started) body += ch;
+      if (ch === "(") {
+        depth += 1;
+        started = true;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      if (started && depth <= 0) return body;
+      if (body.length >= MAX_CHARS) return body;
+    }
+  }
+  return started ? body : "";
+}
+
 function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDocument | null): boolean {
   if (!threatModel || threatModel.protectedPrefixes.length === 0) return false;
   const norm = routePath.trim().toLowerCase();
@@ -62,10 +91,10 @@ function extractTsJsRoutes(file: AuditSourceFile, threatModel: ThreatModelDocume
     while ((match = routePattern.exec(line)) !== null) {
       const method = match[1]!.toUpperCase();
       const routePath = match[2]!;
-      const rest = match[3] ?? "";
-      // Also look at the next 2 lines for multi-line handler/middleware registration
-      const contextWindow = [rest, lines[idx + 1] ?? "", lines[idx + 2] ?? ""].join(" ");
-      const inlineAuth = AUTH_MIDDLEWARE_PATTERN.exec(contextWindow);
+      // Auth guards are detected only within this registration's own argument
+      // body, including the part that continues on following lines.
+      const registrationBody = collectRegistrationBody(lines, idx, match.index);
+      const inlineAuth = AUTH_MIDDLEWARE_PATTERN.exec(registrationBody);
       const authGuardName = inlineAuth?.[1] ?? routerGlobalAuth;
 
       entries.push({
@@ -102,8 +131,16 @@ function extractPythonRoutes(file: AuditSourceFile, threatModel: ThreatModelDocu
       method = methodsMatch ? methodsMatch[1]!.replace(/["'\s]/g, "").toUpperCase() : "GET";
     }
 
-    // Inspect surrounding decorator lines and function signature for Depends(...) / @login_required / auth guards
-    const surrounding = lines.slice(Math.max(0, idx - 3), Math.min(lines.length, idx + 6)).join("\n");
+    // Detect auth guards within THIS route registration only: the decorator
+    // itself, any stacked decorators, and the `def` signature line. A wider
+    // window would let a Depends(...) from a neighboring route (or from the
+    // previous function body) satisfy an unguarded route.
+    const windowLines: string[] = [line];
+    for (let j = idx + 1; j < Math.min(lines.length, idx + 10); j += 1) {
+      windowLines.push(lines[j]!);
+      if (/^\s*(?:async\s+)?def\s/.test(lines[j]!)) break;
+    }
+    const surrounding = windowLines.join("\n");
     const dependsMatch = /Depends\s*\(\s*([A-Za-z0-9_.]+)\s*\)/.exec(surrounding);
     const authMatch = AUTH_MIDDLEWARE_PATTERN.exec(surrounding);
     const authGuardName = dependsMatch?.[1] ?? authMatch?.[1] ?? null;
