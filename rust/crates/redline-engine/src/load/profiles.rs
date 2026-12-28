@@ -262,9 +262,30 @@ async fn soak(ms: u64, window: u64) {
     assert_eq!(lab.state.tunnels.load(Relaxed), 3);
 }
 
+/// Descriptors and memory are counted for the whole process, and the other
+/// tests of this binary open and close their own: the soak runs in a child
+/// process of its own.
 #[tokio::test]
 async fn short_soak() {
-    soak(1200, 200).await;
+    const ALONE: &str = "REDLINE_TEST_SOAK_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return soak(1200, 200).await;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "load::profiles::short_soak", "--nocapture"])
+        .env(ALONE, "1");
+    let run = tokio::task::spawn_blocking(move || child.output().unwrap())
+        .await
+        .unwrap();
+    let log = String::from_utf8_lossy(&run.stdout);
+    let errors = String::from_utf8_lossy(&run.stderr);
+    println!("{log}");
+    // A name that matches no test would also succeed.
+    assert!(
+        run.status.success() && log.contains("1 passed"),
+        "{log}{errors}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
