@@ -46,7 +46,7 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
   it.runIf(path !== undefined)("answers hello with a valid, correlated welcome", async () => {
     const session = await ProviderSession.open(descriptor(["handshake"]), IDENTITY);
     try {
-      const expectedBitmap = name === "outpost-agent" ? 769 : 1;
+      const expectedBitmap = name === "outpost-agent" ? 769 : 1 | (1 << 4) | (1 << 5);
       expect(session.welcome).toMatchObject({
         type: "welcome",
         run_id: IDENTITY.run_id,

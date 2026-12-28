@@ -26,6 +26,13 @@ import { ProviderProcess } from "./process";
 const HOST_SOURCE = "host";
 /** Metrics are lossy by design: at most this many per name and second. */
 const MAX_METRICS_PER_SECOND = 10;
+/** Metric names tracked per session. Frames of further names are dropped and counted. */
+export const MAX_METRIC_NAMES = 256;
+/**
+ * Cost of model calls since the previous frame of this name. The budget depends
+ * on it, so it is never rate limited or dropped.
+ */
+export const SPEND_METRIC = { name: "spend_usd", unit: "usd" } as const;
 /** Time a provider has to exit after its commit. */
 const EXIT_AFTER_COMMIT_MS = 2_000;
 
@@ -185,8 +192,19 @@ export class ProviderSession {
             });
             break;
           case "on_metric": {
+            if (frame.name === SPEND_METRIC.name) {
+              if (frame.unit !== SPEND_METRIC.unit || !(frame.value >= 0)) {
+                throw new ProtocolViolation("a spend metric must be a non-negative amount in usd");
+              }
+              handlers.onMetric?.(frame);
+              break;
+            }
             const second = Math.floor(performance.now() / 1000);
             const slot = metrics.get(frame.name);
+            if (slot === undefined && metrics.size >= MAX_METRIC_NAMES) {
+              dropped += 1;
+              break;
+            }
             const count = slot?.second === second ? slot.count + 1 : 1;
             metrics.set(frame.name, { second, count });
             if (count <= MAX_METRICS_PER_SECOND) handlers.onMetric?.(frame);

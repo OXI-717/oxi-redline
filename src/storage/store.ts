@@ -12,10 +12,15 @@ import {
   sha256Hex,
   type CoverageBalances,
   type CoverageEntry,
+  type CoverageStatus,
   type EvidenceRecord,
   type Finding,
+  type FindingStatus,
+  type GuaranteeLevel,
+  type LlmStatus,
   type RunPhase,
   type RunState,
+  type Severity,
 } from "../contracts/index";
 import { inTransaction, type Migrate, type SqlDatabase } from "./database";
 import { MIGRATIONS } from "./migrations";
@@ -23,7 +28,14 @@ import { MIGRATIONS } from "./migrations";
 export class StoreError extends Error {
   override readonly name = "StoreError";
   constructor(
-    readonly code: "not_found" | "invalid_state" | "invalid_token" | "trust_violation" | "conflict" | "missing_evidence",
+    readonly code:
+      | "not_found"
+      | "invalid_state"
+      | "invalid_token"
+      | "trust_violation"
+      | "conflict"
+      | "missing_evidence"
+      | "record_limit",
     message: string,
   ) {
     super(message);
@@ -62,6 +74,34 @@ const TRANSITIONS: Record<RunPhase, readonly RunPhase[]> = {
 
 const ACTIVE: readonly RunPhase[] = ["running", "draining"];
 const MAX_PAGE = 200;
+/** The journal of a run keeps the newest events and counts the rest. */
+export const MAX_RUN_EVENTS = 500;
+
+export interface RunEvent {
+  type: string;
+  source: string;
+  span_id: string | null;
+  detail: string | null;
+  ts: string;
+}
+
+export interface CoverageBreakdown {
+  /** Recorded outcomes of models over the whole ledger. */
+  llm: Partial<Record<LlmStatus, number>>;
+  /** Isolation that was in force, over the latest entry of every reference. */
+  guarantee_levels: Partial<Record<GuaranteeLevel, number>>;
+}
+
+export interface FindingFilter extends Page {
+  includeHidden?: boolean;
+  severity?: Severity;
+  status?: FindingStatus;
+}
+
+const LATEST = `ordinal = (
+  SELECT MAX(ordinal) FROM coverage_ledger AS latest
+  WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
+)`;
 
 interface RunRow extends Omit<RunState, "schema_version" | "final_balances"> {
   final_balances: string | null;
@@ -306,13 +346,24 @@ export class RedlineStore {
   /**
    * Applies one provider record exactly once. The record, the cursor and the
    * run ordinal commit together, so a crash can neither lose nor repeat it.
+   * With `frameLimit` the record also counts against the run, in the same
+   * transaction: a record beyond the limit is refused and leaves no trace.
    */
-  applyProviderRecord(runId: string, source: string, seq: number, record: ProviderRecord): { applied: boolean } {
+  applyProviderRecord(
+    runId: string,
+    source: string,
+    seq: number,
+    record: ProviderRecord,
+    { frameLimit }: { frameLimit?: number | undefined } = {},
+  ): { applied: boolean } {
     if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError("seq must be a positive integer");
     requireSanitized(source, "source");
     return inTransaction(this.db, () => {
       this.requireActive(runId);
       if (seq <= this.cursor(runId, source)) return { applied: false };
+      if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
+        throw new StoreError("record_limit", `Run ${runId} has used its record limit`);
+      }
       this.writeProviderRecord(runId, source, record);
       this.db
         .prepare(
@@ -463,14 +514,19 @@ export class RedlineStore {
   }
 
   /** Hidden findings are left out unless requested, and they are always counted. */
-  listFindings(runId: string, options: Page & { includeHidden?: boolean } = {}): { items: Finding[]; hidden: number } {
+  listFindings(runId: string, options: FindingFilter = {}): { items: Finding[]; hidden: number } {
+    const severity = options.severity ?? null;
+    const status = options.status ?? null;
     const rows = this.db
       .prepare(
         `SELECT document FROM findings WHERE run_id = ? AND (hidden = 0 OR ? = 1)
+           AND (? IS NULL OR severity = ?) AND (? IS NULL OR status = ?)
          ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
            finding_id LIMIT ? OFFSET ?`,
       )
-      .all(runId, options.includeHidden === true ? 1 : 0, ...page(options)) as { document: string }[];
+      .all(runId, options.includeHidden === true ? 1 : 0, severity, severity, status, status, ...page(options)) as {
+      document: string;
+    }[];
     return {
       items: rows.map((row) => JSON.parse(row.document) as Finding),
       hidden: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ? AND hidden = 1", runId),
@@ -482,11 +538,52 @@ export class RedlineStore {
     return row === undefined ? null : (JSON.parse((row as { document: string }).document) as EvidenceRecord);
   }
 
-  listCoverage(runId: string, options: Page = {}): CoverageEntry[] {
+  /** Newest first. `latest` keeps only the current entry of every reference. */
+  listCoverage(runId: string, options: Page & { latest?: boolean } = {}): CoverageEntry[] {
     const rows = this.db
-      .prepare("SELECT document FROM coverage_ledger WHERE run_id = ? ORDER BY ordinal DESC LIMIT ? OFFSET ?")
-      .all(runId, ...page(options)) as { document: string }[];
+      .prepare(
+        `SELECT document FROM coverage_ledger AS entry WHERE run_id = ? AND (? = 0 OR ${LATEST})
+         ORDER BY ordinal DESC LIMIT ? OFFSET ?`,
+      )
+      .all(runId, options.latest === true ? 1 : 0, ...page(options)) as { document: string }[];
     return rows.map((row) => JSON.parse(row.document) as CoverageEntry);
+  }
+
+  /** Current status of one reference of one source. */
+  coverageStatus(runId: string, source: string, coverageRef: string): CoverageStatus | null {
+    const row = this.db
+      .prepare(
+        `SELECT status FROM coverage_ledger WHERE run_id = ? AND source = ? AND coverage_ref = ?
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(runId, source, coverageRef) as { status: CoverageStatus } | undefined;
+    return row?.status ?? null;
+  }
+
+  coverageEntriesOf(runId: string, source: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM coverage_ledger WHERE run_id = ? AND source = ?")
+      .get(runId, source) as { n: number };
+    return Number(row.n);
+  }
+
+  coverageBreakdown(runId: string): CoverageBreakdown {
+    const breakdown: CoverageBreakdown = { llm: {}, guarantee_levels: {} };
+    const llm = this.db
+      .prepare(
+        `SELECT llm_status AS name, COUNT(*) AS n FROM coverage_ledger
+         WHERE run_id = ? AND llm_status IS NOT NULL GROUP BY llm_status`,
+      )
+      .all(runId) as { name: LlmStatus; n: number }[];
+    for (const { name, n } of llm) breakdown.llm[name] = Number(n);
+    const levels = this.db
+      .prepare(
+        `SELECT json_extract(document, '$.guarantee_level') AS name, COUNT(*) AS n FROM coverage_ledger AS entry
+         WHERE run_id = ? AND ${LATEST} GROUP BY name`,
+      )
+      .all(runId) as { name: GuaranteeLevel; n: number }[];
+    for (const { name, n } of levels) breakdown.guarantee_levels[name] = Number(n);
+    return breakdown;
   }
 
   /** Derives the verdict from the ledger instead of trusting a summary. */
@@ -494,10 +591,7 @@ export class RedlineStore {
     const counts: CoverageBalances = { pass: 0, fail: 0, no_data: 0, not_supported: 0 };
     const rows = this.db
       .prepare(
-        `SELECT status, COUNT(*) AS n FROM coverage_ledger AS entry WHERE run_id = ? AND ordinal = (
-           SELECT MAX(ordinal) FROM coverage_ledger AS latest
-           WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
-         ) GROUP BY status`,
+        `SELECT status, COUNT(*) AS n FROM coverage_ledger AS entry WHERE run_id = ? AND ${LATEST} GROUP BY status`,
       )
       .all(runId) as { status: keyof CoverageBalances; n: number }[];
     for (const row of rows) counts[row.status] = Number(row.n);
@@ -508,6 +602,101 @@ export class RedlineStore {
     else if (total === 0) verdict = "no_coverage";
     else if (counts.pass !== total || this.getRun(runId)?.state !== "completed") verdict = "incomplete";
     return { counts, verdict };
+  }
+
+  countFindings(runId: string): { open: number; hidden: number } {
+    return {
+      open: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ? AND hidden = 0", runId),
+      hidden: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ? AND hidden = 1", runId),
+    };
+  }
+
+  spent(runId: string): number {
+    const row = this.db.prepare("SELECT spent_usd FROM runs WHERE run_id = ?").get(runId);
+    return (row as { spent_usd: number } | undefined)?.spent_usd ?? 0;
+  }
+
+  // --- orchestrator state and journal
+
+  createPlan(runId: string, planSha256: string, progress: unknown): void {
+    requireSanitized(progress, "progress");
+    this.db
+      .prepare("INSERT INTO run_plans (run_id, plan_sha256, progress) VALUES (?, ?, ?)")
+      .run(runId, planSha256, canonicalJson(progress));
+  }
+
+  /** Counts one record or progress frame. False, and nothing counted, at the limit. */
+  countFrame(runId: string, limit: number): boolean {
+    const { changes } = this.db
+      .prepare("UPDATE run_plans SET frames = frames + 1 WHERE run_id = ? AND frames < ?")
+      .run(runId, limit);
+    return Number(changes) === 1;
+  }
+
+  getPlan(runId: string): { plan_sha256: string; progress: unknown; events_dropped: number; frames: number } | null {
+    const row = this.db
+      .prepare("SELECT plan_sha256, progress, events_dropped, frames FROM run_plans WHERE run_id = ?")
+      .get(runId) as { plan_sha256: string; progress: string; events_dropped: number; frames: number } | undefined;
+    if (row === undefined) return null;
+    return {
+      plan_sha256: row.plan_sha256,
+      progress: JSON.parse(row.progress) as unknown,
+      events_dropped: Number(row.events_dropped),
+      frames: Number(row.frames),
+    };
+  }
+
+  saveProgress(runId: string, progress: unknown): void {
+    requireSanitized(progress, "progress");
+    this.db.prepare("UPDATE run_plans SET progress = ? WHERE run_id = ?").run(canonicalJson(progress), runId);
+  }
+
+  /**
+   * Adds one event. An event with a `key` that is already stored is dropped, so
+   * a provider that repeats itself after a resume adds nothing.
+   */
+  appendEvent(runId: string, event: Omit<RunEvent, "ts">, key?: string): void {
+    const detail = event.detail === null ? null : sanitizeField(event.detail, 512);
+    const clean = { ...event, detail };
+    requireSanitized(clean, "event");
+    inTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO run_events (run_id, type, source, span_id, detail, ts, dedup_key)
+           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run_id, dedup_key) DO NOTHING`,
+        )
+        .run(
+          runId,
+          clean.type,
+          clean.source,
+          clean.span_id,
+          clean.detail,
+          this.clock(),
+          key ?? randomBytes(16).toString("hex"),
+        );
+      const { changes } = this.db
+        .prepare(
+          `DELETE FROM run_events WHERE run_id = ? AND ordinal <= (
+             SELECT ordinal FROM run_events WHERE run_id = ? ORDER BY ordinal DESC LIMIT 1 OFFSET ${MAX_RUN_EVENTS}
+           )`,
+        )
+        .run(runId, runId);
+      if (Number(changes) > 0) {
+        this.db
+          .prepare("UPDATE run_plans SET events_dropped = events_dropped + ? WHERE run_id = ?")
+          .run(Number(changes), runId);
+      }
+    });
+  }
+
+  /** The newest events, oldest first. */
+  listEvents(runId: string, limit = 50): RunEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT type, source, span_id, detail, ts FROM run_events WHERE run_id = ? ORDER BY ordinal DESC LIMIT ?`,
+      )
+      .all(runId, Math.min(Math.max(Math.trunc(limit) || 1, 1), MAX_RUN_EVENTS)) as RunEvent[];
+    return rows.reverse().map((row) => ({ ...row }));
   }
 
   // --- internals

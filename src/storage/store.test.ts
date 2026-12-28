@@ -339,3 +339,18 @@ describe("coverage", () => {
     expect(() => db.prepare("DELETE FROM coverage_ledger").run()).toThrow(/append-only/);
   });
 });
+
+describe("migrations", () => {
+  it("opens a database whose run plans have no frame counter yet", () => {
+    const old = openTestDatabase(join(directory, "old.db"));
+    // The last two statements add the counter.
+    RedlineStore.open(old, (target, statements) => migrateTestDatabase(target, statements.slice(0, -2)), clock);
+    old.exec(`INSERT INTO runs (run_id, target_id, state, code_revision, token_budget_usd, created_at, updated_at)
+      VALUES ('run_00000000old0', 'demo-shop', 'scheduled', '0123456', 1, '2026-01-15T10:00:00Z', '2026-01-15T10:00:00Z')`);
+    old.exec(`INSERT INTO run_plans (run_id, plan_sha256, progress)
+      VALUES ('run_00000000old0', 'digest', '{"frames":3,"steps":[],"stop_reason":null}')`);
+    const upgraded = RedlineStore.open(old, migrateTestDatabase, clock);
+    expect(upgraded.getPlan("run_00000000old0")!.frames).toBe(3);
+    old.close();
+  });
+});
