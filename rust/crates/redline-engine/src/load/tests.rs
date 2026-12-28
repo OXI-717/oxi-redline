@@ -450,13 +450,23 @@ async fn regression_refresh_alone_is_not_success() {
 async fn regression_refresh_during_idle_slots_reopens_ws() {
     let lab = Lab::new().await;
     let mut input = lab.input(4);
-    input.plan.duration_ms = 2100;
+    // Cover a full refresh for each VU before its second arrival at 4 s.
+    input.plan.duration_ms = 3800;
+    input.plan.watchdog.interval_ms = 400;
+    input.plan.watchdog.timeout_ms = 350;
     input.plan.model = config::Model::ArrivalRate {
         iterations_per_second: 1,
     };
     input.plan.jwt = Some(refresh(750));
     let (ok, samples) = exercise(input).await;
-    assert!(ok);
+    assert!(
+        ok,
+        "refreshes={}, ws={}, polls={}, last={:?}",
+        lab.state.refreshed.load(Relaxed),
+        lab.state.ws.load(Relaxed),
+        lab.state.polls.load(Relaxed),
+        samples.last()
+    );
     assert!(lab.state.refreshed.load(Relaxed) >= 8);
     assert!(lab.state.ws.load(Relaxed) >= 8);
     assert!(count(&samples, "ws_reconnects") >= 4);
