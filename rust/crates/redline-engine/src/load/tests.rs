@@ -194,17 +194,20 @@ async fn one_percent_hangs_and_slow_output_keep_watchdog_and_vus_running() {
 async fn no_marker_in_any_artifact() {
     let lab = Lab::new().await;
     let input = lab.input(1);
-    let dir = test_dir("outputs");
-    let file = std::fs::File::create(dir.join("metrics.ndjson")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("metrics.ndjson")).unwrap();
     let failed = CancellationToken::new();
     let out = Output::spawn(input.plan.run_id.clone(), file, failed.clone()).unwrap();
     let ok = drive(input, &out, failed, None).await;
     assert!(ok && out.finish(ok));
-    for entry in std::fs::read_dir(dir).unwrap() {
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
         assert!(!decode(&bytes).is_empty());
     }
     assert!(lab.state.extracted.load(Relaxed) > 0);
+    let path = dir.path().to_owned();
+    drop(dir);
+    assert!(!path.exists());
 }
 
 #[test]

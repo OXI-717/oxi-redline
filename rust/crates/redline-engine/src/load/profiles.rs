@@ -173,8 +173,8 @@ async fn reference_rps() {
     let lab = Lab::new().await;
     compare(&lab, Duration::from_secs(3)).await;
     let port = lab.target.port();
-    let dir = test_dir("reference");
-    let ca = dir.join("synthetic.crt");
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("synthetic.crt");
     fs::write(&ca, &lab.ca).unwrap();
     for proxied in [false, true] {
         let mut cmd = std::process::Command::new("oha");

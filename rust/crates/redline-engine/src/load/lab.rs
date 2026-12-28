@@ -391,11 +391,3 @@ pub async fn exercise(input: Input) -> (bool, Vec<OnMetric>) {
     let samples = decode(&capture.0.lock().unwrap());
     (ok, samples)
 }
-
-pub fn test_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/load/target")
-        .join(format!("{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}

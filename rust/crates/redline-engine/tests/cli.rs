@@ -219,12 +219,9 @@ fn out_of_scope_calls_are_rejected() {
 #[test]
 fn load_refuses_a_manifest_as_a_scenario_and_never_echoes_bad_yaml() {
     let lab = fixture("target-manifest.valid.local-lab-load.json");
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/load/target")
-        .join(format!("cli-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let marker = ["synthetic", "-marker-", "only"].concat();
-    let malformed = dir.join("invalid.yaml");
+    let malformed = dir.path().join("invalid.yaml");
     std::fs::write(&malformed, format!("{marker}: [")).unwrap();
     for scenario in [&lab, &malformed] {
         let output = run(&[
