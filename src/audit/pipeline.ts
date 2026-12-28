@@ -32,6 +32,7 @@ import type {
   AuditPhaseName,
   CodeAuditOptions,
   CodeAuditReport,
+  ThreatModelDocument,
 } from "./types";
 
 const DEFAULT_BLOCKING_SEVERITIES: readonly Severity[] = ["critical", "high"];
@@ -212,7 +213,7 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
   const allCoverage: CoverageEntry[] = [...(options.externalCoverage ?? [])];
 
   // Phase 1: Threat model from base branch
-  let threatModel = null;
+  let threatModel: ThreatModelDocument | null = null;
   if (options.threatModel) {
     const tmResult = await loadBaseBranchThreatModel({
       runId: options.runId,

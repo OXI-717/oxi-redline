@@ -17,7 +17,14 @@ import {
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
 import { createIsolatedCopy, type IsolationOptions } from "./isolation";
-import { SastExecutionError, type CommandRunner, type SarifLead, type SastAdapterResult, type ToolPin } from "./types";
+import {
+  SastExecutionError,
+  type CommandRunner,
+  type ExecResult,
+  type SarifLead,
+  type SastAdapterResult,
+  type ToolPin,
+} from "./types";
 
 export const OPENGREP_MIN_VERSION = "2.2.0";
 export const OPENGREP_DEFAULT_TIMEOUT_MS = 120_000;
@@ -300,7 +307,7 @@ export async function runOpengrepAdapter(options: OpengrepOptions): Promise<Sast
 
     // 2. Execute Opengrep strictly on the isolated root (zero parent .git).
     const argv = buildOpengrepArgv(options.rulesPaths, workspace.rootDir, perFileTimeoutSec);
-    let scanRes;
+    let scanRes: ExecResult;
     try {
       scanRes = await runner.run({
         binaryPath: options.pin.binaryPath,

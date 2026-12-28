@@ -15,7 +15,7 @@ import {
   type GuaranteeLevel,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
-import { SastExecutionError, type CommandRunner, type SastAdapterResult, type ToolPin } from "./types";
+import { SastExecutionError, type CommandRunner, type ExecResult, type SastAdapterResult, type ToolPin } from "./types";
 
 export const GITLEAKS_MIN_VERSION = "8.24.0";
 export const GITLEAKS_DEFAULT_TIMEOUT_MS = 60_000;
@@ -239,7 +239,7 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
     };
   }
 
-  let res;
+  let res: ExecResult;
   try {
     res = await runner.run({
       binaryPath: options.pin.binaryPath,
