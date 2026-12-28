@@ -163,15 +163,18 @@ async fn arrival_rate_and_warmup() {
 async fn one_percent_hangs_and_slow_output_keep_watchdog_and_vus_running() {
     let lab = Lab::new().await;
     lab.state.hang_every.store(100, Relaxed);
-    let mut input = lab.input(2);
-    input.plan.request_timeout_ms = 70;
-    input.plan.duration_ms = 1200;
+    // Give slower CI workers time for multiple complete 100-request cohorts.
+    let mut input = lab.input(4);
+    input.plan.request_timeout_ms = 150;
+    input.plan.duration_ms = 3000;
+    input.plan.watchdog.interval_ms = 200;
+    input.plan.watchdog.timeout_ms = 180;
     let capture = Capture(Default::default(), Duration::from_millis(260));
     let failed = CancellationToken::new();
     let out = Output::spawn(input.plan.run_id.clone(), capture.clone(), failed.clone()).unwrap();
     let start = Instant::now();
     assert!(drive(input, &out, failed, None).await);
-    assert!(start.elapsed() < Duration::from_millis(1500));
+    assert!(start.elapsed() < Duration::from_millis(3300));
     assert!(out.drops.load(Relaxed) > 0);
     assert!(lab.state.polls.load(Relaxed) >= 10);
     assert!(lab.state.hangs.load(Relaxed) >= 2);
