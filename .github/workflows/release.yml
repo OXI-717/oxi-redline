@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Require one version everywhere and a commit on main
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          version="${version%%-*}"
+          test "$(node -p 'require("./package.json").version')" = "$version"
+          grep --quiet --line-regexp "version = \"$version\"" rust/Cargo.toml
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - run: npm ci --ignore-scripts
+      - run: npm run check:schemas
+      - run: npm run check:generated
+      - run: npm run check:hygiene
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx --no-install bb plugin build .
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo test --workspace --locked
+        working-directory: rust
+      # The only workflow that builds both halves: ci-ts and ci-rust stay apart.
+      - name: Start the real binaries from the plugin host
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --workspace --locked
+          npm run test:live
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            binaries: redline-engine outpost-agent
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            binaries: redline-engine outpost-agent
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            binaries: outpost-agent
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            binaries: outpost-agent
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARIES: ${{ matrix.binaries }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal --target "$TARGET"
+      - name: Build and smoke-test
+        working-directory: rust
+        run: |
+          suffix=""
+          if [[ "$TARGET" == *windows* ]]; then
+            suffix=".exe"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          mkdir ../release
+          for name in $BINARIES; do
+            cargo build --release --locked --target "$TARGET" --package "$name"
+            "target/$TARGET/release/$name$suffix" hello
+            cp "target/$TARGET/release/$name$suffix" "../release/$name-$TARGET$suffix"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.target }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # keyless signing
+      attestations: write # build provenance
+    env:
+      IDENTITY: https://github.com/${{ github.workflow_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: release
+      - run: npm ci --ignore-scripts --omit=dev
+      - name: Write binaries.json and SHA256SUMS
+        run: node scripts/build-binaries-manifest.mjs release "$GITHUB_REF_NAME" "$GITHUB_SHA" "$IDENTITY"
+      - name: Write the SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: release/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign and verify every file
+        working-directory: release
+        run: |
+          for file in *; do
+            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"
+            cosign verify-blob --bundle "$file.sigstore.json" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+          done
+          cp ../LICENSE ../NOTICE ../THIRD_PARTY_NOTICES.md .
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kind="--latest"
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then kind="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "$kind" release/*

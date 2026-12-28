@@ -1,0 +1,57 @@
+name: TypeScript
+
+on:
+  pull_request:
+    paths:
+      - 'package*.json'
+      - 'tsconfig.json'
+      - 'vitest.config.ts'
+      - 'scripts/**'
+      - 'src/**'
+      - 'skills/**'
+      - 'icons/**'
+      - 'PLUGIN_OVERVIEW.md'
+      - 'schemas/**'
+      - '.github/workflows/ci-ts.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'package*.json'
+      - 'tsconfig.json'
+      - 'vitest.config.ts'
+      - 'scripts/**'
+      - 'src/**'
+      - 'skills/**'
+      - 'icons/**'
+      - 'PLUGIN_OVERVIEW.md'
+      - 'schemas/**'
+      - '.github/workflows/ci-ts.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check that generated files are current
+        run: npm run check:generated
+      - run: npm run typecheck
+      - run: npm test
+      - name: Build the plugin
+        run: npx --no-install bb plugin build .
+      - name: Check public hygiene
+        run: npm run check:hygiene
