@@ -162,6 +162,9 @@ pub struct Call<'a> {
     /// The proxy this call goes through, and the request cap of the run.
     pub proxy: SocketAddr,
     pub budget: &'a Budget,
+    /// Runs when the attempt is over and its cause still has to be asked: the
+    /// budget wait and the second CONNECT are not part of the measured request.
+    pub attempt_over: &'a (dyn Fn() + Sync),
     pub method: HttpMethod,
     pub path: &'a str,
     pub authorization: Option<&'a SecretString>,
@@ -191,6 +194,7 @@ pub async fn request(
             let refused = error.is_connect() && !error.is_timeout();
             return Err(match classify(error) {
                 ProxyError if refused => {
+                    (call.attempt_over)();
                     call.budget.acquire().await;
                     refusal(plan, call.proxy).await
                 }

@@ -761,3 +761,41 @@ async fn an_unreachable_target_is_measured_and_not_taken_for_a_proxy_failure() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_refused_tunnel_is_measured_without_its_diagnosis() {
+    let lab = Lab::new().await;
+    // With one request per second the diagnosis waits a whole second for its
+    // turn. The last case ends the run inside that wait.
+    for (status, duration_ms, target) in [(502, 2500, true), (503, 2500, false), (502, 900, true)] {
+        let mut input = lab.input(1);
+        input.plan.websocket = None;
+        input.plan.duration_ms = duration_ms;
+        input.manifest.global_rps_cap = 1;
+        input.proxy = refusing_proxy(status).await;
+        let (_, samples) = exercise(input).await;
+        let case = format!("{status}/{duration_ms}: {samples:?}");
+        let latencies: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.name == "latency_p99")
+            .map(|sample| sample.value)
+            .collect();
+        assert!(!latencies.is_empty(), "{case}");
+        assert!(latencies.iter().all(|us| *us < 500_000.0), "{case}");
+        for sample in &samples {
+            let age: u64 = sample.labels["in_flight_max_us"].parse().unwrap();
+            assert!(age < 500_000, "{case}");
+        }
+        if duration_ms < 1000 {
+            // The attempt never got its cause, and nothing hides that.
+            assert_eq!(count(&samples, "unfinished"), 1, "{case}");
+            assert_eq!(count(&samples, "in_flight"), 0, "{case}");
+        } else if target {
+            assert_eq!(count(&samples, "proxy_errors"), 0, "{case}");
+            assert!(count(&samples, "target_errors") >= 1, "{case}");
+        } else {
+            assert_eq!(count(&samples, "proxy_errors"), 1, "{case}");
+            assert_eq!(count(&samples, "target_errors"), 0, "{case}");
+        }
+    }
+}

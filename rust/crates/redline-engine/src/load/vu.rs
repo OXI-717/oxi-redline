@@ -147,6 +147,7 @@ impl User<'_> {
                 Call {
                     proxy: self.proxy(),
                     budget: &self.run.budget,
+                    attempt_over: &|| self.run.metrics.stop(request),
                     method: HttpMethod::Post,
                     path: path.expose_secret(),
                     authorization: Some(&jwt.authorization),
@@ -217,6 +218,7 @@ impl User<'_> {
                 Call {
                     proxy: self.proxy(),
                     budget: &run.budget,
+                    attempt_over: &|| run.metrics.stop(request),
                     method: step.method,
                     path: path.expose_secret(),
                     authorization: auth.as_ref(),

@@ -140,6 +140,7 @@ async fn rate(lab: &Lab, proxy: Option<SocketAddr>, duration: Duration) -> f64 {
             transport::Call {
                 proxy: proxy.unwrap_or(lab.proxy),
                 budget: &budget,
+                attempt_over: &|| {},
                 method: HttpMethod::Get,
                 path: "/item",
                 authorization: None,
