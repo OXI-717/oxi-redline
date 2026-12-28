@@ -2,7 +2,7 @@
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CoverageView, FindingView, RunView } from "./api";
+import type { CoverageView, FindingView, RunDetailView, RunView } from "./api";
 import { CHANGED } from "./changed";
 
 const run: RunView = {
@@ -14,6 +14,26 @@ const run: RunView = {
   final_balances: null,
   created_at: "2026-01-15T11:00:00Z",
   updated_at: "2026-01-15T11:00:00Z",
+};
+const counts = { pass: 0, fail: 0, no_data: 1, not_supported: 0 };
+const detail: RunDetailView = {
+  run,
+  active: false,
+  spent_usd: 0,
+  stop_reason: null,
+  steps: [],
+  live: null,
+  events: [],
+  events_dropped: 0,
+  assessment: {
+    verdict: "incomplete",
+    complete: false,
+    clean: false,
+    open_findings: null,
+    hidden_findings: 0,
+    statement: "Incomplete coverage: this is not a clean result.",
+  },
+  coverage: counts,
 };
 const finding: FindingView = {
   finding_id: "0".repeat(64),
@@ -53,25 +73,37 @@ const rpc = {
     findings: include_hidden ? [finding, { ...finding, finding_id: "1".repeat(64), refuted_by: "human" }] : [finding],
     hidden: 1,
   }),
+  run_get: () => detail,
   coverage_list: () => ({
     entries: [entry],
-    summary: { counts: { pass: 0, fail: 0, no_data: 1, not_supported: 0 }, verdict: "incomplete" },
+    summary: {
+      counts,
+      verdict: "incomplete",
+      llm: { model_refusal: 1, provider_block: 0, evasion: 0, scope_violation: 0, failure: 0 },
+      guarantee_levels: { sandbox: 1 },
+    },
   }),
 } as never;
 
 const tab = (name: string) => fireEvent.mouseDown(slot!.getByRole("tab", { name }), { button: 0 });
 
 describe("panel", () => {
-  it("is scoped and has the three tabs", async () => {
+  it("is scoped and has the four tabs", async () => {
     const view = await open({ rpc: { runs_list: () => ({ runs: [] }) } as never });
     await view.findByText("No runs yet.");
     expect(document.querySelector('[data-bb-plugin="oxi-redline"]')).not.toBeNull();
-    expect(view.getAllByRole("tab").map((item) => item.textContent)).toEqual(["Runs", "Findings", "Coverage"]);
+    expect(view.getAllByRole("tab").map((item) => item.textContent)).toEqual([
+      "Runs",
+      "Findings",
+      "Coverage",
+      "Providers",
+    ]);
   });
 
   it("shows a disputed finding, counts hidden ones and renders text safely", async () => {
     const view = await open({ rpc });
     fireEvent.click(await view.findByRole("button", { name: `Show run ${run.run_id}` }));
+    tab("Findings");
     await view.findByText(finding.title);
     expect(document.querySelector("img")).toBeNull();
     view.getByText("disputed by a model");
@@ -83,7 +115,6 @@ describe("panel", () => {
   it("never calls incomplete coverage clean", async () => {
     const view = await open({ rpc });
     fireEvent.click(await view.findByRole("button", { name: `Show run ${run.run_id}` }));
-    await view.findByText(finding.title);
     tab("Coverage");
     await view.findByText(/not a clean result/);
     view.getByText("The model refused");
