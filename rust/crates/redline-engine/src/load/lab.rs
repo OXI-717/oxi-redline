@@ -44,6 +44,7 @@ pub struct State {
     pub ws: AtomicUsize,
     pub tagged: AtomicUsize,
     pub refreshed: AtomicUsize,
+    pub fractional_exp: AtomicBool,
     pub bearer: AtomicUsize,
     pub extracted: AtomicUsize,
     pub hangs: AtomicUsize,
@@ -183,6 +184,7 @@ async fn serve(socket: TcpStream, acceptor: TlsAcceptor, state: Arc<State>) {
             {
                 state.bearer.fetch_add(1, Relaxed);
             }
+            let fractional_exp = state.fractional_exp.load(Relaxed);
             let hang = state.hang_every.load(Relaxed);
             let delay = state.delay_every.load(Relaxed);
             let hangs = hang != 0 && n.is_multiple_of(hang);
@@ -199,7 +201,8 @@ async fn serve(socket: TcpStream, acceptor: TlsAcceptor, state: Arc<State>) {
                 let body = if refresh {
                     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
                     let exp = UNIX_EPOCH.elapsed().unwrap().as_secs() + 2;
-                    let encoded = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+                    let fraction = if fractional_exp { ".5" } else { "" };
+                    let encoded = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}{fraction}}}"#));
                     let value = ["a", &encoded, "b"].join(".");
                     format!(r#"{{"jwt":"{value}"}}"#)
                 } else {

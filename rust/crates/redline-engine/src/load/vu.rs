@@ -8,12 +8,12 @@ use std::{
 use redline_core::{SecretString, contracts::HttpMethod};
 use tokio::{
     sync::{Mutex, watch},
-    time::{sleep, sleep_until, timeout},
+    time::{sleep, sleep_until},
 };
 
 use super::{
     config::{Model, Plan, Scenario},
-    metrics::{Failure, Metrics},
+    metrics::{Arrival, Failure, Metrics, Request},
     transport::{self, Call, Tls},
 };
 
@@ -110,151 +110,152 @@ fn choose(scenarios: &[Scenario], ticket: u64) -> &Scenario {
 
 struct User<'a> {
     run: &'a Run,
+    id: u32,
     client: reqwest::Client,
-    token: watch::Sender<Option<SecretString>>,
-    refresh: Instant,
-    seed: u64,
+}
+
+// Reproducible scenario selection and jitter. Never used for credentials.
+fn draw(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
 }
 
 impl User<'_> {
-    // Reproducible scenario selection and jitter. Never used for credentials.
-    fn draw(&mut self) -> u64 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 7;
-        self.seed ^= self.seed << 17;
-        self.seed
+    async fn refresh(&self, token: watch::Sender<Option<SecretString>>) -> Result<(), Failure> {
+        let Some(jwt) = &self.run.plan.jwt else {
+            return std::future::pending().await;
+        };
+        let mut seed = u64::from(self.id) + 1;
+        let mut iteration = 0;
+        loop {
+            let path = render(&jwt.path, &variables(self.id, iteration), true)?;
+            let lead = jwt.ahead_ms + draw(&mut seed) % (jwt.jitter_ms + 1);
+            let request = Request::Refresh(self.id);
+            self.run.budget.acquire().await;
+            self.run.metrics.begin(request, None, None);
+            let result = transport::request(
+                &self.client,
+                &self.run.plan,
+                Call {
+                    method: HttpMethod::Post,
+                    path: path.expose_secret(),
+                    authorization: Some(&jwt.authorization),
+                    body: None,
+                    extract: Some(&jwt.token_pointer),
+                },
+            )
+            .await
+            .and_then(|(h2, value)| {
+                let value = value.ok_or(Failure::Target)?;
+                let deadline = transport::refresh_at(&value, lead)?;
+                Ok((h2, value, deadline))
+            });
+            self.run
+                .metrics
+                .sample(request, result.as_ref().map(|v| v.0).map_err(|e| *e));
+            let (_, value, deadline) = result?;
+            token.send_replace(Some(SecretString::new(format!(
+                "Bearer {}",
+                value.expose_secret()
+            ))));
+            iteration += 1;
+            sleep_until(deadline.into()).await;
+        }
     }
 
-    async fn send(
+    async fn iteration(
         &self,
-        call: Call<'_>,
-        scheduled: Option<Instant>,
-    ) -> Result<Option<SecretString>, Failure> {
+        scenario: &Scenario,
+        mut values: Values,
+        mut due: Option<Instant>,
+        token: &mut watch::Receiver<Option<SecretString>>,
+    ) -> Result<(), Failure> {
         let run = self.run;
-        run.budget.acquire().await;
-        let sent = Instant::now();
-        let result = timeout(
-            run.plan.timeout(),
-            transport::request(&self.client, &run.plan, call),
-        )
-        .await
-        .unwrap_or(Err(Failure::Timeout));
+        if run.plan.jwt.is_some() && token.borrow().is_none() {
+            token.changed().await.map_err(|_| Failure::Target)?;
+        }
         let expected = match run.plan.model {
             Model::Closed {
                 expected_interval_ms,
             } => Some(Duration::from_millis(expected_interval_ms)),
             Model::ArrivalRate { .. } => None,
         };
-        run.metrics.sample(
-            sent,
-            scheduled.unwrap_or(sent),
-            expected,
-            result.as_ref().map(|v| v.0).map_err(|e| *e),
-        );
-        result.map(|v| v.1)
-    }
-
-    async fn iteration(
-        &mut self,
-        mut values: Values,
-        mut due: Option<Instant>,
-    ) -> Result<(), Failure> {
-        let run = self.run;
-        let scenario = choose(&run.plan.scenarios, self.draw());
         for step in &scenario.steps {
-            if let Some(jwt) = &run.plan.jwt
-                && Instant::now() >= self.refresh
-            {
-                let path = render(&jwt.path, &values, true)?;
-                let token = self
-                    .send(
-                        Call {
-                            method: HttpMethod::Post,
-                            path: path.expose_secret(),
-                            authorization: Some(&jwt.authorization),
-                            body: None,
-                            extract: Some(&jwt.token_pointer),
-                        },
-                        due.take(),
-                    )
-                    .await?
-                    .ok_or(Failure::Target)?;
-                let lead = jwt.ahead_ms + self.draw() % (jwt.jitter_ms + 1);
-                self.refresh = transport::refresh_at(&token, lead)?;
-                self.token.send_replace(Some(SecretString::new(format!(
-                    "Bearer {}",
-                    token.expose_secret()
-                ))));
-            }
-            let auth = self.token.borrow().clone();
             let path = render(&step.path, &values, true)?;
             let body = step
                 .body
                 .as_ref()
                 .map(|s| render(s.expose_secret(), &values, false))
                 .transpose()?;
-            let result = self
-                .send(
-                    Call {
-                        method: step.method,
-                        path: path.expose_secret(),
-                        authorization: auth.as_ref(),
-                        body,
-                        extract: step.extract.as_ref().map(|e| e.pointer.as_str()),
-                    },
-                    due.take(),
-                )
-                .await?;
-            if let (Some(e), Some(value)) = (&step.extract, result) {
+            run.budget.acquire().await;
+            let auth = token.borrow().clone();
+            let request = Request::Step(self.id);
+            run.metrics.begin(request, due.take(), expected);
+            // The client owns the overall timeout (including response body)
+            // and its shorter connect timeout. No competing outer timer.
+            let result = transport::request(
+                &self.client,
+                &run.plan,
+                Call {
+                    method: step.method,
+                    path: path.expose_secret(),
+                    authorization: auth.as_ref(),
+                    body,
+                    extract: step.extract.as_ref().map(|e| e.pointer.as_str()),
+                },
+            )
+            .await;
+            run.metrics
+                .sample(request, result.as_ref().map(|v| v.0).map_err(|e| *e));
+            if let (Some(e), (_, Some(value))) = (&step.extract, result?) {
                 values.insert(e.name.clone(), value);
             }
         }
         Ok(())
     }
 
-    async fn http(mut self, id: u32) -> Result<(), Failure> {
+    async fn http(&self, mut token: watch::Receiver<Option<SecretString>>) -> Result<(), Failure> {
+        let mut seed = u64::from(self.id) + 1;
         let mut iteration = 0;
+        let mut arrival = match self.run.plan.model {
+            Model::Closed { .. } => None,
+            Model::ArrivalRate {
+                iterations_per_second: rate,
+            } => Some(Arrival {
+                next: self.run.start
+                    + Duration::from_secs_f64(f64::from(self.id) / f64::from(rate)),
+                period: Duration::from_secs_f64(f64::from(self.run.users) / f64::from(rate)),
+                iteration: 0,
+            }),
+        };
         loop {
-            let due = match self.run.plan.model {
-                Model::Closed { .. } => None,
-                Model::ArrivalRate {
-                    iterations_per_second: rate,
-                } => {
-                    let slot = u64::from(id) + iteration * u64::from(self.run.users);
-                    let scheduled =
-                        self.run.start + Duration::from_secs_f64(slot as f64 / f64::from(rate));
-                    sleep_until(scheduled.into()).await;
-                    Some(scheduled)
-                }
+            let due = if let Some(mut cursor) = arrival.take() {
+                let due = cursor.next;
+                sleep_until(due.into()).await;
+                iteration = cursor.iteration;
+                cursor.iteration += 1;
+                cursor.next += cursor.period;
+                self.run.metrics.start_iteration(self.id, cursor);
+                Some(due)
+            } else {
+                None
             };
-            let result = self.iteration(variables(id, iteration), due).await;
+            let scenario = choose(&self.run.plan.scenarios, draw(&mut seed));
+            let result = self
+                .iteration(scenario, variables(self.id, iteration), due, &mut token)
+                .await;
             if result == Err(Failure::Proxy) {
-                return Err(Failure::Proxy);
+                return result;
             }
             if result.is_err() {
                 sleep(Duration::from_millis(10)).await;
             }
-            iteration += 1;
-            if let Model::ArrivalRate {
-                iterations_per_second: rate,
-            } = self.run.plan.model
-            {
-                let slots =
-                    (self.run.start.elapsed().as_nanos() * u128::from(rate) / 1_000_000_000) as u64;
-                let next = slots
-                    .saturating_sub(u64::from(id))
-                    .div_ceil(u64::from(self.run.users));
-                if next > iteration {
-                    let period =
-                        Duration::from_secs_f64(f64::from(self.run.users) / f64::from(rate));
-                    let first = self.run.start
-                        + Duration::from_secs_f64(
-                            (u64::from(id) + iteration * u64::from(self.run.users)) as f64
-                                / f64::from(rate),
-                        );
-                    self.run.metrics.missed(first, period, next - iteration);
-                    iteration = next;
-                }
+            if due.is_some() {
+                arrival = Some(self.run.metrics.finish_iteration(self.id));
+            } else {
+                iteration += 1;
             }
         }
     }
@@ -274,9 +275,9 @@ impl Run {
             if self.plan.jwt.is_some() && token.borrow().is_none() {
                 token.changed().await.map_err(|_| Failure::Target)?;
             }
-            let auth = token.borrow_and_update().clone();
             let path = render(&spec.path, &variables(id, attempt), true)?;
             self.budget.acquire().await;
+            let auth = token.borrow_and_update().clone();
             if attempt != 0 {
                 self.metrics.ws(None, true);
             }
@@ -309,14 +310,14 @@ impl Run {
         let (token, rx) = watch::channel(None);
         let user = User {
             run: &self,
+            id,
             client,
-            token,
-            refresh: Instant::now(),
-            seed: u64::from(id) + 1,
         };
         tokio::select! {
-            result=user.http(id)=>result,
-            result=self.ws(id,rx)=>result,
+            biased;
+            result = user.refresh(token) => result,
+            result = user.http(rx.clone()) => result,
+            result = self.ws(id,rx) => result,
         }
     }
 }

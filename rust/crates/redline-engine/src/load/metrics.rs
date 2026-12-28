@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Write,
     sync::{
         Arc, Mutex,
@@ -38,6 +38,58 @@ struct Counts {
     h2: u64,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub enum Request {
+    Step(u32),
+    Refresh(u32),
+}
+
+struct Flight {
+    sent: Instant,
+    scheduled: Instant,
+    expected: Option<Duration>,
+}
+
+impl Flight {
+    fn record(&self, corrected: &mut Histogram<u64>, now: Instant) {
+        let age = now.saturating_duration_since(self.scheduled).as_micros() as u64;
+        if let Some(interval) = self.expected {
+            corrected
+                .record_correct(age.min(86_400_000_000), interval.as_micros() as u64)
+                .expect("bounded measurement");
+        } else {
+            corrected.saturating_record(age);
+        }
+    }
+}
+
+/// While a VU is busy, account for expired slots at each window boundary
+/// and once more on return. Advancing the same cursor prevents double counts.
+pub struct Arrival {
+    pub next: Instant,
+    pub period: Duration,
+    pub iteration: u64,
+}
+
+impl Arrival {
+    fn advance(&mut self, w: &mut Window, start: Instant, now: Instant) {
+        let late = now.saturating_duration_since(self.next).as_nanos();
+        if late == 0 {
+            return;
+        }
+        let n = late.div_ceil(self.period.as_nanos()) as u64;
+        w.missed(start, now, self.next, self.period, n);
+        self.next += Duration::from_nanos((self.period.as_nanos() * u128::from(n)) as u64);
+        self.iteration += n;
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    pending: HashMap<Request, Flight>,
+    arrivals: HashMap<u32, Arrival>,
+}
+
 struct Window {
     raw: Histogram<u64>,
     corrected: Histogram<u64>,
@@ -49,9 +101,14 @@ fn histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 86_400_000_000, 3).expect("fixed histogram bounds")
 }
 
+struct State {
+    window: Window,
+    activity: Activity,
+}
+
 pub struct Metrics {
     start: Instant,
-    window: Mutex<Window>,
+    state: Mutex<State>,
     pub successes: AtomicU64,
 }
 
@@ -59,46 +116,78 @@ impl Metrics {
     pub fn new(start: Instant) -> Self {
         Self {
             start,
-            window: Mutex::new(Window {
-                raw: histogram(),
-                corrected: histogram(),
-                freshness: histogram(),
-                counts: Counts::default(),
+            state: Mutex::new(State {
+                window: Window {
+                    raw: histogram(),
+                    corrected: histogram(),
+                    freshness: histogram(),
+                    counts: Counts::default(),
+                },
+                activity: Activity::default(),
             }),
             successes: AtomicU64::new(0),
         }
     }
 
-    pub fn sample(
-        &self,
-        sent: Instant,
-        scheduled: Instant,
-        expected: Option<Duration>,
-        result: Result<bool, Failure>,
-    ) {
-        // Ignore an in-flight warm-up request even if it finishes after the boundary.
-        if sent < self.start {
+    pub fn start_iteration(&self, id: u32, next: Arrival) {
+        self.state
+            .lock()
+            .expect("metrics")
+            .activity
+            .arrivals
+            .insert(id, next);
+    }
+
+    pub fn finish_iteration(&self, id: u32) -> Arrival {
+        let mut state = self.state.lock().expect("metrics");
+        let mut schedule = state.activity.arrivals.remove(&id).expect("active arrival");
+        schedule.advance(&mut state.window, self.start, Instant::now());
+        schedule
+    }
+
+    pub fn begin(&self, request: Request, due: Option<Instant>, expected: Option<Duration>) {
+        let mut state = self.state.lock().expect("metrics");
+        let sent = Instant::now();
+        state.activity.pending.insert(
+            request,
+            Flight {
+                sent,
+                scheduled: due.unwrap_or(sent).max(self.start),
+                expected,
+            },
+        );
+    }
+
+    pub fn sample(&self, request: Request, result: Result<bool, Failure>) {
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("metrics");
+        let flight = state
+            .activity
+            .pending
+            .remove(&request)
+            .expect("registered request");
+        let w = &mut state.window;
+        // Warm-up latency stays out of the measured distribution. Fatal
+        // failures are still reported even if measurement never starts.
+        if flight.sent < self.start {
+            match result {
+                Err(Failure::Proxy) => w.counts.proxy_errors += 1,
+                Err(_) if matches!(request, Request::Refresh(_)) => w.counts.errors += 1,
+                _ => {}
+            }
             return;
         }
-        let now = Instant::now();
-        let raw = now.duration_since(sent).as_micros() as u64;
-        let corrected = now.duration_since(scheduled).as_micros() as u64;
-        let mut w = self.window.lock().expect("metrics");
-        w.raw.saturating_record(raw);
-        if let Some(interval) = expected {
-            w.corrected
-                .record_correct(corrected.min(86_400_000_000), interval.as_micros() as u64)
-                .expect("bounded measurement");
-        } else {
-            // In open loop the schedule already includes queuing delay.
-            w.corrected.saturating_record(corrected);
-        }
+        w.raw
+            .saturating_record(now.duration_since(flight.sent).as_micros() as u64);
+        flight.record(&mut w.corrected, now);
         let c = &mut w.counts;
         c.requests += 1;
 
         match result {
             Ok(h2) => {
-                self.successes.fetch_add(1, Ordering::Relaxed);
+                if matches!(request, Request::Step(_)) {
+                    self.successes.fetch_add(1, Ordering::Relaxed);
+                }
                 c.h2 += u64::from(h2);
             }
             Err(Failure::Proxy) => c.proxy_errors += 1,
@@ -110,49 +199,31 @@ impl Metrics {
         }
     }
 
-    /// Reconstruct the waits for arrival slots that expired while this VU
-    /// was busy. Use weighted midpoints for long gaps to bound work per stall.
-    pub fn missed(&self, first: Instant, period: Duration, mut n: u64) {
-        let now = Instant::now();
-        if first >= now || now < self.start || n == 0 {
-            return;
-        }
-        let step = period.as_nanos();
-        let skipped = self
-            .start
-            .saturating_duration_since(first)
-            .as_nanos()
-            .div_ceil(step);
-        n = n.saturating_sub(skipped as u64);
-        if n == 0 {
-            return;
-        }
-        let oldest = now
-            .duration_since(first)
-            .as_nanos()
-            .saturating_sub(skipped * step);
-        let mut w = self.window.lock().expect("metrics");
-        w.counts.missed += n;
-        let width = n.div_ceil(512);
-        let mut offset = 0;
-        while offset < n {
-            let count = width.min(n - offset);
-            let midpoint = offset + (count - 1) / 2;
-            let wait = oldest.saturating_sub(u128::from(midpoint) * step);
-            w.corrected.saturating_record_n((wait / 1000) as u64, count);
-            offset += count;
-        }
+    #[cfg(test)]
+    pub fn missed(&self, first: Instant, period: Duration, n: u64) {
+        self.state.lock().expect("metrics").window.missed(
+            self.start,
+            Instant::now(),
+            first,
+            period,
+            n,
+        );
     }
 
     pub fn proxy_failed(&self) {
-        self.window.lock().expect("metrics").counts.proxy_errors += 1;
+        self.state
+            .lock()
+            .expect("metrics")
+            .window
+            .counts
+            .proxy_errors += 1;
     }
 
     pub fn ws(&self, age_us: Option<u64>, reconnect: bool) {
         if Instant::now() < self.start {
             return;
         }
-        let mut w = self.window.lock().expect("metrics");
+        let w = &mut self.state.lock().expect("metrics").window;
         if reconnect {
             w.counts.reconnects += 1
         } else if let Some(age) = age_us {
@@ -163,10 +234,41 @@ impl Metrics {
     }
 
     pub fn snapshot(&self, window_ms: u32) -> OnMetric {
-        let mut w = self.window.lock().expect("metrics");
+        self.capture(window_ms, false)
+    }
+
+    pub fn terminal(&self, window_ms: u32) -> OnMetric {
+        self.capture(window_ms, true)
+    }
+
+    fn capture(&self, window_ms: u32, terminal: bool) -> OnMetric {
+        let mut state = self.state.lock().expect("metrics");
+        let State {
+            window: w,
+            activity,
+        } = &mut *state;
+        let now = Instant::now();
+        for cursor in activity.arrivals.values_mut() {
+            cursor.advance(w, self.start, now);
+        }
+        let mut in_flight = 0;
+        let mut max_age = 0;
+        // Include a request that crossed the warm-up boundary only for
+        // the time it has been blocking a VU during measurement.
+        for flight in activity.pending.values().filter(|_| now >= self.start) {
+            in_flight += 1;
+            max_age =
+                max_age.max(now.duration_since(flight.sent.max(self.start)).as_micros() as u64);
+            if terminal {
+                flight.record(&mut w.corrected, now);
+            }
+        }
         let c = std::mem::take(&mut w.counts);
         let mut labels: BTreeMap<String, String> = [
             ("requests", c.requests),
+            ("in_flight", in_flight),
+            ("in_flight_max_us", max_age),
+            ("unfinished", if terminal { in_flight } else { 0 }),
             ("http2", c.h2),
             ("target_errors", c.errors),
             ("proxy_errors", c.proxy_errors),
@@ -185,13 +287,15 @@ impl Metrics {
                 w.freshness.value_at_quantile(0.99).to_string(),
             );
         }
-        let (name, unit, value) = if w.raw.is_empty() {
-            ("requests", "count", 0.)
-        } else {
+        if !w.raw.is_empty() {
             labels.insert(
                 "p99_raw_us".into(),
                 w.raw.value_at_quantile(0.99).to_string(),
             );
+        }
+        let (name, unit, value) = if w.corrected.is_empty() {
+            ("requests", "count", 0.)
+        } else {
             labels.insert(
                 "p50_us".into(),
                 w.corrected.value_at_quantile(0.5).to_string(),
@@ -221,8 +325,50 @@ impl Metrics {
     }
 }
 
+impl Window {
+    /// Reconstruct the waits for arrival slots that expired while this VU
+    /// was busy. Use weighted midpoints for long gaps to bound work per stall.
+    fn missed(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        first: Instant,
+        period: Duration,
+        mut n: u64,
+    ) {
+        if first >= now || now < start || n == 0 {
+            return;
+        }
+        let step = period.as_nanos();
+        let skipped = start
+            .saturating_duration_since(first)
+            .as_nanos()
+            .div_ceil(step);
+        n = n.saturating_sub(skipped as u64);
+        if n == 0 {
+            return;
+        }
+        let oldest = now
+            .duration_since(first)
+            .as_nanos()
+            .saturating_sub(skipped * step);
+        self.counts.missed += n;
+        let width = n.div_ceil(512);
+        let mut offset = 0;
+        while offset < n {
+            let count = width.min(n - offset);
+            let midpoint = offset + (count - 1) / 2;
+            let wait = oldest.saturating_sub(u128::from(midpoint) * step);
+            self.corrected
+                .saturating_record_n((wait / 1000) as u64, count);
+            offset += count;
+        }
+    }
+}
+
 pub struct Output {
     tx: mpsc::SyncSender<OnMetric>,
+    tail: mpsc::SyncSender<OnMetric>,
     pub drops: Arc<AtomicU64>,
     done: mpsc::Receiver<bool>,
     outcome: mpsc::Sender<CommitOutcome>,
@@ -235,6 +381,7 @@ impl Output {
         failed: CancellationToken,
     ) -> Check<Self> {
         let (tx, rx) = mpsc::sync_channel::<OnMetric>(1);
+        let (tail, tail_rx) = mpsc::sync_channel(1);
         let (outcome, finish) = mpsc::channel();
         let (status, done) = mpsc::channel();
         let drops = Arc::new(AtomicU64::new(0));
@@ -248,7 +395,7 @@ impl Output {
                 };
                 let mut seq = 1;
                 let mut next = Instant::now();
-                for mut sample in rx {
+                for mut sample in rx.into_iter().chain(tail_rx) {
                     thread::sleep(next.saturating_duration_since(Instant::now()));
                     sample.seq = seq;
                     sample.run_id = run_id.clone();
@@ -280,6 +427,7 @@ impl Output {
             .map_err(|_| "cannot start metric writer")?;
         Ok(Self {
             tx,
+            tail,
             drops,
             done,
             outcome,
@@ -297,6 +445,14 @@ impl Output {
         }
     }
 
+    // A reserved slot prevents a full lossy queue from hiding the final
+    // in-flight observations. The same writer applies the 10 Hz bound.
+    pub fn submit_tail(&self, sample: OnMetric) -> Check<()> {
+        self.tail
+            .try_send(sample)
+            .map_err(|_| "terminal metric unavailable")
+    }
+
     pub fn finish(self, completed: bool) -> bool {
         let _ = self.outcome.send(if completed {
             CommitOutcome::Completed
@@ -304,6 +460,7 @@ impl Output {
             CommitOutcome::Aborted
         });
         drop(self.tx);
+        drop(self.tail);
         self.done.recv_timeout(Duration::from_millis(350)) == Ok(true)
     }
 }

@@ -94,6 +94,21 @@ async fn drive(
     failed: CancellationToken,
     fuse: Option<&Fuse>,
 ) -> bool {
+    #[cfg(unix)]
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        return false;
+    };
+    let interrupt = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(interrupt);
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::new();
     let (ticks, mut rx) = watch::channel((Instant::now(), Health::Starting));
@@ -123,8 +138,6 @@ async fn drive(
     let mut launched = false;
     let mut last = measured;
     let mut heartbeat = start;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
     let completed = loop {
         // Merge a short tail into the last window. The protocol has a 100 ms
         // minimum and scheduling jitter must not silently erase final samples.
@@ -193,13 +206,15 @@ async fn drive(
     let elapsed = Instant::now().saturating_duration_since(last);
     // An abort can land just after a rotation. Preserve its error even when
     // the partial window is shorter than the minimum v1 reporting interval.
-    let mut tail = run.metrics.snapshot(milliseconds(elapsed));
+    let mut tail = run.metrics.terminal(milliseconds(elapsed));
     if elapsed < Duration::from_millis(100) {
         tail.labels
             .insert("partial_ms".into(), elapsed.as_millis().to_string());
     }
-    if (elapsed > Duration::ZERO || tail.labels["proxy_errors"] != "0")
-        && output.submit(tail).is_err()
+    if (elapsed > Duration::ZERO
+        || tail.labels["proxy_errors"] != "0"
+        || tail.labels["target_errors"] != "0")
+        && output.submit_tail(tail).is_err()
     {
         return false;
     }

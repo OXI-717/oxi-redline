@@ -74,20 +74,23 @@ impl Document {
 }
 
 fn classify(error: reqwest::Error) -> Failure {
-    if error.is_timeout() {
-        return Timeout;
-    }
+    // A CONNECT timeout is also a timeout according to reqwest. Never
+    // re-enter the scenario loop on a dead tunnel.
     if error.is_connect() {
         let mut source = std::error::Error::source(&error);
         while let Some(e) = source {
-            if e.is::<rustls::Error>() {
+            if e.is::<rustls::Error>()
+                || e.downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .is_some_and(|inner| inner.is::<rustls::Error>())
+            {
                 return Target;
             }
             source = e.source();
         }
         return ProxyError;
     }
-    Target
+    if error.is_timeout() { Timeout } else { Target }
 }
 
 #[expect(deprecated, reason = "use the same ring backend as reqwest 0.12")]
@@ -143,6 +146,7 @@ impl Tls {
             .pool_max_idle_per_host(1)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(plan.timeout() / 2)
             .timeout(plan.timeout())
     }
 }
@@ -214,6 +218,9 @@ pub fn refresh_at(token: &SecretString, lead_ms: u64) -> Result<Instant, Failure
     let remaining = Duration::from_secs(exp)
         .checked_sub(now + Duration::from_millis(lead_ms))
         .ok_or(Target)?;
+    if remaining.is_zero() {
+        return Err(Target);
+    }
     Instant::now().checked_add(remaining).ok_or(Target)
 }
 

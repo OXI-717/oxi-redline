@@ -165,16 +165,18 @@ async fn one_percent_hangs_and_slow_output_keep_watchdog_and_vus_running() {
     lab.state.hang_every.store(100, Relaxed);
     // Give slower CI workers time for multiple complete 100-request cohorts.
     let mut input = lab.input(4);
-    input.plan.request_timeout_ms = 150;
-    input.plan.duration_ms = 3000;
-    input.plan.watchdog.interval_ms = 200;
-    input.plan.watchdog.timeout_ms = 180;
+    // The connect half of the timeout must accommodate eight concurrent
+    // debug-mode TLS handshakes before any synthetic stalls are injected.
+    input.plan.request_timeout_ms = 600;
+    input.plan.duration_ms = 4500;
+    input.plan.watchdog.interval_ms = 400;
+    input.plan.watchdog.timeout_ms = 350;
     let capture = Capture(Default::default(), Duration::from_millis(260));
     let failed = CancellationToken::new();
     let out = Output::spawn(input.plan.run_id.clone(), capture.clone(), failed.clone()).unwrap();
     let start = Instant::now();
     assert!(drive(input, &out, failed, None).await);
-    assert!(start.elapsed() < Duration::from_millis(3300));
+    assert!(start.elapsed() < Duration::from_millis(4800));
     assert!(out.drops.load(Relaxed) > 0);
     assert!(lab.state.polls.load(Relaxed) >= 10);
     assert!(lab.state.hangs.load(Relaxed) >= 2);
@@ -274,7 +276,8 @@ fn skipped_arrivals_are_counted_in_corrected_p99_only() {
     let now = Instant::now();
     let metrics = Metrics::new(now - Duration::from_secs(1));
     for _ in 0..125 {
-        metrics.sample(now, now, None, Ok(true));
+        metrics.begin(metrics::Request::Step(0), None, None);
+        metrics.sample(metrics::Request::Step(0), Ok(true));
     }
     metrics.missed(
         now - Duration::from_millis(500),
@@ -300,4 +303,201 @@ async fn immediate_connect_refusal_is_visible_in_the_terminal_window() {
     assert_eq!(count(&samples, "proxy_errors"), 1);
     assert_eq!(count(&samples, "target_errors"), 0);
     assert_eq!(lab.state.http.load(Relaxed), 0);
+}
+
+#[test]
+fn regression_corrected_only_window() {
+    let now = Instant::now();
+    let metrics = Metrics::new(now - Duration::from_secs(1));
+    metrics.missed(
+        now - Duration::from_millis(500),
+        Duration::from_millis(1),
+        500,
+    );
+    let sample = metrics.snapshot(1000);
+    assert_eq!(sample.name, "latency_p99");
+    assert!((480_000.0..550_000.0).contains(&sample.value));
+    assert!(sample.labels.contains_key("p50_us"));
+    assert!(!sample.labels.contains_key("p99_raw_us"));
+}
+
+#[tokio::test]
+async fn regression_hanging_request_survives_windows_and_shutdown() {
+    for arrival in [true, false] {
+        let lab = Lab::new().await;
+        lab.state.hang_every.store(4, Relaxed);
+        let mut input = lab.input(1);
+        input.plan.websocket = None;
+        input.plan.duration_ms = 1200;
+        input.plan.window_ms = 250;
+        input.plan.request_timeout_ms = 10_000;
+        if arrival {
+            input.plan.model = config::Model::ArrivalRate {
+                iterations_per_second: 50,
+            };
+        }
+        let (_, samples) = exercise(input).await;
+        let (last, earlier) = samples.split_last().unwrap();
+        assert_eq!(count(&samples, "requests"), 3);
+        assert!(
+            earlier
+                .iter()
+                .any(|m| m.labels.get("in_flight").is_some_and(|s| s == "1"))
+        );
+        assert_eq!(count(&samples, "unfinished"), 1);
+        assert_eq!(last.labels["unfinished"], "1");
+        assert!(last.labels["in_flight_max_us"].parse::<u64>().unwrap() > 750_000);
+        assert!(last.value > 700_000.0);
+        if arrival {
+            assert!(count(earlier, "missed_arrivals") > 10);
+            assert!((40..=59).contains(&count(&samples, "missed_arrivals")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_stalled_connect_aborts_once() {
+    let lab = Lab::new().await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mut input = lab.input(1);
+    input.proxy = listener.local_addr().unwrap();
+    input.plan.websocket = None;
+    input.plan.request_timeout_ms = 150;
+    input.plan.duration_ms = 1200;
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            n.fetch_add(1, Relaxed);
+            held.push(socket);
+        }
+    });
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(accepted.load(Relaxed), 1);
+    assert_eq!(count(&samples, "proxy_errors"), 1);
+    assert_eq!(count(&samples, "timeouts"), 0);
+}
+
+#[tokio::test]
+async fn regression_proxy_failure_during_warmup() {
+    let lab = Lab::new().await;
+    let mut input = lab.input(1);
+    input.plan.websocket = None;
+    input.plan.proxy_authorization = None;
+    input.plan.warmup_ms = 1000;
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(count(&samples, "proxy_errors"), 1);
+    assert_eq!(count(&samples, "requests"), 0);
+}
+
+#[tokio::test]
+async fn regression_target_certificate_is_not_a_proxy_failure() {
+    let lab = Lab::new().await;
+    let mut input = lab.input(1);
+    input.plan.websocket = None;
+    input.tls = Tls::new(rustls::RootCertStore::empty());
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(count(&samples, "proxy_errors"), 0);
+    assert!(count(&samples, "target_errors") > 0);
+}
+
+fn refresh(ahead_ms: u64) -> config::Refresh {
+    config::Refresh {
+        path: "/refresh".into(),
+        token_pointer: "/jwt".into(),
+        authorization: marker().into(),
+        ahead_ms,
+        jitter_ms: 0,
+    }
+}
+
+#[tokio::test]
+async fn regression_unusable_token_aborts_without_retry() {
+    for fractional in [false, true] {
+        let lab = Lab::new().await;
+        let mut input = lab.input(1);
+        lab.state.fractional_exp.store(fractional, Relaxed);
+        input.plan.jwt = Some(refresh(if fractional { 300 } else { 3000 }));
+        let (ok, samples) = exercise(input).await;
+        assert!(!ok);
+        assert_eq!(lab.state.refreshed.load(Relaxed), 1);
+        assert_eq!(lab.state.http.load(Relaxed), 1);
+        assert_eq!(lab.state.ws.load(Relaxed), 0);
+        assert_eq!(count(&samples, "target_errors"), 1);
+    }
+}
+
+#[tokio::test]
+async fn regression_refresh_alone_is_not_success() {
+    let lab = Lab::new().await;
+    lab.state.hang_every.store(2, Relaxed);
+    let mut input = lab.input(1);
+    input.plan.jwt = Some(refresh(100));
+    input.plan.websocket = None;
+    let (ok, _) = exercise(input).await;
+    assert_eq!(lab.state.refreshed.load(Relaxed), 1);
+    assert_eq!(lab.state.hangs.load(Relaxed), 1);
+    assert!(!ok);
+}
+
+#[tokio::test]
+async fn regression_refresh_during_idle_slots_reopens_ws() {
+    let lab = Lab::new().await;
+    let mut input = lab.input(4);
+    input.plan.duration_ms = 2100;
+    input.plan.model = config::Model::ArrivalRate {
+        iterations_per_second: 1,
+    };
+    input.plan.jwt = Some(refresh(750));
+    let (ok, samples) = exercise(input).await;
+    assert!(ok);
+    assert!(lab.state.refreshed.load(Relaxed) >= 8);
+    assert!(lab.state.ws.load(Relaxed) >= 8);
+    assert!(count(&samples, "ws_reconnects") >= 4);
+}
+
+#[test]
+fn regression_terminal_window_has_a_reserved_output_slot() {
+    let capture = Capture::default();
+    let out = Output::spawn(
+        "run_local001".into(),
+        capture.clone(),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let metrics = Metrics::new(Instant::now());
+    let sample = metrics.snapshot(100);
+    for _ in 0..10 {
+        out.submit(sample.clone()).unwrap();
+    }
+    let dropped = out.drops.load(Relaxed);
+    assert!(dropped > 0);
+    metrics.begin(metrics::Request::Step(1), None, None);
+    out.submit_tail(metrics.terminal(100)).unwrap();
+    assert!(out.finish(false));
+    let samples = decode(&capture.0.lock().unwrap());
+    assert_eq!(samples.last().unwrap().metrics_dropped, dropped);
+    assert_eq!(count(&samples, "unfinished"), 1);
+}
+
+#[tokio::test]
+async fn regression_refresh_during_stalled_step_uses_existing_h2_connection() {
+    let lab = Lab::new().await;
+    lab.state.hang_every.store(2, Relaxed);
+    let mut input = lab.input(1);
+    input.plan.duration_ms = 1800;
+    input.plan.request_timeout_ms = 5000;
+    input.plan.jwt = Some(refresh(700));
+    input.plan.websocket = None;
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(lab.state.h2.load(Relaxed), 1);
+    assert!(lab.state.refreshed.load(Relaxed) >= 2);
+    assert!(count(&samples, "unfinished") >= 1);
 }
