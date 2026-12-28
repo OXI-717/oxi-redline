@@ -132,9 +132,10 @@ pub fn report_evidence(json: &str) -> Result<Vec<String>, ()> {
             ));
         }
     } else {
-        // Without that proof only real findings are reported, so a clean
-        // report stays `no_data` instead of passing on nothing.
-        for severity in SEVERITIES {
+        // Without that proof only findings that fail the module are reported.
+        // Lower severities alone must not look like a clean OS scan, so the
+        // module stays `no_data`.
+        for severity in ["critical", "high"] {
             if report.counts.get(severity).is_some_and(|count| *count > 0) {
                 lines.push(format!("finding {severity} {}", report.counts[severity]));
             }
@@ -638,6 +639,35 @@ mod tests {
             lines.push("bundle_signature invalid".to_owned());
             let report = check(&lines, 100).expect("valid");
             assert_eq!(report.status, Status::Fail, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn an_unproven_scan_keeps_findings_that_fail_and_never_passes() {
+        let now = 1_000_000;
+        let evaluate = |report: &str| {
+            let mut lines = healthy(now);
+            lines.retain(|line| !line.starts_with("finding "));
+            lines.extend(report_evidence(report).expect("report"));
+            check(&lines, now).expect("valid").status
+        };
+        let language_only = |severity: &str| {
+            format!(
+                r#"{{"SchemaVersion":2,"Results":[{{"Class":"lang-pkgs","Packages":[{{"Name":"a"}}],"Vulnerabilities":[{{"Severity":"{severity}"}}]}}]}}"#
+            )
+        };
+        let end_of_life = |severity: &str| {
+            format!(
+                r#"{{"SchemaVersion":2,"Metadata":{{"OS":{{"Family":"debian","Name":"8","EOSL":true}}}},"Results":[{{"Class":"os-pkgs","Packages":[{{"Name":"a"}}],"Vulnerabilities":[{{"Severity":"{severity}"}}]}}]}}"#
+            )
+        };
+        for report in [&language_only as &dyn Fn(&str) -> String, &end_of_life] {
+            for severity in ["LOW", "MEDIUM", "UNKNOWN"] {
+                assert_eq!(evaluate(&report(severity)), Status::NoData, "{severity}");
+            }
+            for severity in ["HIGH", "CRITICAL"] {
+                assert_eq!(evaluate(&report(severity)), Status::Fail, "{severity}");
+            }
         }
     }
 }

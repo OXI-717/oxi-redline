@@ -220,11 +220,30 @@ fn text_has_failure(text: &str) -> bool {
     lower.contains("error") || lower.contains("failed") || lower.contains("failure")
 }
 
+/// A `verify` section whose error counters have not been read yet.
+#[derive(Clone, Copy)]
+enum Section {
+    Archive,
+    Backup,
+    Unverified,
+}
+
+/// The two numbers of `... checked: <n>, total valid ...: <m>`.
+fn checked_and_valid(line: &str, checked: &str, valid: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| {
+        line.split(", ")
+            .find_map(|part| part.strip_prefix(name))
+            .and_then(|count| count.trim().parse::<u64>().ok())
+    };
+    Some((field(checked)?, field(valid)?))
+}
+
 /// Parses `pgbackrest verify --output=text --verbose` output: a top-level
-/// `status:` line plus per-backup and per-archive sections. `status: ok` alone
-/// is not enough, because pgBackRest also reports it for an empty repository:
-/// a pass needs at least one verified backup, its WAL archive and zero
-/// `missing`/invalid counts.
+/// `status:` line, then one section per WAL archive and per backup, each
+/// followed by its error counters. `status: ok` alone is not enough, because
+/// pgBackRest also reports it for an empty repository. A pass needs a verified
+/// WAL archive and a `valid` backup, and zero counters for every section that
+/// checked files.
 fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
     let lines: Vec<_> = stdout
         .lines()
@@ -236,57 +255,84 @@ fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
     }
     let mut ok = false;
     let mut adverse = false;
-    let mut verified_backups = 0u64;
+    let mut incomplete = false;
     let mut empty_repository = false;
-    let mut no_archive = false;
+    let mut archive_verified = false;
+    let mut backup_verified = false;
+    let mut awaiting: Option<Section> = None;
     for line in lines {
         if line == "status: ok" {
             ok = true;
         } else if line == "no archives or backups exist in the repo" || line == "backup: none found"
         {
             empty_repository = true;
-        } else if line == "archiveId: none found" {
-            no_archive = true;
-        } else if let Some(rest) = line.split("status:").nth(1) {
-            // Per-backup sections: `valid`, `in-progress`, `invalid`,
-            // `manifest missing`.
-            let mut fields = rest.split(',').map(str::trim);
-            match fields.next() {
-                Some("valid") => {
-                    let checked = fields
-                        .find_map(|field| field.strip_prefix("total files checked:"))
-                        .and_then(|count| count.trim().parse::<u64>().ok());
-                    if checked.is_some_and(|count| count > 0) {
-                        verified_backups += 1;
-                    }
+        } else if line.starts_with("archiveId:") {
+            incomplete |= awaiting.take().is_some();
+            match checked_and_valid(line, "total WAL checked:", "total valid WAL:") {
+                Some((0, _)) => {}
+                Some((checked, valid)) => {
+                    adverse |= valid != checked;
+                    awaiting = Some(Section::Archive);
                 }
-                Some("in-progress") => {}
-                _ => adverse = true,
+                // `archiveId: none found` carries no counts.
+                None => incomplete |= line != "archiveId: none found",
             }
-        } else {
-            for segment in line.split(", ") {
-                let Some((name, value)) = segment.split_once(':') else {
-                    continue;
-                };
-                if matches!(
-                    name.trim(),
-                    "missing" | "checksum invalid" | "size invalid" | "other"
-                ) && value.trim().parse::<u64>() != Ok(0)
+        } else if line.starts_with("backup:") {
+            incomplete |= awaiting.take().is_some();
+            // `valid`, `in-progress`, `invalid` or `manifest missing`.
+            let status = line
+                .split_once("status:")
+                .and_then(|(_, rest)| rest.split(',').next())
+                .map(str::trim);
+            let counts = checked_and_valid(line, "total files checked:", "total valid files:");
+            let valid_backup = status == Some("valid");
+            adverse |= !matches!(status, Some("valid" | "in-progress"));
+            match counts {
+                Some((0, _)) => {}
+                Some((checked, valid)) => {
+                    adverse |= valid_backup && valid != checked;
+                    awaiting = Some(if valid_backup {
+                        Section::Backup
+                    } else {
+                        Section::Unverified
+                    });
+                }
+                None => incomplete = true,
+            }
+        } else if line.starts_with("missing:") || line.starts_with("checksum invalid:") {
+            let mut zeros = 0;
+            for name in ["missing:", "checksum invalid:", "size invalid:", "other:"] {
+                match line
+                    .split(", ")
+                    .find_map(|part| part.strip_prefix(name))
+                    .map(|count| count.trim().parse::<u64>())
                 {
-                    adverse = true;
+                    Some(Ok(0)) => zeros += 1,
+                    Some(_) => adverse = true,
+                    None => {}
+                }
+            }
+            if zeros == 4 {
+                match awaiting.take() {
+                    Some(Section::Archive) => archive_verified = true,
+                    Some(Section::Backup) => backup_verified = true,
+                    Some(Section::Unverified) | None => {}
                 }
             }
         }
     }
+    incomplete |= awaiting.is_some();
     if adverse {
         (Status::Fail, "verify_failed")
     } else if !ok {
         (Status::NoData, "unparsed_output")
     } else if empty_repository {
         (Status::Fail, "no_backups")
-    } else if verified_backups == 0 {
+    } else if incomplete {
+        (Status::NoData, "verify_incomplete")
+    } else if !backup_verified {
         (Status::NoData, "no_verified_backup")
-    } else if no_archive {
+    } else if !archive_verified {
         (Status::NoData, "no_wal_archive")
     } else {
         (Status::Pass, "verified")
@@ -477,7 +523,7 @@ mod tests {
     }
     #[test]
     fn adapter_parsers_do_not_echo_tool_output() {
-        let verified = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
+        let verified = "stanza: synthetic\nstatus: ok\n  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
         let report = adapter_report("pgbackrest", verified, true, 10).expect("report");
         assert!(report.is_pass());
         let report =
@@ -504,7 +550,7 @@ mod tests {
         let args = pgbackrest_args("synthetic").expect("args");
         assert!(args.contains(&"--output=text".to_owned()));
         assert!(args.contains(&"--verbose".to_owned()));
-        let healthy = "stanza: synthetic\nstatus: ok\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
+        let healthy = "stanza: synthetic\nstatus: ok\n  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\n";
         let report = adapter_report("pgbackrest", healthy, true, 10).expect("report");
         assert!(report.is_pass());
         // Output without a verify status is not a clean verdict.
@@ -554,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             verdict(&format!(
-                "{archive}\n  backup: 20240101-000001F, status: in-progress, total files checked: 1, total valid files: 1"
+                "{archive}\n  backup: 20240101-000001F, status: in-progress, total files checked: 1, total valid files: 1\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0"
             )),
             (Status::NoData, "no_verified_backup")
         );
@@ -564,5 +610,58 @@ mod tests {
             (Status::NoData, "no_wal_archive")
         );
         assert_eq!(verdict(&format!("{archive}{backup}")).0, Status::Pass);
+    }
+
+    #[test]
+    fn pgbackrest_needs_confirmed_wal_and_zero_counters() {
+        let verdict = |sections: &[&str]| {
+            let text = format!("stanza: synthetic\nstatus: ok\n{}\n", sections.join("\n"));
+            let report = adapter_report("pgbackrest", &text, true, 100).expect("report");
+            (report.status, report.reason)
+        };
+        let wal = "  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3";
+        let backup = "  backup: 20240101-000001F, status: valid, total files checked: 1, total valid files: 1";
+        let zero = "    missing: 0, checksum invalid: 0, size invalid: 0, other: 0";
+        assert_eq!(verdict(&[wal, zero, backup, zero]).0, Status::Pass);
+        // No WAL section and no counters at all.
+        assert_eq!(verdict(&[backup]), (Status::NoData, "verify_incomplete"));
+        assert_eq!(verdict(&[backup, zero]), (Status::NoData, "no_wal_archive"));
+        assert_eq!(
+            verdict(&[
+                "  archiveId: 16-1, total WAL checked: 0, total valid WAL: 0",
+                backup,
+                zero
+            ]),
+            (Status::NoData, "no_wal_archive")
+        );
+        // A section without its counters is not confirmed.
+        assert_eq!(
+            verdict(&[wal, backup, zero]),
+            (Status::NoData, "verify_incomplete")
+        );
+        assert_eq!(
+            verdict(&[wal, zero, backup]),
+            (Status::NoData, "verify_incomplete")
+        );
+        assert_eq!(
+            verdict(&[wal, "    missing: 0", backup, zero]),
+            (Status::NoData, "verify_incomplete")
+        );
+        // Fewer valid files than checked is a failure even with zero counters.
+        for short in [
+            [
+                wal.replace("valid WAL: 3", "valid WAL: 2"),
+                backup.to_owned(),
+            ],
+            [
+                wal.to_owned(),
+                backup.replace("valid files: 1", "valid files: 0"),
+            ],
+        ] {
+            assert_eq!(
+                verdict(&[&short[0], zero, &short[1], zero]),
+                (Status::Fail, "verify_failed")
+            );
+        }
     }
 }

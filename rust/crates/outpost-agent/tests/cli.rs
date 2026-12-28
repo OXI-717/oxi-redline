@@ -644,7 +644,7 @@ fn read_only_adapters_launch_with_strict_arguments() {
         &dir,
         "trivy",
         &format!(
-            "case \"$1\" in --version) printf 'Version: 0.72.0\\n' ;; *) printf '%s\\n' \"$@\" > '{}' ; printf '%s' '{{\"Results\":[{{\"Vulnerabilities\":[{{\"Severity\":\"LOW\"}}]}}]}}' ;; esac",
+            "case \"$1\" in --version) printf 'Version: 0.72.0\\n' ;; *) printf '%s\\n' \"$@\" > '{}' ; printf '%s' '{{\"Results\":[{{\"Class\":\"os-pkgs\",\"Packages\":[{{\"Name\":\"a\"}}],\"Vulnerabilities\":[{{\"Severity\":\"LOW\"}}]}}]}}' ;; esac",
             trivy_log.display()
         ),
     );
@@ -718,7 +718,7 @@ fn read_only_adapters_launch_with_strict_arguments() {
         &dir,
         "pgbackrest",
         &format!(
-            "printf '%s\\n' \"$@\" > '{}'\nprintf 'stanza: synthetic\\nstatus: ok\\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\\n'",
+            "printf '%s\\n' \"$@\" > '{}'\nprintf 'stanza: synthetic\\nstatus: ok\\n  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3\\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0\\n'",
             pg_log.display()
         ),
     );
@@ -1662,4 +1662,19 @@ fn ad_collector_reports_only_what_it_could_read() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(json_lines(&output)[0]["status"], "no_data");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_inserted_accept_in_front_of_the_drop_never_passes() {
+    let input = "runtime docker\n\
+                 cap_net_admin present\n\
+                 v4 -A DOCKER-USER -j DROP\n\
+                 v4 -I DOCKER-USER -j ACCEPT\n\
+                 v6 -A DOCKER-USER -j DROP\n\
+                 conntrack max 100 count 1\n";
+    let output = run_stdin(&["check", "--module", "docker-user"], input);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = &json_lines(&output)[0];
+    assert_eq!(report["status"], "fail");
+    assert_eq!(report["reason"], "default_allow");
 }

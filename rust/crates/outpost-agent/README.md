@@ -63,7 +63,8 @@ Reads normalized evidence: `runtime`, `cap_net_admin`, optional `backend`
 (`auto`, `iptables`, `nftables`), IPv4/IPv6 `DOCKER-USER` rules (`v4 -A
 DOCKER-USER ...`, `v6 ...`, `nft4 add rule ip filter DOCKER-USER ...`,
 `nft6 ...`) and `conntrack max <n> count <n>`. The backend is detected from the
-rule syntax. Both address families need a chain and a default deny: a drop or
+rule syntax, and `-A` and `-I` commands are replayed in chain order. Both
+address families need a chain and a default deny: a drop or
 reject counts only when it is unconditional (an inbound interface match is
 allowed) and no earlier unconditional accept, return or goto shadows it; a
 comment is never a verdict. A drop behind an unconditional jump into another
@@ -109,7 +110,9 @@ makes the module `no_data` regardless of findings, but never hides a `fail`.
 A clean Trivy report counts as zero findings only when it proves that OS
 packages were scanned: an `os-pkgs` result with a non-empty `Packages` list
 (`--list-all-pkgs`) for a distribution that is not end of life. `Metadata.OS`
-alone proves nothing, so an unsupported distribution stays `no_data`. With
+alone proves nothing, so an unsupported distribution stays `no_data`. Without
+that proof critical and high findings still fail, and anything less is
+`no_data`, never a pass. With
 `--report` the findings come from the report only. Windows, Astra, RED OS and ALT are
 `not_supported`. The read-only adapter runs `trivy rootfs` with
 `--skip-db-update --offline-scan --list-all-pkgs --disable-telemetry
@@ -174,8 +177,9 @@ attestation is always a failure.
 Read-only backup adapters:
 
 - `pgbackrest`: `pgbackrest --stanza <name> verify --output=text --verbose`;
-  a pass requires `status: ok`, at least one `valid` backup, its WAL archive and
-  zero missing or invalid files; an empty repository fails
+  a pass requires `status: ok`, at least one `valid` backup, a checked WAL
+  archive and zero error counters for both; a report without them is
+  `no_data`, an empty repository fails
 - `restic`: always `restic --no-lock -r <repo> check --read-data-subset <spec>`
   with a bounded subset such as `1/4` or `10%`; no lock is created
 - `wal-g`: `wal-g backup-list`

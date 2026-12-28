@@ -32,6 +32,8 @@ enum Verdict {
 }
 
 struct RuleLine {
+    /// The chain position of an `-I` rule, counted from one. `None` appends.
+    insert_at: Option<usize>,
     family: Family,
     backend: Backend,
     verdict: Option<Verdict>,
@@ -227,12 +229,21 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
     }
     match *kind {
         "v4" | "v6" => {
-            let chain = rest.get(1).copied();
-            if !matches!(rest.first().copied(), Some("-A" | "-I")) || chain != Some("DOCKER-USER") {
+            let [operation @ ("-A" | "-I"), "DOCKER-USER", matches @ ..] = rest else {
                 return Err(());
-            }
-            let (verdict, narrowed) = parse_iptables_matches(&rest[2..])?;
+            };
+            let (insert_at, matches) = match (*operation, matches) {
+                ("-I", [position, rest @ ..]) if !position.starts_with(['-', '!']) => {
+                    let position = usize::try_from(number(position)?).map_err(|_| ())?;
+                    (Some(position), rest)
+                }
+                // `-I` without a number inserts at the head of the chain.
+                ("-I", _) => (Some(1), matches),
+                _ => (None, matches),
+            };
+            let (verdict, narrowed) = parse_iptables_matches(matches)?;
             Ok(RuleLine {
+                insert_at,
                 family: if *kind == "v4" {
                     Family::V4
                 } else {
@@ -258,6 +269,7 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
             }
             let (verdict, narrowed) = parse_nft_statements(statements)?;
             Ok(RuleLine {
+                insert_at: None,
                 family: if *kind == "nft4" {
                     Family::V4
                 } else {
@@ -270,6 +282,29 @@ fn parse_rule(tokens: &[&str]) -> Result<RuleLine, ()> {
         }
         _ => Err(()),
     }
+}
+
+/// Replays one `-A` or `-I` command, so the list keeps the chain order of each
+/// address family. Like iptables, an index past the end of the chain is refused.
+fn apply_rule(rules: &mut Vec<RuleLine>, rule: RuleLine) -> Result<(), ()> {
+    let Some(position) = rule.insert_at else {
+        rules.push(rule);
+        return Ok(());
+    };
+    let index = position.checked_sub(1).ok_or(())?;
+    let same_family = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| other.family == rule.family)
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    let length = same_family.len();
+    if index > length {
+        return Err(());
+    }
+    let at = same_family.get(index).copied().unwrap_or(rules.len());
+    rules.insert(at, rule);
+    Ok(())
 }
 
 pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
@@ -323,7 +358,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
                 }
                 conntrack = Some((max, count));
             }
-            ["v4" | "v6" | "nft4" | "nft6", ..] => rules.push(parse_rule(&tokens)?),
+            ["v4" | "v6" | "nft4" | "nft6", ..] => apply_rule(&mut rules, parse_rule(&tokens)?)?,
             _ => return Err(()),
         }
     }
@@ -780,5 +815,39 @@ mod tests {
         )
         .expect("valid");
         assert_eq!(report.status, Status::Fail);
+    }
+
+    #[test]
+    fn an_insert_is_replayed_at_its_position() {
+        // `-I` without a number puts the rule in front of the whole chain.
+        assert_eq!(
+            drop_reason(&["v4 -A DOCKER-USER -j DROP", "v4 -I DOCKER-USER -j ACCEPT"]),
+            (Status::Fail, "default_allow")
+        );
+        assert_eq!(
+            drop_reason(&["v4 -A DOCKER-USER -j DROP", "v4 -I DOCKER-USER 1 -j ACCEPT"]),
+            (Status::Fail, "default_allow")
+        );
+        // Behind the drop the accept is never reached.
+        assert_eq!(
+            drop_reason(&["v4 -A DOCKER-USER -j DROP", "v4 -I DOCKER-USER 2 -j ACCEPT"]).0,
+            Status::Pass
+        );
+        // The position counts rules of the same family only.
+        assert_eq!(
+            drop_reason(&[
+                "v6 -A DOCKER-USER -j DROP",
+                "v4 -A DOCKER-USER -j DROP",
+                "v4 -I DOCKER-USER 1 -j ACCEPT",
+            ]),
+            (Status::Fail, "default_allow")
+        );
+        for bad in [
+            "v4 -I DOCKER-USER 0 -j ACCEPT",
+            "v4 -I DOCKER-USER 2 -j ACCEPT",
+        ] {
+            assert!(check(&input(&[bad]), 100).is_err(), "{bad}");
+        }
+        assert!(check(&input(&["v4 -A DOCKER-USER 1 -j DROP"]), 100).is_err());
     }
 }

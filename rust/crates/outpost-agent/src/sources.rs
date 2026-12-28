@@ -319,10 +319,12 @@ fn parse_wazuh_api(text: &str, now: u64) -> Result<Vec<RuleResult>, ()> {
         if status != "active" {
             inactive = true;
         }
-        let keep_alive = item
-            .get("last_keep_alive")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(())?;
+        // Wazuh 4.9 writes `lastKeepAlive`. Both spellings at once would let
+        // one value hide the other.
+        let keep_alive = match (item.get("lastKeepAlive"), item.get("last_keep_alive")) {
+            (Some(value), None) | (None, Some(value)) => value.as_str().ok_or(())?,
+            _ => return Err(()),
+        };
         let keep_alive = parse_time(keep_alive)?;
         if now - keep_alive > AGENT_STALE_SECONDS {
             stale = true;
@@ -753,5 +755,25 @@ mod tests {
             \"1\",\"Rule, with \"\"quotes\"\"\",\"a,Passed,b\",\"Failed\"\r\n\
             \"2\",\"Two\nlines\",\"x\",\"Passed\"\r\n";
         assert_eq!(parse_hardeningkitty_csv(csv), Ok((2, 1)));
+    }
+
+    #[test]
+    fn wazuh_keep_alive_is_read_under_both_names() {
+        let now = 1_768_471_200u64;
+        let page = |fields: &str| {
+            format!(
+                r#"{{"error":0,"data":{{"total_affected_items":1,"total_failed_items":0,"affected_items":[{{"status":"active",{fields}}}]}}}}"#
+            )
+        };
+        for name in ["lastKeepAlive", "last_keep_alive"] {
+            let text = page(&format!(r#""{name}":"2026-01-15T09:55:00Z""#));
+            let report = check(&[], now, Some(("wazuh", &text))).expect(name);
+            assert!(report.is_pass(), "{name}: {:?}", report.results);
+        }
+        // Two values for one fact are refused like any duplicate.
+        let both = page(
+            r#""lastKeepAlive":"2026-01-15T09:55:00Z","last_keep_alive":"2026-01-15T08:00:00Z""#,
+        );
+        assert!(check(&[], now, Some(("wazuh", &both))).is_err());
     }
 }
