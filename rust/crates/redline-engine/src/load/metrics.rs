@@ -1,0 +1,490 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, TrySendError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use hdrhistogram::Histogram;
+use redline_core::{
+    contracts::{Commit, CommitCounts, CommitOutcome, Message, OnMetric, SCHEMA_VERSION},
+    encode_frame,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::Check;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Proxy,
+    Target,
+    TransientTarget,
+    Timeout,
+}
+
+#[derive(Default)]
+struct Counts {
+    requests: u64,
+    errors: u64,
+    proxy_errors: u64,
+    timeouts: u64,
+    reconnects: u64,
+    ws_errors: u64,
+    missed: u64,
+    h2: u64,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub enum Request {
+    Step(u32),
+    Refresh(u32),
+}
+
+struct Flight {
+    sent: Instant,
+    scheduled: Instant,
+    expected: Option<Duration>,
+}
+
+impl Flight {
+    fn record(&self, corrected: &mut Histogram<u64>, now: Instant) {
+        let age = now.saturating_duration_since(self.scheduled).as_micros() as u64;
+        if let Some(interval) = self.expected {
+            corrected
+                .record_correct(age.min(86_400_000_000), interval.as_micros() as u64)
+                .expect("bounded measurement");
+        } else {
+            corrected.saturating_record(age);
+        }
+    }
+}
+
+/// Schedule of the next slot assigned to a VU.
+pub struct Arrival {
+    pub next: Instant,
+    pub period: Duration,
+    pub iteration: u64,
+}
+
+/// Keep the first missed slot fixed until this iteration ends. Each
+/// window observes the current age of all outstanding slots, but only
+/// newly missed slots increment the counter.
+struct Busy {
+    schedule: Arrival,
+    reported: u64,
+}
+
+impl Busy {
+    fn observe(&mut self, w: &mut Window, start: Instant, now: Instant) -> u64 {
+        let first = self.schedule.next;
+        let period = self.schedule.period;
+        let late = now.saturating_duration_since(first).as_nanos();
+        let slots = late.div_ceil(period.as_nanos()) as u64;
+        let measured = w.record_waits(start, now, first, period, slots);
+        w.counts.missed += measured.saturating_sub(self.reported);
+        self.reported = measured;
+        slots
+    }
+
+    fn finish(mut self, w: &mut Window, start: Instant, now: Instant) -> Arrival {
+        let slots = self.observe(w, start, now);
+        let mut schedule = self.schedule;
+        schedule.next +=
+            Duration::from_nanos((schedule.period.as_nanos() * u128::from(slots)) as u64);
+        schedule.iteration += slots;
+        schedule
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    pending: HashMap<Request, Flight>,
+    arrivals: HashMap<u32, Busy>,
+}
+
+struct Window {
+    raw: Histogram<u64>,
+    corrected: Histogram<u64>,
+    freshness: Histogram<u64>,
+    counts: Counts,
+}
+
+fn histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, 86_400_000_000, 3).expect("fixed histogram bounds")
+}
+
+struct State {
+    window: Window,
+    activity: Activity,
+}
+
+pub struct Metrics {
+    start: Instant,
+    state: Mutex<State>,
+    pub successes: AtomicU64,
+}
+
+impl Metrics {
+    pub fn new(start: Instant) -> Self {
+        Self {
+            start,
+            state: Mutex::new(State {
+                window: Window {
+                    raw: histogram(),
+                    corrected: histogram(),
+                    freshness: histogram(),
+                    counts: Counts::default(),
+                },
+                activity: Activity::default(),
+            }),
+            successes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn start_iteration(&self, id: u32, next: Arrival) {
+        self.state
+            .lock()
+            .expect("metrics")
+            .activity
+            .arrivals
+            .insert(
+                id,
+                Busy {
+                    schedule: next,
+                    reported: 0,
+                },
+            );
+    }
+
+    pub fn finish_iteration(&self, id: u32) -> Arrival {
+        let mut state = self.state.lock().expect("metrics");
+        let busy = state.activity.arrivals.remove(&id).expect("active arrival");
+        busy.finish(&mut state.window, self.start, Instant::now())
+    }
+
+    pub fn begin(&self, request: Request, due: Option<Instant>, expected: Option<Duration>) {
+        let mut state = self.state.lock().expect("metrics");
+        let sent = Instant::now();
+        state.activity.pending.insert(
+            request,
+            Flight {
+                sent,
+                scheduled: due.unwrap_or(sent).max(self.start),
+                expected,
+            },
+        );
+    }
+
+    pub fn sample(&self, request: Request, result: Result<bool, Failure>) {
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("metrics");
+        let flight = state
+            .activity
+            .pending
+            .remove(&request)
+            .expect("registered request");
+        let w = &mut state.window;
+        // Warm-up latency stays out of the measured distribution. Fatal
+        // failures are still reported even if measurement never starts.
+        if flight.sent < self.start {
+            match result {
+                Err(Failure::Proxy) => w.counts.proxy_errors += 1,
+                Err(Failure::Target) if matches!(request, Request::Refresh(_)) => {
+                    w.counts.errors += 1
+                }
+                _ => {}
+            }
+            return;
+        }
+        w.raw
+            .saturating_record(now.duration_since(flight.sent).as_micros() as u64);
+        flight.record(&mut w.corrected, now);
+        let c = &mut w.counts;
+        c.requests += 1;
+
+        match result {
+            Ok(h2) => {
+                if matches!(request, Request::Step(_)) {
+                    self.successes.fetch_add(1, Ordering::Relaxed);
+                }
+                c.h2 += u64::from(h2);
+            }
+            Err(Failure::Proxy) => c.proxy_errors += 1,
+            Err(Failure::Target | Failure::TransientTarget) => c.errors += 1,
+            Err(Failure::Timeout) => {
+                c.timeouts += 1;
+                c.errors += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn missed(&self, first: Instant, period: Duration, n: u64) {
+        let w = &mut self.state.lock().expect("metrics").window;
+        w.counts.missed += w.record_waits(self.start, Instant::now(), first, period, n);
+    }
+
+    pub fn proxy_failed(&self) {
+        self.state
+            .lock()
+            .expect("metrics")
+            .window
+            .counts
+            .proxy_errors += 1;
+    }
+
+    pub fn ws(&self, age_us: Option<u64>, reconnect: bool) {
+        if Instant::now() < self.start {
+            return;
+        }
+        let w = &mut self.state.lock().expect("metrics").window;
+        if reconnect {
+            w.counts.reconnects += 1
+        } else if let Some(age) = age_us {
+            w.freshness.saturating_record(age);
+        } else {
+            w.counts.ws_errors += 1
+        }
+    }
+
+    pub fn snapshot(&self, window_ms: u32) -> OnMetric {
+        self.capture(window_ms, None)
+    }
+
+    pub fn terminal(&self, window_ms: u32, stopped_at: Instant) -> OnMetric {
+        self.capture(window_ms, Some(stopped_at))
+    }
+
+    fn capture(&self, window_ms: u32, stopped_at: Option<Instant>) -> OnMetric {
+        let mut state = self.state.lock().expect("metrics");
+        let State {
+            window: w,
+            activity,
+        } = &mut *state;
+        let terminal = stopped_at.is_some();
+        let now = stopped_at.unwrap_or_else(Instant::now);
+        for busy in activity.arrivals.values_mut() {
+            busy.observe(w, self.start, now);
+        }
+        let mut in_flight = 0;
+        let mut max_age = 0;
+        // Include a request that crossed the warm-up boundary only for
+        // the time it has been blocking a VU during measurement.
+        for flight in activity
+            .pending
+            .values()
+            .filter(|f| now >= self.start && now >= f.sent)
+        {
+            in_flight += 1;
+            max_age =
+                max_age.max(now.duration_since(flight.sent.max(self.start)).as_micros() as u64);
+            if terminal {
+                flight.record(&mut w.corrected, now);
+            }
+        }
+        let c = std::mem::take(&mut w.counts);
+        let mut labels: BTreeMap<String, String> = [
+            ("requests", c.requests),
+            ("in_flight", in_flight),
+            ("in_flight_max_us", max_age),
+            ("unfinished", if terminal { in_flight } else { 0 }),
+            ("http2", c.h2),
+            ("target_errors", c.errors),
+            ("proxy_errors", c.proxy_errors),
+            ("timeouts", c.timeouts),
+            ("missed_arrivals", c.missed),
+            ("ws_messages", w.freshness.len()),
+            ("ws_reconnects", c.reconnects),
+            ("ws_errors", c.ws_errors),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_string()))
+        .collect();
+        if !w.freshness.is_empty() {
+            labels.insert(
+                "ws_p99_us".into(),
+                w.freshness.value_at_quantile(0.99).to_string(),
+            );
+        }
+        if !w.raw.is_empty() {
+            labels.insert(
+                "p99_raw_us".into(),
+                w.raw.value_at_quantile(0.99).to_string(),
+            );
+        }
+        let (name, unit, value) = if w.corrected.is_empty() {
+            ("requests", "count", 0.)
+        } else {
+            labels.insert(
+                "p50_us".into(),
+                w.corrected.value_at_quantile(0.5).to_string(),
+            );
+            (
+                "latency_p99",
+                "us",
+                w.corrected.value_at_quantile(0.99) as f64,
+            )
+        };
+        w.raw.reset();
+        w.corrected.reset();
+        w.freshness.reset();
+        OnMetric {
+            schema_version: SCHEMA_VERSION.into(),
+            run_id: String::new(),
+            span_id: "0000000000000001".into(),
+            source: crate::NAME.into(),
+            seq: 0,
+            name: name.into(),
+            unit: unit.into(),
+            value,
+            window_ms,
+            labels,
+            metrics_dropped: 0,
+        }
+    }
+}
+
+impl Window {
+    /// Reconstruct the waits for arrival slots that expired while this VU
+    /// was busy. Use weighted midpoints for long gaps to bound work per stall.
+    fn record_waits(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        first: Instant,
+        period: Duration,
+        mut n: u64,
+    ) -> u64 {
+        if first >= now || now < start || n == 0 {
+            return 0;
+        }
+        let step = period.as_nanos();
+        let skipped = start
+            .saturating_duration_since(first)
+            .as_nanos()
+            .div_ceil(step);
+        n = n.saturating_sub(skipped as u64);
+        if n == 0 {
+            return 0;
+        }
+        let oldest = now
+            .duration_since(first)
+            .as_nanos()
+            .saturating_sub(skipped * step);
+        let width = n.div_ceil(512);
+        let mut offset = 0;
+        while offset < n {
+            let count = width.min(n - offset);
+            let midpoint = offset + (count - 1) / 2;
+            let wait = oldest.saturating_sub(u128::from(midpoint) * step);
+            self.corrected
+                .saturating_record_n((wait / 1000) as u64, count);
+            offset += count;
+        }
+        n
+    }
+}
+
+pub struct Output {
+    tx: mpsc::SyncSender<OnMetric>,
+    tail: mpsc::SyncSender<OnMetric>,
+    pub drops: Arc<AtomicU64>,
+    done: mpsc::Receiver<bool>,
+    outcome: mpsc::Sender<CommitOutcome>,
+}
+
+impl Output {
+    pub fn spawn(
+        run_id: String,
+        mut sink: impl Write + Send + 'static,
+        failed: CancellationToken,
+    ) -> Check<Self> {
+        let (tx, rx) = mpsc::sync_channel::<OnMetric>(1);
+        let (tail, tail_rx) = mpsc::sync_channel(1);
+        let (outcome, finish) = mpsc::channel();
+        let (status, done) = mpsc::channel();
+        let drops = Arc::new(AtomicU64::new(0));
+        let lost = drops.clone();
+        thread::Builder::new()
+            .name("metric-output".into())
+            .spawn(move || {
+                let mut write = |message: &Message| -> bool {
+                    encode_frame(message)
+                        .is_ok_and(|line| sink.write_all(&line).and_then(|_| sink.flush()).is_ok())
+                };
+                let mut seq = 1;
+                let mut next = Instant::now();
+                for mut sample in rx.into_iter().chain(tail_rx) {
+                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                    sample.seq = seq;
+                    sample.run_id = run_id.clone();
+                    sample.metrics_dropped = lost.load(Ordering::Relaxed);
+                    if !write(&Message::OnMetric(sample)) {
+                        failed.cancel();
+                        return;
+                    }
+                    next = Instant::now() + Duration::from_millis(100);
+                    seq += 1;
+                }
+                if let Ok(outcome) = finish.recv() {
+                    let ok = write(&Message::Commit(Commit {
+                        schema_version: SCHEMA_VERSION.into(),
+                        run_id,
+                        span_id: "0000000000000001".into(),
+                        source: crate::NAME.into(),
+                        seq,
+                        outcome,
+                        counts: CommitCounts {
+                            evidence: 0,
+                            findings: 0,
+                            coverage: 0,
+                        },
+                    }));
+                    let _ = status.send(ok);
+                }
+            })
+            .map_err(|_| "cannot start metric writer")?;
+        Ok(Self {
+            tx,
+            tail,
+            drops,
+            done,
+            outcome,
+        })
+    }
+
+    pub fn submit(&self, sample: OnMetric) -> Check<()> {
+        match self.tx.try_send(sample) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(_)) => Err("metric writer disconnected"),
+        }
+    }
+
+    // A reserved slot prevents a full lossy queue from hiding the final
+    // in-flight observations. The same writer applies the 10 Hz bound.
+    pub fn submit_tail(&self, sample: OnMetric) -> Check<()> {
+        self.tail
+            .try_send(sample)
+            .map_err(|_| "terminal metric unavailable")
+    }
+
+    pub fn finish(self, completed: bool) -> bool {
+        let _ = self.outcome.send(if completed {
+            CommitOutcome::Completed
+        } else {
+            CommitOutcome::Aborted
+        });
+        drop(self.tx);
+        drop(self.tail);
+        self.done.recv_timeout(Duration::from_millis(350)) == Ok(true)
+    }
+}

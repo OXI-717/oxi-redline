@@ -9,12 +9,29 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 clap.workspace = true
+futures-util = { version = "0.3", features = ["sink"] }
+hdrhistogram = { version = "7", default-features = false }
+httpdate = "1"
 redline-core.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+webpki-roots = "1"
 
 [dev-dependencies]
-serde_json.workspace = true
+bytes = "1"
+h2 = "0.4"
+http = "1"
+rcgen = "0.14"
+tempfile = "3"
 
 [lints]
 workspace = true
