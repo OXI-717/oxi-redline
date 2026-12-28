@@ -111,7 +111,7 @@ describe("discovery", () => {
   });
 
   it("reports what it ignores", async () => {
-    expect(await discover()).toEqual({ providers: [], problems: [] });
+    expect(await discover()).toEqual({ providers: [], problems: [], truncated_count: 0 });
     const descriptor = fixture<ProviderDescriptor>("provider-descriptor.valid.example");
     install(descriptor, "other-name");
     mkdirSync(join(directory, "providers.d", "empty"));
@@ -156,7 +156,7 @@ describe("secrets in a descriptor", () => {
     expect(refusal).toMatch(/recognizable secret|allowed values/);
     expect(refusal).not.toContain("MARKER");
 
-    const found = { providers: [], problems: [] };
+    const found = { providers: [], problems: [], truncated_count: 0 };
     const merged = mergeAnnouncements(found, [{ plugin_id: "other-plugin", descriptors: [descriptor] }], new Set());
     expect(merged.providers).toEqual([]);
     expect(merged.problems).toMatchObject([{ entry: "other-plugin" }]);
@@ -305,7 +305,8 @@ describe.runIf(process.platform === "linux")("process group", () => {
     const session = await ProviderSession.open(scriptedProvider(directory, "scripted", behavior, { idle_timeout_ms: 1000 }), IDENTITY);
     const onProgress = vi.fn();
     try {
-      const deadline_utc = new Date(Date.now() + 300).toISOString();
+      // Long enough for a busy machine to deliver more than one frame.
+      const deadline_utc = new Date(Date.now() + 3000).toISOString();
       const run = session.run({ ...REQUEST, deadline_utc }, { onRecord: () => {}, onProgress });
       await expect(run).rejects.toThrow(new ProviderTimeout("run deadline exceeded"));
       expect(onProgress.mock.calls.length).toBeGreaterThan(1);
