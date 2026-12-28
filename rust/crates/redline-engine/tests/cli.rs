@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // Helpers of tests may panic, too.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -53,7 +53,32 @@ fn standalone_hello_prints_a_valid_welcome() {
         panic!("expected welcome, got {text}");
     };
     assert_eq!(welcome.provider.name, "redline-engine");
-    assert_eq!(welcome.capability_bitmap, 1, "only hello is available");
+    let available = welcome
+        .capabilities
+        .iter()
+        .filter(|entry| entry.state == redline_core::contracts::CapabilityState::Available)
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>();
+    for expected in [
+        "handshake",
+        "proxy-dast-passthrough",
+        "proxy-dast-mitm",
+        "proxy-load",
+        "tls-probe",
+        "watchdog",
+    ] {
+        assert!(
+            available.contains(&expected),
+            "{expected} must be available"
+        );
+    }
+    for unfinished in ["load-http2", "load-websocket"] {
+        assert!(
+            !available.contains(&unfinished),
+            "{unfinished} stays contract-only"
+        );
+    }
+    assert_eq!(welcome.capability_bitmap, 1 | 2 | 4 | 8 | 64 | 128);
 }
 
 #[test]
@@ -67,7 +92,7 @@ fn stdio_hello_correlates_and_refuses() {
     assert_eq!(welcome["run_id"], hello["run_id"]);
     assert_eq!(welcome["span_id"], hello["span_id"]);
 
-    hello["required_capabilities"] = serde_json::json!(["proxy-load"]);
+    hello["required_capabilities"] = serde_json::json!(["load-http2"]);
     let output = answer(&format!("{hello}\n"));
     assert!(!output.status.success());
     assert_eq!(json(&output)["code"], "missing-capability");
@@ -87,41 +112,137 @@ fn stdio_hello_correlates_and_refuses() {
 }
 
 #[test]
-fn valid_calls_report_contract_only() {
+fn load_still_reports_contract_only() {
     let lab = fixture("target-manifest.valid.local-lab-load.json");
     let lab = lab.to_str().unwrap();
-    for args in [
-        vec!["proxy", "--manifest", lab, "--profile", "load"],
-        vec![
+    let args = vec![
+        "load",
+        "--manifest",
+        lab,
+        "--scenario",
+        lab,
+        "--proxy",
+        "127.0.0.1:18080",
+        "--virtual-users",
+        "1000",
+    ];
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(3), "{args:?}");
+    let status = json(&output);
+    assert_eq!(status["state"], "contract-only");
+    assert_eq!(status["coverage_status"], "not_supported");
+    assert_eq!(status["command"], "load");
+    assert_eq!(status["arguments"]["target_id"], "lab-mini");
+}
+
+#[test]
+fn proxy_starts_answers_control_and_stops_on_kill_switch() {
+    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab.to_str().unwrap();
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let socket = base.join(format!(
+        "rl-cli-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_redline-engine"))
+        .args([
+            "proxy",
+            "--manifest",
+            lab,
+            "--profile",
             "load",
-            "--manifest",
-            lab,
-            "--scenario",
-            lab,
-            "--proxy",
-            "127.0.0.1:18080",
-            "--virtual-users",
-            "1000",
-        ],
-        vec![
-            "tls-probe",
-            "--manifest",
-            lab,
-            "--host",
-            "lab-web",
-            "--port",
-            "8443",
-        ],
-        vec!["watchdog", "--manifest", lab],
-    ] {
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(3), "{args:?}");
-        let status = json(&output);
-        assert_eq!(status["state"], "contract-only");
-        assert_eq!(status["coverage_status"], "not_supported");
-        assert_eq!(status["command"], args[0]);
-        assert_eq!(status["arguments"]["target_id"], "lab-mini");
-    }
+            "--listen",
+            "127.0.0.1:0",
+            "--control-socket",
+            socket.to_str().unwrap(),
+            "--run-id",
+            "run_00000011",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).unwrap();
+    let ready: Value = serde_json::from_str(ready_line.trim()).unwrap();
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["profile"], "load");
+    assert_eq!(ready["target_id"], "lab-mini");
+    assert_eq!(ready["run_id"], "run_00000011");
+    let listen = ready["listen"].as_str().unwrap();
+    assert!(listen.starts_with("127.0.0.1:"), "{listen}");
+
+    let kill = run(&[
+        "watchdog",
+        "--manifest",
+        lab,
+        "--control-socket",
+        socket.to_str().unwrap(),
+        "--send-kill",
+    ]);
+    assert_eq!(kill.status.code(), Some(0));
+    let kill_status = json(&kill);
+    assert_eq!(kill_status["state"], "kill-sent");
+    assert_eq!(kill_status["command"], "watchdog");
+
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(4));
+    let mut outcome_line = String::new();
+    reader.read_line(&mut outcome_line).unwrap();
+    let outcome: Value = serde_json::from_str(outcome_line.trim()).unwrap();
+    assert_eq!(outcome["state"], "aborted");
+    assert_eq!(outcome["reason"], "kill-switch");
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn tls_probe_reports_a_completed_audit() {
+    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab.to_str().unwrap();
+    let output = run(&[
+        "tls-probe",
+        "--manifest",
+        lab,
+        "--host",
+        "lab-web",
+        "--port",
+        "8443",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = json(&output);
+    assert_eq!(report["command"], "tls-probe");
+    assert_eq!(report["state"], "completed");
+    assert_eq!(report["target_id"], "lab-mini");
+    assert_eq!(report["host"], "lab-web");
+    assert_eq!(report["port"], 8443);
+    assert!(report["connection_limit"].as_u64().unwrap() <= 4);
+}
+
+#[test]
+fn watchdog_without_a_control_socket_is_rejected() {
+    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let lab = lab.to_str().unwrap();
+    let output = run(&["watchdog", "--manifest", lab]);
+    assert_eq!(output.status.code(), Some(2));
+    let status = json(&output);
+    assert_eq!(status["state"], "rejected");
+    assert!(
+        status["reason"]
+            .as_str()
+            .unwrap()
+            .contains("control-socket")
+    );
 }
 
 #[test]

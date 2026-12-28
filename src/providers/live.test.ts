@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { SCHEMA_VERSION, sha256Hex, type ProviderDescriptor } from "../contracts/index";
+import { BUILT_IN_CAPABILITIES, SCHEMA_VERSION, sha256Hex, type ProviderDescriptor } from "../contracts/index";
 import { ProviderSession } from "./session";
 
 const VERSION = "0.1.0";
@@ -54,8 +54,13 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
         seq: 0,
         provider: { name, version: VERSION },
         accepted_schema_version: SCHEMA_VERSION,
-        capability_bitmap: 1,
       });
+      const available = session.welcome.capabilities.filter((entry) => entry.state === "available");
+      const expectedBitmap = available.reduce((bits, entry) => {
+        const index = (BUILT_IN_CAPABILITIES as readonly string[]).indexOf(entry.name);
+        return index === -1 ? bits : bits | (1 << index);
+      }, 0);
+      expect(session.welcome.capability_bitmap).toBe(expectedBitmap);
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
       expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);
     } finally {
