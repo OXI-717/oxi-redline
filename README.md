@@ -95,7 +95,7 @@ you add that key to the "Approved providers" setting. Any change to the
 descriptor or the binary needs a new approval.
 
 A descriptor must not contain secrets. Redline refuses one in which it recognizes a
-secret, for example `--api-key <value>`, `--password=<value>` or `-u <user>`. Give
+secret, for example `--api-key <value>`, `--password=<value>`, `-u <user>` or `--user=<user>`. Give
 the provider its credentials in its own configuration. `env_allowlist` can name
 only `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 

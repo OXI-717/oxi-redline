@@ -323,6 +323,66 @@
         "tool",
         "--token"
       ]
+    },
+    {
+      "name": "joined-userinfo",
+      "input": [
+        "curl",
+        "--user=example",
+        "-u=example",
+        "--proxy-user=example",
+        "next"
+      ],
+      "expected": [
+        "curl",
+        "--user=[REDACTED:secret]",
+        "-u=[REDACTED:secret]",
+        "--proxy-user=[REDACTED:secret]",
+        "next"
+      ]
+    },
+    {
+      "name": "joined-value-with-separators",
+      "input": [
+        "tool",
+        "--password=two words",
+        "--api-key==MARKER",
+        "--Token=&MARKER;x=MARKER"
+      ],
+      "expected": [
+        "tool",
+        "--password=[REDACTED:secret]",
+        "--api-key=[REDACTED:secret]",
+        "--Token=[REDACTED:secret]"
+      ]
+    },
+    {
+      "name": "joined-and-already-redacted",
+      "input": [
+        "tool",
+        "--user=[REDACTED:secret]",
+        "--password=[REDACTED:secret]"
+      ],
+      "expected": [
+        "tool",
+        "--user=[REDACTED:secret]",
+        "--password=[REDACTED:secret]"
+      ]
+    },
+    {
+      "name": "joined-empty-or-harmless",
+      "input": [
+        "tool",
+        "--user=",
+        "--user-agent=example",
+        "--output=user"
+      ],
+      "expected": [
+        "tool",
+        "--user=",
+        "--user-agent=example",
+        "--output=user"
+      ]
     }
   ]
 }

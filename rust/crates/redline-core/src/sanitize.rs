@@ -95,10 +95,14 @@ pub fn sanitize_before_hash(input: &str) -> String {
     }
 }
 
-/// Sanitizes an argument vector, including `--flag value` pairs that a
-/// per-argument pass cannot recognize.
+/// Sanitizes an argument vector. Sensitive flags need more than a per-argument
+/// pass: the whole value goes, both in `--flag value` and in `--flag=value`.
 pub fn sanitize_argv<S: AsRef<str>>(argv: &[S]) -> Vec<String> {
     let rules = &*RULES;
+    let takes_secret = |flag: &str| {
+        rules.argv_secret_flag.is_match(flag.as_bytes())
+            || rules.argv_userinfo_flags.iter().any(|name| name == flag)
+    };
     let mut redact_next = false;
     argv.iter()
         .map(|argument| {
@@ -106,11 +110,14 @@ pub fn sanitize_argv<S: AsRef<str>>(argv: &[S]) -> Vec<String> {
             if std::mem::take(&mut redact_next) {
                 return rules.argv_replacement.clone();
             }
-            redact_next = rules.argv_secret_flag.is_match(argument.as_bytes())
-                || rules
-                    .argv_userinfo_flags
-                    .iter()
-                    .any(|flag| flag == argument);
+            if let Some((flag, value)) = argument.split_once('=')
+                && !value.is_empty()
+                && takes_secret(flag)
+            {
+                let flag = sanitize_before_hash(flag);
+                return format!("{flag}={}", rules.argv_replacement);
+            }
+            redact_next = takes_secret(argument);
             sanitize_before_hash(argument)
         })
         .collect()

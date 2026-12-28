@@ -59,7 +59,7 @@ describe("cli", () => {
   it("verifies the bundled contracts", async () => {
     const result = await host.harness.behavior.runCli(["verify-contracts", "--json"]);
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout ?? "")).toMatchObject({ ok: true, problems: [], checked: { fixtures: 89, ndjson_vectors: 69 } });
+    expect(JSON.parse(result.stdout ?? "")).toMatchObject({ ok: true, problems: [], checked: { fixtures: 90, ndjson_vectors: 69 } });
   });
 
   it("fails on unknown commands and options", async () => {

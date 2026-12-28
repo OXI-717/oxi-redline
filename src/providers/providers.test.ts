@@ -136,6 +136,8 @@ describe("secrets in a descriptor", () => {
     ["a flag and its value", withArgs("run", "--api-key", "MARKER")],
     ["a joined flag", withArgs("run", "--password=MARKER")],
     ["user information", withArgs("-u", "demo:MARKER")],
+    ["joined user information", withArgs("--user=MARKER")],
+    ["joined short user information", withArgs("-u=MARKER")],
     ["credentials in a URL", withArgs("https://demo:MARKER@example.com/")],
     ["a header", withArgs("-H", "Authorization: Bearer MARKER")],
     ["a name", { ...base, name: "Probe token=MARKER" }],

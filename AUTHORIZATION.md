@@ -56,6 +56,8 @@ and the separate consent below. Without this mark they are forbidden:
 
 - [ ] Load and resilience tests are permitted within the limits below.
 
+Interception of TLS traffic (network profile `dast-mitm`) needs L2 or higher, too.
+
 | Limit | Value |
 | --- | --- |
 | Maximum requests per second, all tools together | |

@@ -34,60 +34,61 @@ import f31 from "../../schemas/v1/fixtures/provider-descriptor.invalid.env-secre
 import f32 from "../../schemas/v1/fixtures/provider-descriptor.invalid.env-value.json";
 import f33 from "../../schemas/v1/fixtures/provider-descriptor.invalid.relative-path.json";
 import f34 from "../../schemas/v1/fixtures/provider-descriptor.invalid.shell-string.json";
-import f35 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-argument-pair.json";
-import f36 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-in-name.json";
-import f37 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-joined-argument.json";
-import f38 from "../../schemas/v1/fixtures/provider-descriptor.valid.example.json";
-import f39 from "../../schemas/v1/fixtures/provider-protocol.invalid.hello-seq.json";
-import f40 from "../../schemas/v1/fixtures/provider-protocol.invalid.line-limit-raised.json";
-import f41 from "../../schemas/v1/fixtures/provider-protocol.invalid.load-run-below-l2.json";
-import f42 from "../../schemas/v1/fixtures/provider-protocol.invalid.missing-span.json";
-import f43 from "../../schemas/v1/fixtures/provider-protocol.invalid.mitm-run-below-l2.json";
-import f44 from "../../schemas/v1/fixtures/provider-protocol.invalid.nested-unknown-field.json";
-import f45 from "../../schemas/v1/fixtures/provider-protocol.invalid.structured-parameter.json";
-import f46 from "../../schemas/v1/fixtures/provider-protocol.invalid.unknown-field.json";
-import f47 from "../../schemas/v1/fixtures/provider-protocol.invalid.unknown-type.json";
-import f48 from "../../schemas/v1/fixtures/provider-protocol.invalid.welcome-seq.json";
-import f49 from "../../schemas/v1/fixtures/provider-protocol.semantic.bitmap-mismatch.json";
-import f50 from "../../schemas/v1/fixtures/provider-protocol.semantic.foreign-run-id.json";
-import f51 from "../../schemas/v1/fixtures/provider-protocol.semantic.level-above-manifest.json";
-import f52 from "../../schemas/v1/fixtures/provider-protocol.valid.commit.json";
-import f53 from "../../schemas/v1/fixtures/provider-protocol.valid.error.json";
-import f54 from "../../schemas/v1/fixtures/provider-protocol.valid.hello.json";
-import f55 from "../../schemas/v1/fixtures/provider-protocol.valid.on-coverage.json";
-import f56 from "../../schemas/v1/fixtures/provider-protocol.valid.on-evidence.json";
-import f57 from "../../schemas/v1/fixtures/provider-protocol.valid.on-finding.json";
-import f58 from "../../schemas/v1/fixtures/provider-protocol.valid.on-metric.json";
-import f59 from "../../schemas/v1/fixtures/provider-protocol.valid.on-progress.json";
-import f60 from "../../schemas/v1/fixtures/provider-protocol.valid.ping.json";
-import f61 from "../../schemas/v1/fixtures/provider-protocol.valid.pong.json";
-import f62 from "../../schemas/v1/fixtures/provider-protocol.valid.run-start-load.json";
-import f63 from "../../schemas/v1/fixtures/provider-protocol.valid.run-start.json";
-import f64 from "../../schemas/v1/fixtures/provider-protocol.valid.vendor-capability.json";
-import f65 from "../../schemas/v1/fixtures/provider-protocol.valid.welcome.json";
-import f66 from "../../schemas/v1/fixtures/run-state.invalid.completed-with-token.json";
-import f67 from "../../schemas/v1/fixtures/run-state.invalid.missing-nullable-field.json";
-import f68 from "../../schemas/v1/fixtures/run-state.invalid.negative-seq.json";
-import f69 from "../../schemas/v1/fixtures/run-state.invalid.suspended-without-token.json";
-import f70 from "../../schemas/v1/fixtures/run-state.semantic.updated-before-created.json";
-import f71 from "../../schemas/v1/fixtures/run-state.valid.completed.json";
-import f72 from "../../schemas/v1/fixtures/run-state.valid.crashed.json";
-import f73 from "../../schemas/v1/fixtures/run-state.valid.running.json";
-import f74 from "../../schemas/v1/fixtures/target-manifest.invalid.active-level-without-cidr.json";
-import f75 from "../../schemas/v1/fixtures/target-manifest.invalid.broad-wildcard.json";
-import f76 from "../../schemas/v1/fixtures/target-manifest.invalid.load-below-l2.json";
-import f77 from "../../schemas/v1/fixtures/target-manifest.invalid.localhost.json";
-import f78 from "../../schemas/v1/fixtures/target-manifest.invalid.mitm-below-l2.json";
-import f79 from "../../schemas/v1/fixtures/target-manifest.invalid.numeric-host.json";
-import f80 from "../../schemas/v1/fixtures/target-manifest.invalid.port-zero.json";
-import f81 from "../../schemas/v1/fixtures/target-manifest.invalid.schema-version.json";
-import f82 from "../../schemas/v1/fixtures/target-manifest.invalid.unknown-field.json";
-import f83 from "../../schemas/v1/fixtures/target-manifest.semantic.impossible-date.json";
-import f84 from "../../schemas/v1/fixtures/target-manifest.semantic.proof-ttl-over-24h.json";
-import f85 from "../../schemas/v1/fixtures/target-manifest.semantic.window-reversed.json";
-import f86 from "../../schemas/v1/fixtures/target-manifest.valid.external-l1.json";
-import f87 from "../../schemas/v1/fixtures/target-manifest.valid.local-lab-load.json";
-import f88 from "../../schemas/v1/fixtures/target-manifest.valid.mitm-l2.json";
+import f35 from "../../schemas/v1/fixtures/provider-descriptor.semantic.joined-userinfo.json";
+import f36 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-argument-pair.json";
+import f37 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-in-name.json";
+import f38 from "../../schemas/v1/fixtures/provider-descriptor.semantic.secret-joined-argument.json";
+import f39 from "../../schemas/v1/fixtures/provider-descriptor.valid.example.json";
+import f40 from "../../schemas/v1/fixtures/provider-protocol.invalid.hello-seq.json";
+import f41 from "../../schemas/v1/fixtures/provider-protocol.invalid.line-limit-raised.json";
+import f42 from "../../schemas/v1/fixtures/provider-protocol.invalid.load-run-below-l2.json";
+import f43 from "../../schemas/v1/fixtures/provider-protocol.invalid.missing-span.json";
+import f44 from "../../schemas/v1/fixtures/provider-protocol.invalid.mitm-run-below-l2.json";
+import f45 from "../../schemas/v1/fixtures/provider-protocol.invalid.nested-unknown-field.json";
+import f46 from "../../schemas/v1/fixtures/provider-protocol.invalid.structured-parameter.json";
+import f47 from "../../schemas/v1/fixtures/provider-protocol.invalid.unknown-field.json";
+import f48 from "../../schemas/v1/fixtures/provider-protocol.invalid.unknown-type.json";
+import f49 from "../../schemas/v1/fixtures/provider-protocol.invalid.welcome-seq.json";
+import f50 from "../../schemas/v1/fixtures/provider-protocol.semantic.bitmap-mismatch.json";
+import f51 from "../../schemas/v1/fixtures/provider-protocol.semantic.foreign-run-id.json";
+import f52 from "../../schemas/v1/fixtures/provider-protocol.semantic.level-above-manifest.json";
+import f53 from "../../schemas/v1/fixtures/provider-protocol.valid.commit.json";
+import f54 from "../../schemas/v1/fixtures/provider-protocol.valid.error.json";
+import f55 from "../../schemas/v1/fixtures/provider-protocol.valid.hello.json";
+import f56 from "../../schemas/v1/fixtures/provider-protocol.valid.on-coverage.json";
+import f57 from "../../schemas/v1/fixtures/provider-protocol.valid.on-evidence.json";
+import f58 from "../../schemas/v1/fixtures/provider-protocol.valid.on-finding.json";
+import f59 from "../../schemas/v1/fixtures/provider-protocol.valid.on-metric.json";
+import f60 from "../../schemas/v1/fixtures/provider-protocol.valid.on-progress.json";
+import f61 from "../../schemas/v1/fixtures/provider-protocol.valid.ping.json";
+import f62 from "../../schemas/v1/fixtures/provider-protocol.valid.pong.json";
+import f63 from "../../schemas/v1/fixtures/provider-protocol.valid.run-start-load.json";
+import f64 from "../../schemas/v1/fixtures/provider-protocol.valid.run-start.json";
+import f65 from "../../schemas/v1/fixtures/provider-protocol.valid.vendor-capability.json";
+import f66 from "../../schemas/v1/fixtures/provider-protocol.valid.welcome.json";
+import f67 from "../../schemas/v1/fixtures/run-state.invalid.completed-with-token.json";
+import f68 from "../../schemas/v1/fixtures/run-state.invalid.missing-nullable-field.json";
+import f69 from "../../schemas/v1/fixtures/run-state.invalid.negative-seq.json";
+import f70 from "../../schemas/v1/fixtures/run-state.invalid.suspended-without-token.json";
+import f71 from "../../schemas/v1/fixtures/run-state.semantic.updated-before-created.json";
+import f72 from "../../schemas/v1/fixtures/run-state.valid.completed.json";
+import f73 from "../../schemas/v1/fixtures/run-state.valid.crashed.json";
+import f74 from "../../schemas/v1/fixtures/run-state.valid.running.json";
+import f75 from "../../schemas/v1/fixtures/target-manifest.invalid.active-level-without-cidr.json";
+import f76 from "../../schemas/v1/fixtures/target-manifest.invalid.broad-wildcard.json";
+import f77 from "../../schemas/v1/fixtures/target-manifest.invalid.load-below-l2.json";
+import f78 from "../../schemas/v1/fixtures/target-manifest.invalid.localhost.json";
+import f79 from "../../schemas/v1/fixtures/target-manifest.invalid.mitm-below-l2.json";
+import f80 from "../../schemas/v1/fixtures/target-manifest.invalid.numeric-host.json";
+import f81 from "../../schemas/v1/fixtures/target-manifest.invalid.port-zero.json";
+import f82 from "../../schemas/v1/fixtures/target-manifest.invalid.schema-version.json";
+import f83 from "../../schemas/v1/fixtures/target-manifest.invalid.unknown-field.json";
+import f84 from "../../schemas/v1/fixtures/target-manifest.semantic.impossible-date.json";
+import f85 from "../../schemas/v1/fixtures/target-manifest.semantic.proof-ttl-over-24h.json";
+import f86 from "../../schemas/v1/fixtures/target-manifest.semantic.window-reversed.json";
+import f87 from "../../schemas/v1/fixtures/target-manifest.valid.external-l1.json";
+import f88 from "../../schemas/v1/fixtures/target-manifest.valid.local-lab-load.json";
+import f89 from "../../schemas/v1/fixtures/target-manifest.valid.mitm-l2.json";
 
 export const FIXTURES: ReadonlyArray<readonly [name: string, document: unknown]> = [
   ["binaries-manifest.invalid.foreign-workflow", f0],
@@ -125,58 +126,59 @@ export const FIXTURES: ReadonlyArray<readonly [name: string, document: unknown]>
   ["provider-descriptor.invalid.env-value", f32],
   ["provider-descriptor.invalid.relative-path", f33],
   ["provider-descriptor.invalid.shell-string", f34],
-  ["provider-descriptor.semantic.secret-argument-pair", f35],
-  ["provider-descriptor.semantic.secret-in-name", f36],
-  ["provider-descriptor.semantic.secret-joined-argument", f37],
-  ["provider-descriptor.valid.example", f38],
-  ["provider-protocol.invalid.hello-seq", f39],
-  ["provider-protocol.invalid.line-limit-raised", f40],
-  ["provider-protocol.invalid.load-run-below-l2", f41],
-  ["provider-protocol.invalid.missing-span", f42],
-  ["provider-protocol.invalid.mitm-run-below-l2", f43],
-  ["provider-protocol.invalid.nested-unknown-field", f44],
-  ["provider-protocol.invalid.structured-parameter", f45],
-  ["provider-protocol.invalid.unknown-field", f46],
-  ["provider-protocol.invalid.unknown-type", f47],
-  ["provider-protocol.invalid.welcome-seq", f48],
-  ["provider-protocol.semantic.bitmap-mismatch", f49],
-  ["provider-protocol.semantic.foreign-run-id", f50],
-  ["provider-protocol.semantic.level-above-manifest", f51],
-  ["provider-protocol.valid.commit", f52],
-  ["provider-protocol.valid.error", f53],
-  ["provider-protocol.valid.hello", f54],
-  ["provider-protocol.valid.on-coverage", f55],
-  ["provider-protocol.valid.on-evidence", f56],
-  ["provider-protocol.valid.on-finding", f57],
-  ["provider-protocol.valid.on-metric", f58],
-  ["provider-protocol.valid.on-progress", f59],
-  ["provider-protocol.valid.ping", f60],
-  ["provider-protocol.valid.pong", f61],
-  ["provider-protocol.valid.run-start-load", f62],
-  ["provider-protocol.valid.run-start", f63],
-  ["provider-protocol.valid.vendor-capability", f64],
-  ["provider-protocol.valid.welcome", f65],
-  ["run-state.invalid.completed-with-token", f66],
-  ["run-state.invalid.missing-nullable-field", f67],
-  ["run-state.invalid.negative-seq", f68],
-  ["run-state.invalid.suspended-without-token", f69],
-  ["run-state.semantic.updated-before-created", f70],
-  ["run-state.valid.completed", f71],
-  ["run-state.valid.crashed", f72],
-  ["run-state.valid.running", f73],
-  ["target-manifest.invalid.active-level-without-cidr", f74],
-  ["target-manifest.invalid.broad-wildcard", f75],
-  ["target-manifest.invalid.load-below-l2", f76],
-  ["target-manifest.invalid.localhost", f77],
-  ["target-manifest.invalid.mitm-below-l2", f78],
-  ["target-manifest.invalid.numeric-host", f79],
-  ["target-manifest.invalid.port-zero", f80],
-  ["target-manifest.invalid.schema-version", f81],
-  ["target-manifest.invalid.unknown-field", f82],
-  ["target-manifest.semantic.impossible-date", f83],
-  ["target-manifest.semantic.proof-ttl-over-24h", f84],
-  ["target-manifest.semantic.window-reversed", f85],
-  ["target-manifest.valid.external-l1", f86],
-  ["target-manifest.valid.local-lab-load", f87],
-  ["target-manifest.valid.mitm-l2", f88],
+  ["provider-descriptor.semantic.joined-userinfo", f35],
+  ["provider-descriptor.semantic.secret-argument-pair", f36],
+  ["provider-descriptor.semantic.secret-in-name", f37],
+  ["provider-descriptor.semantic.secret-joined-argument", f38],
+  ["provider-descriptor.valid.example", f39],
+  ["provider-protocol.invalid.hello-seq", f40],
+  ["provider-protocol.invalid.line-limit-raised", f41],
+  ["provider-protocol.invalid.load-run-below-l2", f42],
+  ["provider-protocol.invalid.missing-span", f43],
+  ["provider-protocol.invalid.mitm-run-below-l2", f44],
+  ["provider-protocol.invalid.nested-unknown-field", f45],
+  ["provider-protocol.invalid.structured-parameter", f46],
+  ["provider-protocol.invalid.unknown-field", f47],
+  ["provider-protocol.invalid.unknown-type", f48],
+  ["provider-protocol.invalid.welcome-seq", f49],
+  ["provider-protocol.semantic.bitmap-mismatch", f50],
+  ["provider-protocol.semantic.foreign-run-id", f51],
+  ["provider-protocol.semantic.level-above-manifest", f52],
+  ["provider-protocol.valid.commit", f53],
+  ["provider-protocol.valid.error", f54],
+  ["provider-protocol.valid.hello", f55],
+  ["provider-protocol.valid.on-coverage", f56],
+  ["provider-protocol.valid.on-evidence", f57],
+  ["provider-protocol.valid.on-finding", f58],
+  ["provider-protocol.valid.on-metric", f59],
+  ["provider-protocol.valid.on-progress", f60],
+  ["provider-protocol.valid.ping", f61],
+  ["provider-protocol.valid.pong", f62],
+  ["provider-protocol.valid.run-start-load", f63],
+  ["provider-protocol.valid.run-start", f64],
+  ["provider-protocol.valid.vendor-capability", f65],
+  ["provider-protocol.valid.welcome", f66],
+  ["run-state.invalid.completed-with-token", f67],
+  ["run-state.invalid.missing-nullable-field", f68],
+  ["run-state.invalid.negative-seq", f69],
+  ["run-state.invalid.suspended-without-token", f70],
+  ["run-state.semantic.updated-before-created", f71],
+  ["run-state.valid.completed", f72],
+  ["run-state.valid.crashed", f73],
+  ["run-state.valid.running", f74],
+  ["target-manifest.invalid.active-level-without-cidr", f75],
+  ["target-manifest.invalid.broad-wildcard", f76],
+  ["target-manifest.invalid.load-below-l2", f77],
+  ["target-manifest.invalid.localhost", f78],
+  ["target-manifest.invalid.mitm-below-l2", f79],
+  ["target-manifest.invalid.numeric-host", f80],
+  ["target-manifest.invalid.port-zero", f81],
+  ["target-manifest.invalid.schema-version", f82],
+  ["target-manifest.invalid.unknown-field", f83],
+  ["target-manifest.semantic.impossible-date", f84],
+  ["target-manifest.semantic.proof-ttl-over-24h", f85],
+  ["target-manifest.semantic.window-reversed", f86],
+  ["target-manifest.valid.external-l1", f87],
+  ["target-manifest.valid.local-lab-load", f88],
+  ["target-manifest.valid.mitm-l2", f89],
 ];

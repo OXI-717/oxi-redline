@@ -65,8 +65,9 @@ CI is split, so a change runs only what it can break.
 live test that joins them is `npm run test:live`. Run it yourself when you touch
 the protocol or the provider host; `release.yml` runs it before every release.
 
-`npm run check:publish` needs a clean working tree. On a branch it accepts only a
-missing release tag; on the tag it accepts nothing.
+`npm run check:publish` needs a clean working tree. On a branch it accepts
+`no-release-tag` and, after the first release, `release-behind-head` and
+`version-mismatch`. On the tag it accepts no warning.
 
 Before a pull request:
 

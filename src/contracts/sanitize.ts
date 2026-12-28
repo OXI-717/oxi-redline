@@ -52,7 +52,12 @@ export function sanitizeField(input: string, maxCharacters: number): string {
   return text;
 }
 
-/** Also handles `--flag value` pairs, which a per-argument pass cannot see. */
+const takesSecret = (flag: string) => ARGV_SECRET_FLAG.test(flag) || ARGV_USERINFO_FLAGS.has(flag);
+
+/**
+ * Also handles sensitive flags, which a per-argument pass cannot judge: the
+ * whole value goes, both in `--flag value` and in `--flag=value`.
+ */
 export function sanitizeArgv(argv: readonly string[]): string[] {
   let redactNext = false;
   return argv.map((argument) => {
@@ -60,7 +65,12 @@ export function sanitizeArgv(argv: readonly string[]): string[] {
       redactNext = false;
       return rules.argv_replacement;
     }
-    redactNext = ARGV_SECRET_FLAG.test(argument) || ARGV_USERINFO_FLAGS.has(argument);
+    const equals = argument.indexOf("=");
+    const flag = argument.slice(0, equals);
+    if (equals !== -1 && equals < argument.length - 1 && takesSecret(flag)) {
+      return `${sanitizeBeforeHash(flag)}=${rules.argv_replacement}`;
+    }
+    redactNext = takesSecret(argument);
     return sanitizeBeforeHash(argument);
   });
 }
