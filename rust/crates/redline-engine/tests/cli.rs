@@ -53,7 +53,11 @@ fn standalone_hello_prints_a_valid_welcome() {
         panic!("expected welcome, got {text}");
     };
     assert_eq!(welcome.provider.name, "redline-engine");
-    assert_eq!(welcome.capability_bitmap, 1, "only hello is available");
+    assert_eq!(
+        welcome.capability_bitmap,
+        1 | (1 << 4) | (1 << 5),
+        "hello and both load transports"
+    );
 }
 
 #[test]
@@ -92,17 +96,6 @@ fn valid_calls_report_contract_only() {
     let lab = lab.to_str().unwrap();
     for args in [
         vec!["proxy", "--manifest", lab, "--profile", "load"],
-        vec![
-            "load",
-            "--manifest",
-            lab,
-            "--scenario",
-            lab,
-            "--proxy",
-            "127.0.0.1:18080",
-            "--virtual-users",
-            "1000",
-        ],
         vec![
             "tls-probe",
             "--manifest",
@@ -221,4 +214,34 @@ fn out_of_scope_calls_are_rejected() {
         Some(2)
     );
     assert_eq!(run(&["unknown"]).status.code(), Some(2));
+}
+
+#[test]
+fn load_refuses_a_manifest_as_a_scenario_and_never_echoes_bad_yaml() {
+    let lab = fixture("target-manifest.valid.local-lab-load.json");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/load/target")
+        .join(format!("cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = ["synthetic", "-marker-", "only"].concat();
+    let malformed = dir.join("invalid.yaml");
+    std::fs::write(&malformed, format!("{marker}: [")).unwrap();
+    for scenario in [&lab, &malformed] {
+        let output = run(&[
+            "load",
+            "--manifest",
+            lab.to_str().unwrap(),
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--proxy",
+            "127.0.0.1:18080",
+            "--virtual-users",
+            "1",
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(json(&output)["state"], "rejected");
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains(&marker));
+        }
+    }
 }

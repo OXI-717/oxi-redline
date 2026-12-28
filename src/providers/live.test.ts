@@ -54,7 +54,7 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
         seq: 0,
         provider: { name, version: VERSION },
         accepted_schema_version: SCHEMA_VERSION,
-        capability_bitmap: 1,
+        capability_bitmap: name === "redline-engine" ? 1 | (1 << 4) | (1 << 5) : 1,
       });
       const unfinished = session.welcome.capabilities.filter((entry) => entry.state === "contract-only");
       expect(unfinished.length, "unfinished features are announced as such").toBeGreaterThan(0);

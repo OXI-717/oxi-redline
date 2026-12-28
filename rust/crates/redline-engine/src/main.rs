@@ -1,8 +1,6 @@
 //! `redline-engine`: one binary for the proxy, load, TLS probe and watchdog.
-//!
-//! In this release `hello` is complete. The other subcommands freeze their
-//! interface: they validate every argument, including the scope of the target
-//! manifest, and answer with a structured status and a non-zero exit code.
+
+mod load;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -29,8 +27,8 @@ const PROVIDER: Provider<'static> = Provider {
         (capability::PROXY_DAST_PASSTHROUGH, ContractOnly),
         (capability::PROXY_DAST_MITM, ContractOnly),
         (capability::PROXY_LOAD, ContractOnly),
-        (capability::LOAD_HTTP2, ContractOnly),
-        (capability::LOAD_WEBSOCKET, ContractOnly),
+        (capability::LOAD_HTTP2, Available),
+        (capability::LOAD_WEBSOCKET, Available),
         (capability::TLS_PROBE, ContractOnly),
         (capability::WATCHDOG, ContractOnly),
     ],
@@ -141,11 +139,6 @@ enum Accepted {
         profile: NetworkProfile,
         listen: SocketAddr,
     },
-    Load {
-        target_id: String,
-        proxy: SocketAddr,
-        virtual_users: u32,
-    },
     TlsProbe {
         target_id: String,
         host: String,
@@ -202,25 +195,6 @@ fn proxy(args: &ProxyArgs) -> Result<Accepted, String> {
     })
 }
 
-fn load(args: &LoadArgs) -> Result<Accepted, String> {
-    let manifest = load_manifest(&args.manifest)?;
-    require(
-        manifest.network_profile == NetworkProfile::Load,
-        "the manifest does not allow the load profile",
-    )?;
-    require(
-        args.virtual_users <= manifest.max_concurrency,
-        "virtual_users exceeds max_concurrency of the manifest",
-    )?;
-    require(args.proxy.ip().is_loopback(), "proxy must be loopback")?;
-    read_bounded(&args.scenario).map_err(|error| format!("scenario: {error}"))?;
-    Ok(Accepted::Load {
-        target_id: manifest.target_id,
-        proxy: args.proxy,
-        virtual_users: args.virtual_users,
-    })
-}
-
 fn tls_probe(args: &TlsProbeArgs) -> Result<Accepted, String> {
     let manifest = load_manifest(&args.manifest)?;
     require(
@@ -270,7 +244,7 @@ fn main() -> ExitCode {
             }
         },
         Command::Proxy(args) => report("proxy", proxy(&args)),
-        Command::Load(args) => report("load", load(&args)),
+        Command::Load(args) => load::command(args),
         Command::TlsProbe(args) => report("tls-probe", tls_probe(&args)),
         Command::Watchdog(args) => report("watchdog", watchdog(&args)),
     }
