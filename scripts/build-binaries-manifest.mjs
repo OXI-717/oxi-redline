@@ -20,6 +20,12 @@ if (identity === undefined) {
   process.exit(2);
 }
 
+const version = /^v((0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))$/.exec(release);
+if (version === null) {
+  console.error("A release tag must be vX.Y.Z without a suffix.");
+  process.exit(1);
+}
+
 const files = readdirSync(directory).sort();
 if (JSON.stringify(files) !== JSON.stringify(EXPECTED)) {
   console.error(`Expected exactly these files:\n${EXPECTED.join("\n")}\nFound:\n${files.join("\n")}`);
@@ -34,8 +40,8 @@ const artifacts = files.map((file) => {
 const manifest = {
   schema_version: "1.0.0",
   release,
-  channel: release.includes("-") ? "current" : "stable",
-  minimum_version: release.slice(1),
+  channel: version[2] === "0" ? "current" : "stable",
+  minimum_version: version[1],
   source_commit: commit,
   workflow_identity: identity,
   generated_at: new Date().toISOString(),

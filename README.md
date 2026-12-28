@@ -94,6 +94,15 @@ kill_grace_ms = 2000
 you add that key to the "Approved providers" setting. Any change to the
 descriptor or the binary needs a new approval.
 
+A descriptor must not contain secrets. Redline refuses one in which it recognizes a
+secret, for example `--api-key <value>`, `--password=<value>` or `-u <user>`. Give
+the provider its credentials in its own configuration. `env_allowlist` can name
+only `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+
+Providers run on Linux and macOS. On Windows the host refuses to start one with
+`not_supported`, because it cannot yet stop a provider together with all its
+children. The `outpost-agent` binary for Windows is separate: you run it yourself.
+
 The host runs a verified private copy of the binary, without a shell and with
 only the environment variables you listed. A SHA-256 check does not make a
 program safe: a provider runs with your user's permissions. Approve only programs

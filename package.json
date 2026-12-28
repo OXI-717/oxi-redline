@@ -58,6 +58,7 @@
     "generate": "node scripts/generate-contract-index.mjs",
     "check:generated": "node scripts/generate-contract-index.mjs --check",
     "check:hygiene": "node scripts/check-public-hygiene.mjs",
+    "check:publish": "node scripts/check-publish.mjs",
     "check:schemas": "node scripts/validate-schemas.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

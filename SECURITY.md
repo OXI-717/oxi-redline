@@ -38,6 +38,8 @@ These are known limits, not vulnerabilities:
   sandbox in this release.
 - The approval setting protects against changed or announced programs. It does not
   protect against someone who can already change your BB settings.
+- Providers do not run on Windows: the host refuses with `not_supported` until it can
+  stop a whole process tree there.
 - The sanitizer knows common secret formats. It cannot recognize every secret.
 
 ## Misuse

@@ -31,6 +31,8 @@ Every file, fixture, commit message and CI log can be read by anyone.
 - Sanitizer rules live in `schemas/v1/sanitizer-rules.json`. A rule must run in
   linear time, mean the same in Rust and JavaScript, and change nothing on a
   second pass.
+- Raw JSON goes through `parseJson` or `Contract::from_json`, never through a bare
+  parser. `vectors.ndjson.json` holds the lines on which both must agree.
 
 ## Rules the code must keep
 
@@ -39,6 +41,9 @@ Every file, fixture, commit message and CI log can be read by anyone.
 - A model can dispute a finding. It can never hide one.
 - Record what was not checked as `no_data` or `not_supported`, never as `pass`.
 - An unfinished command reports `contract-only` and exits with code 3.
+- Never complete a run that names evidence which is not stored.
+- Refuse a provider descriptor with a recognizable secret at every way in.
+  `env_allowlist` is a closed list.
 - Start providers from an argument list, never through a shell, and only after
   the SHA-256 check and a human approval.
 - `outpost-agent` has no network code and never depends on `redline-engine`.
@@ -51,14 +56,17 @@ CI is split, so a change runs only what it can break.
 | Workflow | Runs when | Checks |
 | --- | --- | --- |
 | `ci-schemas.yml` | `schemas/` changes | Schemas and fixtures |
-| `ci-ts.yml` | Plugin code or schemas change | Types, tests, plugin build, hygiene |
+| `ci-ts.yml` | Plugin code or schemas change | Types, tests, plugin build, marketplace listing |
 | `ci-rust.yml` | `rust/` or schemas change | Format, clippy, tests, licenses |
-| `ci-security.yml` | Every pull request | Secrets in the whole history |
+| `ci-security.yml` | Every pull request | Hygiene, secrets in the whole history |
 | `release.yml` | A `v*.*.*` tag is pushed | Everything, then signed binaries |
 
 `ci-ts.yml` never builds Rust and `ci-rust.yml` never installs npm packages. The
 live test that joins them is `npm run test:live`. Run it yourself when you touch
 the protocol or the provider host; `release.yml` runs it before every release.
+
+`npm run check:publish` needs a clean working tree. On a branch it accepts only a
+missing release tag; on the tag it accepts nothing.
 
 Before a pull request:
 
@@ -68,6 +76,15 @@ npm run typecheck && npm test && npx --no-install bb plugin build .
 cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace && cargo deny check licenses bans sources
 ```
+
+## Releases
+
+- A release tag is `vX.Y.Z` without a suffix and equals the version in
+  `package.json` and `rust/Cargo.toml`. Major version 0 goes to the `current`
+  channel, later ones to `stable`.
+- `release.yml` stops unless immutable releases are on. To check the setting it
+  needs the secret `RELEASE_SETTINGS_TOKEN`: a fine-grained token of the owner with
+  read access to "Administration" of this repository and nothing else.
 
 ## Dependencies
 

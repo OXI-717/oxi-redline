@@ -19,6 +19,7 @@ This is the foundation release. It includes the contracts, the store, the provid
 ## Requirements
 
 - BB 0.52 or newer.
+- Linux or macOS to run providers. Windows is not supported yet.
 - At least one provider to record results. No account or external service is needed.
 - Written permission for every system you test. A template is in [AUTHORIZATION.md](https://github.com/OXI-717/oxi-redline/blob/main/AUTHORIZATION.md).
 

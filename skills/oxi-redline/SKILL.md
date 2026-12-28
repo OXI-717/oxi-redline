@@ -22,7 +22,8 @@ findings and the coverage verdict of one run. Without `run_id` it reads the newe
 
 1. Read the coverage verdict before you say anything about findings.
 2. Call a run clean only when the verdict is `clean` and its state is `completed`.
-   `no_coverage` and `incomplete` mean that something was not checked. Say what.
+   `no_coverage` and `incomplete` mean that something was not checked or the run did
+   not finish. Say what.
 3. A finding with `refuted_by: "llm"` is still open. A model may dispute a finding.
    Only a person or a deterministic check can close it.
 4. Only `reproduced` findings were confirmed by the deterministic re-executor.
@@ -37,6 +38,8 @@ findings and the coverage verdict of one run. Without `run_id` it reads the newe
   setting. Show the user the key from `bb redline status` and let them decide.
 - Never test a system without the written permission described in
   `AUTHORIZATION.md`. Refuse targets the user does not own or control.
+- Providers run on Linux and macOS only. On Windows the start fails with
+  `not_supported`: report that, do not work around it.
 - This release has the contracts, the store and the provider host. It does not
   scan or load anything by itself. A capability announced as `contract-only` does
   not work yet: say so and do not simulate its result.
