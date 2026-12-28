@@ -15,8 +15,7 @@ const TARGETS = [
   "x86_64-pc-windows-msvc",
 ];
 
-// Development packages that are compiled into dist/ as well.
-const BUNDLED_DEV_PACKAGES = ["class-variance-authority", "clsx", "tailwind-merge"];
+// BB supplies these, and every devDependency that src/ imports, at load time.
 const PROVIDED_BY_HOST = new Set(["react", "react-dom"]);
 
 function npmPackages() {
@@ -35,7 +34,7 @@ function npmPackages() {
     for (const dependency of Object.keys(dependencies)) visit(dependency, path);
   };
   const { dependencies } = json(join(root, "package.json"));
-  for (const name of [...Object.keys(dependencies), ...BUNDLED_DEV_PACKAGES]) visit(name, root);
+  for (const name of Object.keys(dependencies)) visit(name, root);
   return [...found.values()];
 }
 
