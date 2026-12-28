@@ -234,20 +234,21 @@ impl Metrics {
     }
 
     pub fn snapshot(&self, window_ms: u32) -> OnMetric {
-        self.capture(window_ms, false)
+        self.capture(window_ms, None)
     }
 
-    pub fn terminal(&self, window_ms: u32) -> OnMetric {
-        self.capture(window_ms, true)
+    pub fn terminal(&self, window_ms: u32, stopped_at: Instant) -> OnMetric {
+        self.capture(window_ms, Some(stopped_at))
     }
 
-    fn capture(&self, window_ms: u32, terminal: bool) -> OnMetric {
+    fn capture(&self, window_ms: u32, stopped_at: Option<Instant>) -> OnMetric {
         let mut state = self.state.lock().expect("metrics");
         let State {
             window: w,
             activity,
         } = &mut *state;
-        let now = Instant::now();
+        let terminal = stopped_at.is_some();
+        let now = stopped_at.unwrap_or_else(Instant::now);
         for cursor in activity.arrivals.values_mut() {
             cursor.advance(w, self.start, now);
         }
@@ -255,7 +256,11 @@ impl Metrics {
         let mut max_age = 0;
         // Include a request that crossed the warm-up boundary only for
         // the time it has been blocking a VU during measurement.
-        for flight in activity.pending.values().filter(|_| now >= self.start) {
+        for flight in activity
+            .pending
+            .values()
+            .filter(|f| now >= self.start && now >= f.sent)
+        {
             in_flight += 1;
             max_age =
                 max_age.max(now.duration_since(flight.sent.max(self.start)).as_micros() as u64);

@@ -336,7 +336,8 @@ async fn regression_hanging_request_survives_windows_and_shutdown() {
                 iterations_per_second: 50,
             };
         }
-        let (_, samples) = exercise(input).await;
+        let (ok, samples) = exercise(input).await;
+        assert!(ok, "unexpected abort: {:?}", samples.last());
         let (last, earlier) = samples.split_last().unwrap();
         assert_eq!(count(&samples, "requests"), 3);
         assert!(
@@ -350,7 +351,8 @@ async fn regression_hanging_request_survives_windows_and_shutdown() {
         assert!(last.value > 700_000.0);
         if arrival {
             assert!(count(earlier, "missed_arrivals") > 10);
-            assert!((40..=59).contains(&count(&samples, "missed_arrivals")));
+            // 60 scheduled starts in [0, 1200 ms), two iterations started.
+            assert_eq!(count(&samples, "missed_arrivals"), 58);
         }
     }
 }
@@ -489,7 +491,8 @@ fn regression_terminal_window_has_a_reserved_output_slot() {
     let dropped = out.drops.load(Relaxed);
     assert!(dropped > 0);
     metrics.begin(metrics::Request::Step(1), None, None);
-    out.submit_tail(metrics.terminal(100)).unwrap();
+    out.submit_tail(metrics.terminal(100, Instant::now()))
+        .unwrap();
     assert!(out.finish(false));
     let samples = decode(&capture.0.lock().unwrap());
     assert_eq!(samples.last().unwrap().metrics_dropped, dropped);
@@ -510,4 +513,21 @@ async fn regression_refresh_during_stalled_step_uses_existing_h2_connection() {
     assert_eq!(lab.state.h2.load(Relaxed), 1);
     assert!(lab.state.refreshed.load(Relaxed) >= 2);
     assert!(count(&samples, "unfinished") >= 1);
+}
+
+#[test]
+fn regression_draining_does_not_add_arrivals() {
+    let cutoff = Instant::now() - Duration::from_secs(1);
+    let start = cutoff - Duration::from_millis(100);
+    let metrics = Metrics::new(start);
+    metrics.start_iteration(
+        0,
+        metrics::Arrival {
+            next: start + Duration::from_millis(20),
+            period: Duration::from_millis(20),
+            iteration: 1,
+        },
+    );
+    let last = metrics.terminal(100, cutoff);
+    assert_eq!(last.labels["missed_arrivals"], "4");
 }

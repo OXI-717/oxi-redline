@@ -191,6 +191,8 @@ async fn drive(
             }
         }
     };
+    // Cancellation and draining must not create additional scheduled slots.
+    let stopped_at = Instant::now().min(end);
     if let Some(fuse) = fuse {
         fuse.stopping();
     }
@@ -203,10 +205,10 @@ async fn drive(
     {
         tasks.abort_all();
     }
-    let elapsed = Instant::now().saturating_duration_since(last);
+    let elapsed = stopped_at.saturating_duration_since(last);
     // An abort can land just after a rotation. Preserve its error even when
     // the partial window is shorter than the minimum v1 reporting interval.
-    let mut tail = run.metrics.terminal(milliseconds(elapsed));
+    let mut tail = run.metrics.terminal(milliseconds(elapsed), stopped_at);
     if elapsed < Duration::from_millis(100) {
         tail.labels
             .insert("partial_ms".into(), elapsed.as_millis().to_string());
