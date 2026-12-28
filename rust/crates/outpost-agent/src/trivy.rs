@@ -35,6 +35,8 @@ pub fn scan_args(target: &str, cache_dir: Option<&str>) -> Result<Vec<String>, (
         "vuln".to_owned(),
         "--skip-db-update".to_owned(),
         "--offline-scan".to_owned(),
+        // Package lists prove that the scan was not empty.
+        "--list-all-pkgs".to_owned(),
         "--disable-telemetry".to_owned(),
         "--skip-version-check".to_owned(),
         "--skip-java-db-update".to_owned(),
@@ -76,25 +78,22 @@ pub fn parse_report(json: &str) -> Result<ScanCounts, ()> {
         return Err(());
     }
     let mut report = ScanCounts::default();
-    if let Some(metadata) = object
-        .get("Metadata")
-        .and_then(serde_json::Value::as_object)
-    {
-        report.os_packages_scanned = metadata
-            .get("OS")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|os| os.get("Family"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|family| !family.is_empty());
-    }
+    // `Metadata.OS` alone proves nothing: Trivy sets it for a distribution it
+    // cannot scan and then omits the OS package result.
+    let end_of_life = value
+        .pointer("/Metadata/OS/EOSL")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if let Some(results) = object.get("Results") {
         let results = results.as_array().ok_or(())?;
         for result in results {
             let result = result.as_object().ok_or(())?;
-            report.os_packages_scanned |= result
-                .get("Class")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|class| class == "os-pkgs");
+            report.os_packages_scanned |= !end_of_life
+                && result.get("Class").and_then(serde_json::Value::as_str) == Some("os-pkgs")
+                && result
+                    .get("Packages")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|packages| !packages.is_empty());
             let Some(vulnerabilities) = result.get("Vulnerabilities") else {
                 continue;
             };
@@ -232,9 +231,22 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     }
 
     let snapshot_results = snapshot.evaluate(now);
+    let bundle = match bundle_signature.as_deref() {
+        None => RuleResult::new("bundle", Status::NoData, "bundle_unverified"),
+        Some("missing") => RuleResult::new("bundle", Status::NoData, "bundle_unsigned"),
+        Some("invalid") => RuleResult::new("bundle", Status::Fail, "bundle_signature_invalid"),
+        Some("valid") if bundle_files.is_empty() => {
+            RuleResult::new("bundle", Status::NoData, "bundle_empty")
+        }
+        Some("valid") => RuleResult::new("bundle", Status::Pass, "bundle_verified"),
+        Some(_) => return Err(()),
+    };
+    // A rejected signature is a `fail` on every path, including early exits.
+    let bundle_failure = || (bundle.status == Status::Fail).then(|| bundle.clone());
     let mut results = Vec::new();
     let Some(os) = os.as_deref() else {
         results.push(RuleResult::new("os", Status::NoData, "os_missing"));
+        results.extend(bundle_failure());
         results.extend(snapshot_results);
         return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     };
@@ -244,6 +256,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             Status::NotSupported,
             "unsupported_os",
         ));
+        results.extend(bundle_failure());
         results.extend(snapshot_results);
         return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     }
@@ -254,6 +267,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     ));
     let Some((declared_version, declared_digest)) = tool.as_ref() else {
         results.push(RuleResult::new("tool", Status::NoData, "tool_missing"));
+        results.extend(bundle_failure());
         results.extend(snapshot_results);
         return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     };
@@ -290,6 +304,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             Status::NotSupported,
             "tool_version_unsupported",
         ));
+        results.extend(bundle_failure());
         results.extend(snapshot_results);
         return Ok(ModuleReport::from_results("vulnerabilities", now, results));
     }
@@ -317,28 +332,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         }
     };
 
-    match bundle_signature.as_deref() {
-        None => results.push(RuleResult::new(
-            "bundle",
-            Status::NoData,
-            "bundle_unverified",
-        )),
-        Some("missing") => {
-            results.push(RuleResult::new("bundle", Status::NoData, "bundle_unsigned"));
-        }
-        Some("invalid") => {
-            results.push(RuleResult::new(
-                "bundle",
-                Status::Fail,
-                "bundle_signature_invalid",
-            ));
-        }
-        Some("valid") if bundle_files.is_empty() => {
-            results.push(RuleResult::new("bundle", Status::NoData, "bundle_empty"));
-        }
-        Some("valid") => results.push(RuleResult::new("bundle", Status::Pass, "bundle_verified")),
-        Some(_) => return Err(()),
-    }
+    results.push(bundle);
 
     if stale {
         // Findings from a stale database are no data, but a `fail` in the
@@ -497,7 +491,7 @@ mod tests {
 
     #[test]
     fn clean_reports_and_scan_proof() {
-        let proven = r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.10.0"}},"Results":[{"Vulnerabilities":[]}]}"#;
+        let proven = r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.10.0"}},"Results":[{"Class":"os-pkgs","Packages":[{"Name":"a"}],"Vulnerabilities":[]}]}"#;
         let lines = report_evidence(proven).expect("report");
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines.iter().any(|line| line == "finding critical 0"));
@@ -604,5 +598,46 @@ mod tests {
         assert!(scan_args("relative", None).is_err());
         assert!(scan_args("/tmp/docker.sock", None).is_err());
         assert!(scan_args("-o", None).is_err());
+    }
+
+    #[test]
+    fn os_metadata_alone_does_not_prove_a_scan() {
+        for unproven in [
+            // Unsupported distribution: detected, but no OS package result.
+            r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"exampleos","Name":"1"}}}"#,
+            // Detected OS with an empty package list.
+            r#"{"SchemaVersion":2,"Results":[{"Class":"os-pkgs","Type":"debian"}]}"#,
+            // End of life: there are no advisories left to match.
+            r#"{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"8","EOSL":true}},"Results":[{"Class":"os-pkgs","Packages":[{"Name":"a"}]}]}"#,
+        ] {
+            assert_eq!(report_evidence(unproven), Ok(Vec::new()), "{unproven}");
+        }
+        let proven =
+            r#"{"SchemaVersion":2,"Results":[{"Class":"os-pkgs","Packages":[{"Name":"a"}]}]}"#;
+        assert_eq!(report_evidence(proven).expect("report").len(), 5);
+    }
+
+    #[test]
+    fn the_scan_lists_packages() {
+        let args = scan_args("/var/lib/example-root", None).expect("args");
+        assert!(args.iter().any(|arg| arg == "--list-all-pkgs"));
+    }
+
+    #[test]
+    fn an_invalid_bundle_fails_on_every_early_path() {
+        for head in [
+            vec![],
+            vec!["os windows".to_owned()],
+            vec!["os linux".to_owned()],
+            vec![
+                "os linux".to_owned(),
+                format!("tool trivy 0.71.0 {}", "a".repeat(64)),
+            ],
+        ] {
+            let mut lines = head.clone();
+            lines.push("bundle_signature invalid".to_owned());
+            let report = check(&lines, 100).expect("valid");
+            assert_eq!(report.status, Status::Fail, "{head:?}");
+        }
     }
 }

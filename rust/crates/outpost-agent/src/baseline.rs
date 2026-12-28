@@ -99,6 +99,13 @@ impl Snapshot {
         }
     }
 
+    /// True when at least one observation belongs to a rule with this prefix.
+    pub fn observes(&self, prefix: &str) -> bool {
+        self.observations
+            .keys()
+            .any(|rule| rule.starts_with(prefix))
+    }
+
     pub fn evaluate(&self, now: u64) -> Vec<RuleResult> {
         let mut results = Vec::new();
         for rule in &self.order {

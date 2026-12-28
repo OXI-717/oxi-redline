@@ -190,6 +190,19 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
     // Privileged group sizes and GPO content hashes arrive as shared snapshot
     // `obs` lines: without a `ref` they are `no_data`, never a pass.
     results.extend(snapshot_results);
+    // Drift facts that were never collected are not a clean result.
+    for (prefix, rule, reason) in [
+        (
+            "privileged_",
+            "privileged_groups",
+            "privileged_groups_missing",
+        ),
+        ("gpo_", "gpo_inventory", "gpo_missing"),
+    ] {
+        if !snapshot.observes(prefix) {
+            results.push(RuleResult::new(rule, Status::NoData, reason));
+        }
+    }
     results.push(RuleResult::new(
         "os_supported",
         Status::Pass,
@@ -558,5 +571,21 @@ mod tests {
         lines.push("domain_joined no".to_owned());
         let report = check(&lines, 100).expect("valid");
         assert_eq!(report.status, Status::Fail);
+    }
+
+    #[test]
+    fn missing_drift_facts_are_no_data() {
+        let report = check(&domain(10_000), 10_000).expect("valid");
+        assert_eq!(report.status, Status::NoData);
+        for rule in ["privileged_groups", "gpo_inventory"] {
+            assert!(
+                report
+                    .results
+                    .iter()
+                    .any(|entry| entry.rule == rule && entry.status == Status::NoData),
+                "{rule}: {:?}",
+                report.results
+            );
+        }
     }
 }

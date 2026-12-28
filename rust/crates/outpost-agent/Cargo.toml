@@ -12,10 +12,12 @@ publish.workspace = true
 # tests/isolation.rs checks the resolved dependency tree. `nix` is only the
 # safe signal wrapper used to terminate a timed-out tool process group.
 [dependencies]
-nix.workspace = true
 redline-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

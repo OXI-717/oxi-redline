@@ -1210,7 +1210,7 @@ fn trivy_adapter_accepts_large_reports_and_verifies_the_tool() {
         })
         .collect();
     let report_json = format!(
-        r#"{{"SchemaVersion":2,"Metadata":{{"OS":{{"Family":"alpine","Name":"3.10.0"}}}},"Results":[{{"Vulnerabilities":[{}]}}]}}"#,
+        r#"{{"SchemaVersion":2,"Results":[{{"Class":"os-pkgs","Packages":[{{"Name":"a"}}],"Vulnerabilities":[{}]}}]}}"#,
         entries.join(",")
     );
     assert!(report_json.len() > 70 * 1024);
@@ -1362,7 +1362,7 @@ fn collector_scripts_match_the_reviewed_policies() {
     let hk = include_str!("../../../../scripts/outpost/collect-hardeningkitty.ps1");
     // HardeningKitty writes the report only with -Report and appends to an
     // existing file, so the target must not exist before the audit.
-    assert!(hk.contains("-Report $OutputFile"));
+    assert!(hk.contains("-Report -ReportFile $OutputFile"));
     assert!(hk.contains("Test-Path -LiteralPath $OutputFile"));
 
     let bundle = include_str!("../../../../scripts/outpost/verify-trivy-bundle.py");
@@ -1429,5 +1429,237 @@ fn seal_report_wraps_ndjson_through_gpg() {
     }
     assert!(args.contains(&signer));
     assert!(args.contains(&recipient));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Evidence that only the agent or the report may produce cannot also arrive
+/// on stdin and turn an unverified or unproven scan into a pass.
+#[cfg(unix)]
+#[test]
+fn stdin_cannot_supply_what_the_agent_must_observe() {
+    let dir = temp_dir("trivy-self-attest");
+    let trivy = fake_tool(
+        &dir,
+        "trivy",
+        "case \"$1\" in --version) exit 1 ;; *) printf '{\"SchemaVersion\":2}' ;; esac",
+    );
+    let report = dir.join("empty.json");
+    fs::write(&report, r#"{"SchemaVersion":2}"#).unwrap();
+    let hash = "a".repeat(64);
+    let base = format!("os linux\ntool trivy 0.72.0 {hash}\n");
+    let adapter = [
+        "check",
+        "--module",
+        "vulnerabilities",
+        "--adapter",
+        "trivy",
+        "--tool",
+        trivy.to_str().unwrap(),
+        "--target",
+        "/var/lib/example-root",
+    ];
+    let from_report = [
+        "check",
+        "--module",
+        "vulnerabilities",
+        "--report",
+        report.to_str().unwrap(),
+    ];
+    for (args, extra) in [
+        (&adapter[..], format!("tool_observed 0.72.0 {hash}\n")),
+        (&adapter[..], "finding critical 0\n".to_owned()),
+        (&from_report[..], "finding critical 0\n".to_owned()),
+    ] {
+        let output = run_stdin(args, &format!("{base}{extra}"));
+        assert_eq!(output.status.code(), Some(2), "{extra}: {output:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_adapter_never_hides_an_expired_exception() {
+    let expired = "ref rule_a value 100\nobs rule_a value\n";
+    for (module, adapter, extra) in [
+        (
+            "vulnerabilities",
+            "trivy",
+            ["--target", "/var/lib/example-root"],
+        ),
+        ("baseline", "lynis", ["--target", "/var/lib/example-root"]),
+        ("backups", "pgbackrest", ["--target", "synthetic"]),
+    ] {
+        let output = run_stdin(
+            &[
+                "check",
+                "--module",
+                module,
+                "--adapter",
+                adapter,
+                "--tool",
+                "/nonexistent/example-tool",
+                extra[0],
+                extra[1],
+            ],
+            expired,
+        );
+        assert_eq!(output.status.code(), Some(1), "{adapter}: {output:?}");
+        let report = &json_lines(&output)[0];
+        assert_eq!(report["status"], "fail", "{adapter}");
+        assert_eq!(report["reason"], "exception_expired", "{adapter}");
+    }
+    // Module evidence has no meaning for a backup adapter.
+    let output = run_stdin(
+        &[
+            "check",
+            "--module",
+            "backups",
+            "--adapter",
+            "wal-g",
+            "--tool",
+            "/nonexistent/example-tool",
+        ],
+        "os linux\n",
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+/// PowerShell is present on the CI runners; elsewhere the behavioural checks
+/// of the collectors are skipped.
+#[cfg(unix)]
+fn pwsh(args: &[&str]) -> Option<Output> {
+    match Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .args(args)
+        .output()
+    {
+        Ok(output) => Some(output),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: pwsh is not installed");
+            None
+        }
+        Err(error) => panic!("cannot run pwsh: {error}"),
+    }
+}
+
+/// Copies a collector and keeps only the module path under test.
+#[cfg(unix)]
+fn collector_copy(dir: &Path, script: &str, module_path: &str) -> PathBuf {
+    let text: String = script
+        .lines()
+        .map(|line| {
+            if line.starts_with("$env:PSModulePath =") {
+                format!("$env:PSModulePath = {module_path}\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    let path = dir.join("collector.ps1");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn hardeningkitty_wrapper_produces_a_parsable_report() {
+    let dir = temp_dir("hk-wrapper");
+    let module = dir.join("modules/HardeningKitty");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(
+        module.join("HardeningKitty.psm1"),
+        include_str!("powershell/HardeningKitty.psm1"),
+    )
+    .unwrap();
+    let wrapper = collector_copy(
+        &dir,
+        include_str!("../../../../scripts/outpost/collect-hardeningkitty.ps1"),
+        &format!(
+            "'{}:' + $PSHOME + '/Modules'",
+            dir.join("modules").display()
+        ),
+    );
+    let report = dir.join("report.csv");
+    let args = [
+        wrapper.to_str().unwrap(),
+        "-OutputFile",
+        report.to_str().unwrap(),
+        "-ConfigPath",
+        "/opt/example/list.csv",
+    ];
+    let Some(output) = pwsh(&args) else {
+        return;
+    };
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // Only the report reaches stdout: banners would break the parser.
+    assert!(stdout.starts_with("\"ID\""), "{stdout}");
+    assert!(stdout.contains("\"Passed\""), "{stdout}");
+    // A second run would append to the old report, so it is refused.
+    let output = pwsh(&args).expect("pwsh");
+    assert!(!output.status.success(), "{output:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn ad_collector_reports_only_what_it_could_read() {
+    let dir = temp_dir("ad-collector");
+    let mock = dir.join("ad-mock.ps1");
+    fs::write(&mock, include_str!("powershell/ad-mock.ps1")).unwrap();
+    let collector = collector_copy(
+        &dir,
+        include_str!("../../../../scripts/outpost/collect-ad.ps1"),
+        "$PSHOME + '/Modules'",
+    );
+    let collect = |scenario: &str| {
+        let output = pwsh(&[
+            mock.to_str().unwrap(),
+            "-Collector",
+            collector.to_str().unwrap(),
+            "-Scenario",
+            scenario,
+        ])?;
+        assert!(output.status.success(), "{scenario}: {output:?}");
+        Some(String::from_utf8(output.stdout).unwrap())
+    };
+    let Some(healthy) = collect("healthy") else {
+        return;
+    };
+    // Only the client-logon template open to ordinary users is vulnerable.
+    let templates: Vec<_> = healthy
+        .lines()
+        .filter(|line| line.starts_with("adcs "))
+        .collect();
+    assert_eq!(
+        templates,
+        [
+            "adcs t0001 safe",
+            "adcs t0002 vulnerable",
+            "adcs t0003 safe",
+            "adcs t0004 safe"
+        ],
+        "{healthy}"
+    );
+    let gpo = healthy
+        .lines()
+        .find(|line| line.starts_with("obs gpo_"))
+        .expect("gpo line");
+    let fields: Vec<_> = gpo.split(' ').collect();
+    assert_eq!((fields[1].len(), fields[2].len()), (20, 64), "{gpo}");
+    assert!(!healthy.contains("31b2f340"), "{healthy}");
+
+    let denied = collect("denied").expect("pwsh");
+    for absent in ["delegation", "adcs", "laps_coverage"] {
+        assert!(
+            !denied.lines().any(|line| line.starts_with(absent)),
+            "{absent}: {denied}"
+        );
+    }
+    assert!(denied.contains("obs privileged_domain-admins no_data unavailable"));
+    assert!(denied.contains("obs gpo_inventory no_data unavailable"));
+    let output = run_stdin(&["check", "--module", "active-directory"], &denied);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_lines(&output)[0]["status"], "no_data");
     let _ = fs::remove_dir_all(&dir);
 }

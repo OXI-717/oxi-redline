@@ -221,36 +221,50 @@ fn text_has_failure(text: &str) -> bool {
 }
 
 /// Parses `pgbackrest verify --output=text --verbose` output: a top-level
-/// `status:` line plus per-section error counts. A pass requires
-/// `status: ok` and zero `missing`/invalid counts; anything else — including
-/// output without a status — is not a pass.
+/// `status:` line plus per-backup and per-archive sections. `status: ok` alone
+/// is not enough, because pgBackRest also reports it for an empty repository:
+/// a pass needs at least one verified backup, its WAL archive and zero
+/// `missing`/invalid counts.
 fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
-    if !success || text_has_failure(stdout) {
+    let lines: Vec<_> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("stanza:"))
+        .collect();
+    if !success || lines.iter().any(|line| text_has_failure(line)) {
         return (Status::Fail, "verify_failed");
     }
-    let mut top_status: Option<&str> = None;
+    let mut ok = false;
     let mut adverse = false;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed == "status: ok" {
-            top_status = Some("ok");
-        } else if trimmed == "status: error" {
-            top_status = Some("error");
-            adverse = true;
+    let mut verified_backups = 0u64;
+    let mut empty_repository = false;
+    let mut no_archive = false;
+    for line in lines {
+        if line == "status: ok" {
+            ok = true;
+        } else if line == "no archives or backups exist in the repo" || line == "backup: none found"
+        {
+            empty_repository = true;
+        } else if line == "archiveId: none found" {
+            no_archive = true;
         } else if let Some(rest) = line.split("status:").nth(1) {
-            // Per-backup sections: `status: valid`, `status: in-progress`,
-            // `status: invalid`, `status: manifest missing`, ...
-            let value = rest
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(value.as_str(), "valid" | "in-progress") {
-                adverse = true;
+            // Per-backup sections: `valid`, `in-progress`, `invalid`,
+            // `manifest missing`.
+            let mut fields = rest.split(',').map(str::trim);
+            match fields.next() {
+                Some("valid") => {
+                    let checked = fields
+                        .find_map(|field| field.strip_prefix("total files checked:"))
+                        .and_then(|count| count.trim().parse::<u64>().ok());
+                    if checked.is_some_and(|count| count > 0) {
+                        verified_backups += 1;
+                    }
+                }
+                Some("in-progress") => {}
+                _ => adverse = true,
             }
-        } else if trimmed.starts_with("missing:") {
-            for segment in trimmed.split(", ") {
+        } else {
+            for segment in line.split(", ") {
                 let Some((name, value)) = segment.split_once(':') else {
                     continue;
                 };
@@ -264,13 +278,19 @@ fn parse_pgbackrest(stdout: &str, success: bool) -> (Status, &'static str) {
             }
         }
     }
-    let Some(status) = top_status else {
-        return (Status::NoData, "unparsed_output");
-    };
-    if status != "ok" || adverse {
-        return (Status::Fail, "verify_failed");
+    if adverse {
+        (Status::Fail, "verify_failed")
+    } else if !ok {
+        (Status::NoData, "unparsed_output")
+    } else if empty_repository {
+        (Status::Fail, "no_backups")
+    } else if verified_backups == 0 {
+        (Status::NoData, "no_verified_backup")
+    } else if no_archive {
+        (Status::NoData, "no_wal_archive")
+    } else {
+        (Status::Pass, "verified")
     }
-    (Status::Pass, "verified")
 }
 
 fn parse_restic(stdout: &str, success: bool) -> (Status, &'static str) {
@@ -514,5 +534,35 @@ mod tests {
             r#"[{"Database":"app","BackupFinishDate":"2026-01-01T00:00:00Z","Database":"old"}]"#;
         let report = adapter_report("dbatools", duplicated, true, 10).expect("report");
         assert_eq!(report.status, Status::NoData);
+    }
+
+    #[test]
+    fn pgbackrest_needs_a_verified_backup() {
+        let verdict = |body: &str| {
+            let text = format!("stanza: synthetic\nstatus: ok{body}\n");
+            let report = adapter_report("pgbackrest", &text, true, 100).expect("report");
+            (report.status, report.reason)
+        };
+        assert_eq!(
+            verdict("\n    no archives or backups exist in the repo"),
+            (Status::Fail, "no_backups")
+        );
+        let archive = "\n  archiveId: 16-1, total WAL checked: 3, total valid WAL: 3\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0";
+        assert_eq!(
+            verdict(&format!("{archive}\n  backup: none found")),
+            (Status::Fail, "no_backups")
+        );
+        assert_eq!(
+            verdict(&format!(
+                "{archive}\n  backup: 20240101-000001F, status: in-progress, total files checked: 1, total valid files: 1"
+            )),
+            (Status::NoData, "no_verified_backup")
+        );
+        let backup = "\n  backup: 20240101-000001F, status: valid, total files checked: 10, total valid files: 10\n    missing: 0, checksum invalid: 0, size invalid: 0, other: 0";
+        assert_eq!(
+            verdict(&format!("\n  archiveId: none found{backup}")),
+            (Status::NoData, "no_wal_archive")
+        );
+        assert_eq!(verdict(&format!("{archive}{backup}")).0, Status::Pass);
     }
 }

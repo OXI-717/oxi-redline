@@ -3,8 +3,10 @@
 //! The input is normalized evidence collected by a read-only helper. Rules
 //! are never executed here and rule text is never echoed in the report.
 //! A drop only counts as a default deny when it is unconditional and no
-//! earlier unconditional accept or return shadows it; comments are never
-//! verdicts. A `fail` result is never hidden behind a `not_supported` exit.
+//! earlier unconditional accept, return or goto shadows it; comments are never
+//! verdicts. A drop behind an unconditional jump into a chain that is not part
+//! of the evidence is `no_data`. A `fail` result is never hidden behind a
+//! `no_data` or `not_supported` exit.
 
 use crate::baseline::Snapshot;
 use crate::report::{ModuleReport, RuleResult, Status};
@@ -21,6 +23,11 @@ enum Verdict {
     Accept,
     Drop,
     Return,
+    /// Control leaves `DOCKER-USER` for good.
+    Goto,
+    /// Control enters a chain that is not part of the evidence.
+    Jump,
+    /// A target that always continues with the next rule.
     Other,
 }
 
@@ -44,8 +51,25 @@ fn verdict_of(target: &str) -> Verdict {
         "ACCEPT" => Verdict::Accept,
         "DROP" | "REJECT" => Verdict::Drop,
         "RETURN" => Verdict::Return,
-        _ => Verdict::Other,
+        "LOG" | "NFLOG" | "ULOG" | "MARK" | "CONNMARK" | "TRACE" | "AUDIT" | "TCPMSS" | "TOS"
+        | "DSCP" | "CLASSIFY" => Verdict::Other,
+        _ => Verdict::Jump,
     }
+}
+
+/// Consumes one comment argument, which may be a quoted string that was split
+/// by whitespace.
+fn skip_quoted(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
+    let first = tokens.get(*at).ok_or(())?;
+    let closes = |token: &str| token.ends_with('"') && !token.ends_with("\\\"");
+    if first.starts_with('"') && !(first.len() > 1 && closes(first)) {
+        *at += 1;
+        while !closes(tokens.get(*at).ok_or(())?) {
+            *at += 1;
+        }
+    }
+    *at += 1;
+    Ok(())
 }
 
 /// Walks the iptables match options after `DOCKER-USER`.
@@ -65,14 +89,21 @@ fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()
                 if verdict.is_some() {
                     return Err(());
                 }
-                verdict = Some(verdict_of(target));
+                verdict = Some(if token == "-g" {
+                    Verdict::Goto
+                } else {
+                    verdict_of(target)
+                });
                 at += 2;
             }
-            "-i" | "-o" | "--in-interface" | "--out-interface" => {
-                tokens.get(at + 1).ok_or(())?;
-                at += 2;
+            // Only the inbound interface may narrow a default deny. Target
+            // options such as `--reject-with` do not narrow anything.
+            "-i" | "--in-interface" | "--reject-with" | "--log-prefix" | "--log-level" => {
+                at += 1;
+                skip_quoted(tokens, &mut at)?;
             }
-            "-s" | "-d" | "-p" | "--source" | "--destination" | "--protocol" => {
+            "-s" | "-d" | "-o" | "-p" | "--source" | "--destination" | "--out-interface"
+            | "--protocol" => {
                 tokens.get(at + 1).ok_or(())?;
                 narrowed = true;
                 at += 2;
@@ -87,12 +118,8 @@ fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()
                 at += 2;
             }
             "--comment" if comment_module => {
-                tokens.get(at + 1).ok_or(())?;
-                at += 2;
-                // A quoted comment may have been split by whitespace.
-                while at < tokens.len() && !tokens[at].starts_with('-') {
-                    at += 1;
-                }
+                at += 1;
+                skip_quoted(tokens, &mut at)?;
             }
             other if other.starts_with("--") => {
                 tokens.get(at + 1).ok_or(())?;
@@ -109,29 +136,6 @@ fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()
 /// comment strings are never verdicts, and any match except the interface
 /// narrows the rule.
 fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> {
-    fn quoted(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
-        tokens.get(*at).ok_or(())?;
-        if tokens[*at].starts_with('"') && !tokens[*at].ends_with('"') {
-            *at += 1;
-            while *at < tokens.len() && !tokens[*at].ends_with('"') {
-                *at += 1;
-            }
-            if *at == tokens.len() {
-                return Err(());
-            }
-        }
-        *at += 1;
-        Ok(())
-    }
-    fn value(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
-        tokens.get(*at).ok_or(())?;
-        if tokens[*at].starts_with('"') {
-            quoted(tokens, at)
-        } else {
-            *at += 1;
-            Ok(())
-        }
-    }
     let mut verdict = None;
     let mut narrowed = false;
     let mut at = 0;
@@ -141,9 +145,28 @@ fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> 
                 verdict = Some(Verdict::Accept);
                 at += 1;
             }
-            "drop" | "reject" => {
+            "drop" => {
                 verdict = Some(Verdict::Drop);
                 at += 1;
+            }
+            // `reject [with <protocol> [type] <code>]`
+            "reject" => {
+                verdict = Some(Verdict::Drop);
+                at += 1;
+                if tokens.get(at) == Some(&"with") {
+                    if !matches!(
+                        tokens.get(at + 1),
+                        Some(&("icmp" | "icmpv6" | "icmpx" | "tcp"))
+                    ) {
+                        return Err(());
+                    }
+                    at += 2;
+                    if tokens.get(at) == Some(&"type") {
+                        at += 1;
+                    }
+                    tokens.get(at).ok_or(())?;
+                    at += 1;
+                }
             }
             "return" => {
                 verdict = Some(Verdict::Return);
@@ -157,17 +180,22 @@ fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> 
             }
             "comment" => {
                 at += 1;
-                quoted(tokens, &mut at)?;
+                skip_quoted(tokens, &mut at)?;
             }
-            "iifname" | "oifname" | "iif" | "oif" => {
+            "iifname" | "iif" => {
                 at += 1;
-                value(tokens, &mut at)?;
+                skip_quoted(tokens, &mut at)?;
+            }
+            "oifname" | "oif" => {
+                at += 1;
+                skip_quoted(tokens, &mut at)?;
+                narrowed = true;
             }
             // Match expressions: a keyword, a match name and one value.
             "ct" | "ip" | "ip6" | "tcp" | "udp" | "icmp" | "icmpv6" | "ether" | "meta" | "arp"
             | "limit" => {
                 at += 2;
-                value(tokens, &mut at)?;
+                skip_quoted(tokens, &mut at)?;
                 narrowed = true;
             }
             // Logging does not narrow, and its arguments are optional.
@@ -177,7 +205,7 @@ fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> 
                     && matches!(tokens[at].to_ascii_lowercase().as_str(), "prefix" | "level")
                 {
                     at += 1;
-                    value(tokens, &mut at)?;
+                    skip_quoted(tokens, &mut at)?;
                 }
             }
             _ => return Err(()),
@@ -324,7 +352,11 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         results.extend(snapshot_results);
         return Ok(ModuleReport::from_results("docker-user", now, results));
     }
+    let conntrack_full = conntrack.is_some_and(|(max, count)| count >= max);
     if cap_present != Some(true) {
+        if conntrack_full {
+            results.push(RuleResult::new("conntrack", Status::Fail, "table_full"));
+        }
         results.push(RuleResult::new(
             "cap_net_admin",
             Status::NoData,
@@ -367,29 +399,25 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
             out.push(RuleResult::new(rule_name, Status::Pass, "chain_present"));
             // Rules apply in order: once an unconditional accept or return
             // matched, no later rule is reached by any packet.
-            let mut shadowed = false;
+            let mut jumped = false;
             let mut default_drop = false;
-            for rule in family_rules {
-                if shadowed {
-                    break;
-                }
+            for rule in family_rules.iter().filter(|rule| !rule.narrowed) {
                 match rule.verdict {
-                    Some(Verdict::Accept) | Some(Verdict::Return) if !rule.narrowed => {
-                        shadowed = true;
+                    Some(Verdict::Accept | Verdict::Return | Verdict::Goto) => break,
+                    Some(Verdict::Jump) => jumped = true,
+                    Some(Verdict::Drop) => {
+                        default_drop = true;
+                        break;
                     }
-                    Some(Verdict::Drop) if !rule.narrowed => default_drop = true,
-                    _ => {}
+                    Some(Verdict::Other) | None => {}
                 }
             }
-            if default_drop {
-                out.push(RuleResult::new(
-                    drop_name,
-                    Status::Pass,
-                    "default_drop_present",
-                ));
-            } else {
-                out.push(RuleResult::new(drop_name, Status::Fail, "default_allow"));
-            }
+            let (status, reason) = match (default_drop, jumped) {
+                (true, false) => (Status::Pass, "default_drop_present"),
+                (true, true) => (Status::NoData, "jump_not_examined"),
+                (false, _) => (Status::Fail, "default_allow"),
+            };
+            out.push(RuleResult::new(drop_name, status, reason));
         }
         out
     };
@@ -404,7 +432,7 @@ pub fn check(lines: &[String], now: u64) -> Result<ModuleReport, ()> {
         "docker_user_v6_drop",
     ));
     match conntrack {
-        Some((max, count)) if count >= max => {
+        Some(_) if conntrack_full => {
             results.push(RuleResult::new("conntrack", Status::Fail, "table_full"));
         }
         Some(_) => results.push(RuleResult::new("conntrack", Status::Pass, "within_limit")),
@@ -669,5 +697,88 @@ mod tests {
                 .iter()
                 .any(|entry| entry.rule == "conntrack" && entry.reason == "table_full")
         );
+    }
+
+    fn drop_reason(rules: &[&str]) -> (Status, &'static str) {
+        let report = check(&input(rules), 100).expect("valid");
+        let entry = report
+            .results
+            .iter()
+            .find(|entry| entry.rule == "docker_user_v4_drop")
+            .expect("v4 drop rule");
+        (entry.status, entry.reason)
+    }
+
+    #[test]
+    fn a_standard_reject_rule_is_a_default_deny() {
+        for rule in [
+            "v4 -A DOCKER-USER -j REJECT --reject-with icmp-port-unreachable",
+            "nft4 add rule ip filter DOCKER-USER reject with icmp type port-unreachable",
+            "nft4 add rule ip filter DOCKER-USER counter packets 0 bytes 0 reject with tcp reset",
+        ] {
+            assert_eq!(drop_reason(&[rule]).0, Status::Pass, "{rule}");
+        }
+    }
+
+    #[test]
+    fn an_iptables_comment_is_never_a_verdict() {
+        assert_eq!(
+            drop_reason(&[r#"v4 -A DOCKER-USER -m comment --comment "later -j DROP""#]),
+            (Status::Fail, "default_allow")
+        );
+    }
+
+    #[test]
+    fn an_output_interface_narrows_a_drop() {
+        for rule in [
+            "v4 -A DOCKER-USER -o eth0 -j DROP",
+            "nft4 add rule ip filter DOCKER-USER oifname \"eth0\" drop",
+        ] {
+            assert_eq!(
+                drop_reason(&[rule]),
+                (Status::Fail, "default_allow"),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconditional_goto_shadows_a_later_drop() {
+        assert_eq!(
+            drop_reason(&[
+                "v4 -A DOCKER-USER -g USER-CHAIN",
+                "v4 -A DOCKER-USER -j DROP"
+            ]),
+            (Status::Fail, "default_allow")
+        );
+    }
+
+    #[test]
+    fn a_drop_behind_an_unexamined_jump_is_no_data() {
+        assert_eq!(
+            drop_reason(&[
+                "v4 -A DOCKER-USER -j USER-CHAIN",
+                "v4 -A DOCKER-USER -j DROP"
+            ]),
+            (Status::NoData, "jump_not_examined")
+        );
+        assert_eq!(
+            drop_reason(&["v4 -A DOCKER-USER -j LOG", "v4 -A DOCKER-USER -j DROP"]).0,
+            Status::Pass
+        );
+    }
+
+    #[test]
+    fn a_full_table_fails_even_without_net_admin() {
+        let report = check(
+            &[
+                "runtime docker".to_owned(),
+                "cap_net_admin missing".to_owned(),
+                "conntrack max 100 count 100".to_owned(),
+            ],
+            100,
+        )
+        .expect("valid");
+        assert_eq!(report.status, Status::Fail);
     }
 }

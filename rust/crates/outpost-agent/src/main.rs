@@ -27,7 +27,8 @@ use redline_core::handshake::Provider;
 use redline_core::readiness::Readiness;
 
 use adapter::AdapterSpec;
-use report::ModuleReport;
+use baseline::Snapshot;
+use report::{ModuleReport, RuleResult, Status};
 
 const NAME: &str = "outpost-agent";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -332,6 +333,28 @@ fn adapter_failure_report(
     }
 }
 
+/// Shared `ref` and `obs` results of an input that carries nothing else.
+fn snapshot_results(lines: &[String], now: u64) -> Result<Vec<RuleResult>, &'static str> {
+    let mut snapshot = Snapshot::new();
+    for line in lines {
+        if !snapshot.feed(line).map_err(|()| "invalid evidence input")? {
+            return Err("invalid evidence input");
+        }
+    }
+    Ok(snapshot.evaluate(now))
+}
+
+/// Line kinds that only the agent or the report file may produce in this run.
+/// Accepting them on stdin would let an unobserved tool or an unproven scan
+/// pass.
+fn agent_only_lines(args: &CheckArgs) -> &'static [&'static str] {
+    match &args.adapter {
+        Some(spec) if spec.name == "trivy" => &["tool_observed", "finding"],
+        _ if args.report.is_some() && args.api_kind.is_none() => &["finding"],
+        _ => &[],
+    }
+}
+
 fn evaluate_module(
     module: &str,
     args: &CheckArgs,
@@ -339,20 +362,52 @@ fn evaluate_module(
     now: u64,
 ) -> Result<ModuleReport, &'static str> {
     let mut lines = lines.to_vec();
+    let agent_only = agent_only_lines(args);
+    if lines.iter().any(|line| {
+        line.split_ascii_whitespace()
+            .next()
+            .is_some_and(|kind| agent_only.contains(&kind))
+    }) {
+        return Err("invalid evidence input");
+    }
     if let Some(spec) = &args.adapter {
         match module {
             "backups" => {
-                return match adapter::run_backup(spec, now) {
-                    Ok(report) => Ok(report),
-                    Err(failure) => adapter_failure_report(module, failure, now),
+                let snapshot = snapshot_results(&lines, now)?;
+                let mut results = match adapter::run_backup(spec, now) {
+                    Ok(report) => report.results,
+                    Err(failure) => adapter_failure_report(module, failure, now)?.results,
                 };
+                results.extend(snapshot);
+                return Ok(ModuleReport::from_results(module, now, results));
             }
             _ => match adapter::run_evidence(module, spec) {
                 Ok(extra) => lines.extend(extra),
-                Err(failure) => return adapter_failure_report(module, failure, now),
+                Err(failure) => {
+                    // The failed tool stays the headline, but whatever already
+                    // fails on stdin evidence alone is never hidden by it.
+                    let mut results = adapter_failure_report(module, failure, now)?.results;
+                    results.extend(
+                        check_module(module, args, &lines, now)?
+                            .results
+                            .into_iter()
+                            .filter(|entry| entry.status == Status::Fail),
+                    );
+                    return Ok(ModuleReport::from_results(module, now, results));
+                }
             },
         }
     }
+    check_module(module, args, &lines, now)
+}
+
+fn check_module(
+    module: &str,
+    args: &CheckArgs,
+    lines: &[String],
+    now: u64,
+) -> Result<ModuleReport, &'static str> {
+    let mut lines = lines.to_vec();
     match module {
         "baseline" => {
             let api = match (&args.api_kind, &args.report) {

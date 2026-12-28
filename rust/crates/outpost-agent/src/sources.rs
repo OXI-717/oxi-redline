@@ -135,39 +135,74 @@ pub fn parse_openscap_xml(xml: &str) -> Result<(u64, u64, u64), ()> {
                 checked += 1;
                 failed += 1;
             }
-            // `notselected` and `unknown` are normal OpenSCAP results: the
-            // rule was not evaluated on this platform or could not decide.
-            "notchecked" | "notselected" | "unknown" | "error" => not_checked += 1,
-            "notapplicable" | "informational" | "fixed" => {}
+            "notchecked" | "unknown" | "error" => not_checked += 1,
+            // `notselected` rules are outside the chosen profile; OpenSCAP
+            // lists every one of them in a normal result.
+            "notapplicable" | "notselected" | "informational" | "fixed" => {}
             _ => return Err(()),
         }
     }
     Ok((checked, failed, not_checked))
 }
 
+/// Splits CSV as written by `Export-Csv`: quoted fields may hold the
+/// delimiter, doubled quotes and line breaks. Blank records are skipped.
+fn csv_records(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, ()> {
+    let mut records = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if quoted {
+            if character != '"' {
+                field.push(character);
+            } else if characters.next_if_eq(&'"').is_some() {
+                field.push('"');
+            } else {
+                quoted = false;
+            }
+        } else if character == '"' && field.is_empty() {
+            quoted = true;
+        } else if character == delimiter {
+            record.push(std::mem::take(&mut field));
+        } else if character == '\n' {
+            record.push(std::mem::take(&mut field));
+            records.push(std::mem::take(&mut record));
+        } else if character != '\r' {
+            field.push(character);
+        }
+    }
+    if quoted {
+        return Err(());
+    }
+    record.push(field);
+    records.push(record);
+    records.retain(|record| record.iter().any(|field| !field.trim().is_empty()));
+    Ok(records)
+}
+
 /// Counts HardeningKitty rows: `(checked, failed)`. The verdict is the
 /// `TestResult` column, compared exactly; the `Result` column only holds the
 /// current value of the setting.
 pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
-    let mut lines = csv.lines().filter(|line| !line.trim().is_empty());
-    let header = lines.next().ok_or(())?;
+    let csv = csv.trim_start_matches('\u{feff}').trim_start();
+    let header = csv.lines().next().ok_or(())?;
     let delimiter = if header.contains(';') { ';' } else { ',' };
-    let columns: Vec<_> = header
-        .split(delimiter)
-        .map(|column| column.trim().trim_matches('"').to_ascii_lowercase())
-        .collect();
-    let result_index = columns
+    let mut records = csv_records(csv, delimiter)?.into_iter();
+    let result_index = records
+        .next()
+        .ok_or(())?
         .iter()
-        .position(|column| column == "testresult")
+        .position(|column| column.trim().eq_ignore_ascii_case("testresult"))
         .ok_or(())?;
     let mut checked = 0u64;
     let mut failed = 0u64;
-    for line in lines {
-        let fields: Vec<_> = line.split(delimiter).map(str::trim).collect();
+    for fields in records {
         let Some(value) = fields.get(result_index) else {
             return Err(());
         };
-        let value = value.trim_matches('"').to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
         if value.is_empty()
             || matches!(
                 value.as_str(),
@@ -188,9 +223,8 @@ pub fn parse_hardeningkitty_csv(csv: &str) -> Result<(u64, u64), ()> {
     Ok((checked, failed))
 }
 
-/// Parses Lynis output into `(warnings, hardening_index)`. Both values are the
-/// first number on their line, so the real layout
-/// `Hardening index : 65 [#### ]` and `Warnings (2):` both parse.
+/// Parses the Lynis summary into `(warnings, hardening_index)`, for example
+/// `Hardening index : 65 [#### ]` with `Warnings (2):` or `Great, no warnings`.
 pub fn parse_lynis_output(text: &str) -> Result<(u64, u64), ()> {
     fn first_number(line: &str) -> Option<u64> {
         let mut digits = String::new();
@@ -208,17 +242,14 @@ pub fn parse_lynis_output(text: &str) -> Result<(u64, u64), ()> {
     let mut warnings = None;
     let mut index = None;
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("hardening index") {
-            if let Some(value) = first_number(line) {
-                index = Some(value);
-            }
-        } else if let Some(value) = lower
-            .contains("warnings")
-            .then(|| first_number(line))
-            .flatten()
-        {
-            warnings = Some(value);
+        let line = line.trim().to_ascii_lowercase();
+        if line.starts_with("hardening index") {
+            index = first_number(&line).or(index);
+        } else if line.starts_with("warnings") {
+            warnings = first_number(&line).or(warnings);
+        } else if line == "great, no warnings" {
+            // Lynis prints no count at all for a clean run.
+            warnings = Some(0);
         }
     }
     match (warnings, index) {
@@ -673,7 +704,8 @@ mod tests {
         let xml = "<TestResult><rule-result><result>pass</result></rule-result>\
                    <rule-result><result>notselected</result></rule-result>\
                    <rule-result><result>unknown</result></rule-result></TestResult><Benchmark/>";
-        assert_eq!(parse_openscap_xml(xml), Ok((1, 0, 2)));
+        // `notselected` is outside the profile; `unknown` was not checked.
+        assert_eq!(parse_openscap_xml(xml), Ok((1, 0, 1)));
     }
 
     #[test]
@@ -697,5 +729,29 @@ mod tests {
             r#"{"items":[{"id":"h1","status":"online","last_checkin":"2026-01-15T09:59:00Z"}]}"#;
         let report = check(&[], now, Some(("fleet", unpaged))).expect("valid");
         assert_eq!(report.reason, "fleet_incomplete");
+    }
+
+    #[test]
+    fn rules_outside_the_profile_do_not_make_a_result_incomplete() {
+        let xml = "<Benchmark><TestResult><rule-result><result>pass</result></rule-result>\
+            <rule-result><result>notselected</result></rule-result></TestResult></Benchmark>";
+        assert_eq!(parse_openscap_xml(xml), Ok((1, 0, 0)));
+    }
+
+    #[test]
+    fn a_clean_lynis_run_is_parsed() {
+        let clean = "  -[ Lynis 3.0.9 Results ]-\n\n  Great, no warnings\n\n  Hardening index : 81 [################    ]\n";
+        assert_eq!(parse_lynis_output(clean), Ok((0, 81)));
+        // Only the summary line counts warnings.
+        let noisy = "  - Checking for warnings in 2 files\n  Hardening index : 81\n";
+        assert!(parse_lynis_output(noisy).is_err());
+    }
+
+    #[test]
+    fn hardeningkitty_fields_may_hold_delimiters_and_newlines() {
+        let csv = "\"ID\",\"Name\",\"Result\",\"TestResult\"\r\n\
+            \"1\",\"Rule, with \"\"quotes\"\"\",\"a,Passed,b\",\"Failed\"\r\n\
+            \"2\",\"Two\nlines\",\"x\",\"Passed\"\r\n";
+        assert_eq!(parse_hardeningkitty_csv(csv), Ok((2, 1)));
     }
 }

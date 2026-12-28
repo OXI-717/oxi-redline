@@ -45,7 +45,8 @@ obs <rule> not_supported <reason>
 
 A temporary exception has an expiry in Unix seconds; zero disables it. Before
 expiry, a different observed value passes with `exception_active`. At or after
-expiry the rule fails with `exception_expired`, even if the value matches.
+expiry the rule fails with `exception_expired`, even if the value matches, and
+also when the adapter's tool is missing or fails.
 Reasons for observed lines come from a fixed list: `permission_denied`,
 `tool_missing`, `unsupported_platform`, `database_stale`, `not_applicable`,
 `unavailable`, `missing_snapshot`.
@@ -62,10 +63,12 @@ Reads normalized evidence: `runtime`, `cap_net_admin`, optional `backend`
 (`auto`, `iptables`, `nftables`), IPv4/IPv6 `DOCKER-USER` rules (`v4 -A
 DOCKER-USER ...`, `v6 ...`, `nft4 add rule ip filter DOCKER-USER ...`,
 `nft6 ...`) and `conntrack max <n> count <n>`. The backend is detected from the
-rule syntax. Both address families need a chain and a default deny: a drop
-counts only when it is unconditional (interface matches are allowed) and no
-earlier unconditional accept or return shadows it; a comment is never a
-verdict. A conntrack table at or above its limit fails. Rootless Docker,
+rule syntax. Both address families need a chain and a default deny: a drop or
+reject counts only when it is unconditional (an inbound interface match is
+allowed) and no earlier unconditional accept, return or goto shadows it; a
+comment is never a verdict. A drop behind an unconditional jump into another
+chain is `no_data`, because that chain is not part of the evidence. A conntrack
+table at or above its limit fails. Rootless Docker,
 Podman, containerd and Kubernetes CNI return `not_supported` with a reason; a
 missing `CAP_NET_ADMIN` returns `no_data`.
 
@@ -75,15 +78,21 @@ Reads normalized evidence from a Windows domain account or gMSA: `os`,
 `domain_joined`, `delegation`, `adcs` templates, `smb_signing`, `ldap_signing`,
 `laps_coverage` and `laps_expiration`. Privileged group sizes and GPO content
 hashes arrive as shared snapshot `obs` lines (`obs privileged_<group> <count>`,
-`obs gpo_<n> <sha256>`): supply matching `ref` lines with the expected values,
-and without a reference the module reports `no_data` instead of a pass. LAPS
+`obs gpo_<id> <sha256>`): supply matching `ref` lines with the expected values.
+Without a reference, or without any of these observations, the module reports
+`no_data` instead of a pass. A GPO id is a digest of its GUID and the hash
+covers every file of its SYSVOL folder. LAPS
 rotation freshness is checked only through `ms-Mcs-AdmPwdExpirationTime`. The
 parser rejects any input naming a LAPS password attribute, and
 `scripts/outpost/collect-ad.ps1` only uses `Get-*` cmdlets with absolute
 paths, `-NoProfile`, `AllSigned` and a fixed `PSModulePath`. The collector
-decides domain membership locally; a domain query that fails prints no line,
-so the module reports `no_data` instead of a clean result, and it excludes
-domain controllers from the delegation and LAPS coverage counts.
+decides domain membership locally; a query that fails prints no line or a
+`no_data` line, so the module never reports a clean result for it. Domain
+controllers are excluded from the delegation and LAPS coverage counts. A
+certificate template is `vulnerable` only when the requester names the subject,
+no approval or signature is needed, the certificate can authenticate a client
+and somebody outside the built-in administrators may enroll. Whether a CA
+publishes the template is not checked.
 
 ### `vulnerabilities` (Trivy)
 
@@ -92,15 +101,19 @@ Reads `os linux`, `tool trivy <version> <sha256>`, `tool_observed <version>
 <severity> <count>` lines (or a Trivy JSON report with `--report`). The tool
 must be version 0.72.0 or newer with a pinned SHA-256. The pin is only
 verified when the binary that really ran was hashed and asked for its
-version: in adapter mode the agent does both and feeds the module a
-`tool_observed` line, and without that line `tool_pinned` stays `no_data`
-instead of passing on a bare declaration. A database older than seven days
+version: in adapter mode the agent does both itself and refuses `tool_observed`
+and `finding` lines on standard input. Without an adapter, `tool_observed` is
+evidence of the helper that ran the scan, like every other input line; without
+it `tool_pinned` stays `no_data` instead of passing on a bare declaration. A database older than seven days
 makes the module `no_data` regardless of findings, but never hides a `fail`.
 A clean Trivy report counts as zero findings only when it proves that OS
-packages were scanned (`Metadata.OS` or an `os-pkgs` result); otherwise the
-findings stay `no_data`. Windows, Astra, RED OS and ALT are
+packages were scanned: an `os-pkgs` result with a non-empty `Packages` list
+(`--list-all-pkgs`) for a distribution that is not end of life. `Metadata.OS`
+alone proves nothing, so an unsupported distribution stays `no_data`. With
+`--report` the findings come from the report only. Windows, Astra, RED OS and ALT are
 `not_supported`. The read-only adapter runs `trivy rootfs` with
-`--skip-db-update --offline-scan --disable-telemetry --skip-version-check
+`--skip-db-update --offline-scan --list-all-pkgs --disable-telemetry
+--skip-version-check
 --skip-java-db-update`, never `trivy plugin` and never a Docker socket.
 Duplicate keys in a Trivy report are refused.
 
@@ -124,9 +137,10 @@ The helper scripts in `scripts/outpost/` carry the same static restrictions.
 
 Verdicts come from the real tool output: HardeningKitty's `TestResult` column
 compared exactly against `Passed`/`Failed` (the report file must not exist
-before the audit, because HardeningKitty appends), OpenSCAP's `notselected`
-and `unknown` rule results count as not checked, and Lynis's real summary
-layout (`Hardening index : 65 [#### ]`, `Warnings (2):`) is parsed. A tool
+before the audit, because HardeningKitty appends), OpenSCAP's `unknown` rule
+results count as not checked while `notselected` rules are outside the profile,
+and Lynis's real summary layout (`Hardening index : 65 [#### ]`, with
+`Warnings (2):` or `Great, no warnings`) is parsed. A tool
 that exits nonzero after partial output is `no_data`, except OpenSCAP exit 2,
 which means a rule failed. Wazuh and Fleet responses must declare a total
 that matches the returned page and no failed items, otherwise the page is
@@ -160,8 +174,8 @@ attestation is always a failure.
 Read-only backup adapters:
 
 - `pgbackrest`: `pgbackrest --stanza <name> verify --output=text --verbose`;
-  a pass requires `status: ok` with zero missing or invalid files in the
-  verify report
+  a pass requires `status: ok`, at least one `valid` backup, its WAL archive and
+  zero missing or invalid files; an empty repository fails
 - `restic`: always `restic --no-lock -r <repo> check --read-data-subset <spec>`
   with a bounded subset such as `1/4` or `10%`; no lock is created
 - `wal-g`: `wal-g backup-list`

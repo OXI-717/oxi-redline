@@ -14,10 +14,12 @@
 # Drift-comparable facts (privileged group sizes, GPO content hashes) are
 # emitted as `obs` lines: the receiver supplies matching `ref` lines, and the
 # agent reports `no_data` when a reference is missing instead of a false pass.
+# A GPO is named by a digest of its GUID, so the name stays stable when other
+# policies are added or removed and no directory identifier leaves the host.
 #
 # Every query runs with -ErrorAction Stop inside a try block: a query that
-# fails (network, RSAT or rights) prints no line at all, so the module reports
-# `no_data` for that fact instead of a clean result. Domain controllers are
+# fails (network, RSAT or rights) prints no line or an explicit `no_data` line,
+# so the module never reports a clean result for that fact. Domain controllers are
 # excluded from the delegation and LAPS coverage counts because unconstrained
 # delegation is their normal state and their local administrator account is
 # managed by the domain, not by legacy LAPS.
@@ -66,18 +68,22 @@ try {
 }
 
 $groups = @(
-  @{ Key = 'domain-admins'; Name = 'Domain Admins' },
-  @{ Key = 'enterprise-admins'; Name = 'Enterprise Admins' },
-  @{ Key = 'schema-admins'; Name = 'Schema Admins' },
-  @{ Key = 'administrators'; Name = 'Administrators' },
-  @{ Key = 'backup-operators'; Name = 'Backup Operators' }
+  @{ Key = 'domain-admins'; Name = 'Domain Admins'; ForestOnly = $false },
+  @{ Key = 'enterprise-admins'; Name = 'Enterprise Admins'; ForestOnly = $true },
+  @{ Key = 'schema-admins'; Name = 'Schema Admins'; ForestOnly = $true },
+  @{ Key = 'administrators'; Name = 'Administrators'; ForestOnly = $false },
+  @{ Key = 'backup-operators'; Name = 'Backup Operators'; ForestOnly = $false }
 )
 foreach ($entry in $groups) {
   try {
     $members = @(Get-ADGroupMember -Identity $entry.Name -ErrorAction Stop)
     Write-Evidence ("obs privileged_{0} {1}" -f $entry.Key, $members.Count)
   } catch {
-    # The group may not exist in every domain or forest: no line.
+    # Forest-wide groups do not exist in a child domain. Anything else is a
+    # failed query.
+    if (-not ($entry.ForestOnly -and $_.Exception.GetType().Name -eq 'ADIdentityNotFoundException')) {
+      Write-Evidence ("obs privileged_{0} no_data unavailable" -f $entry.Key)
+    }
   }
 }
 
@@ -96,30 +102,79 @@ try {
 }
 
 # GPO content is compared through the real SYSVOL {GUID} folders: gpreport.xml
-# only exists after Backup-GPO, while GPT.INI is present in every real GPO.
+# only exists after Backup-GPO, while GPT.INI is present in every real GPO. The
+# digest covers every file of the folder, because a direct edit in SYSVOL does
+# not change the version number in GPT.INI.
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+function Get-TextDigest([string]$text) {
+  -join ($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) | ForEach-Object { $_.ToString('x2') })
+}
+
 $sysvol = "\\{0}\SYSVOL\{0}\Policies" -f $domain.DNSRoot
 try {
   $gpos = @(Get-GPO -All -ErrorAction Stop)
 } catch {
   $gpos = @()
+  Write-Evidence 'obs gpo_inventory no_data unavailable'
 }
-$gpoIndex = 0
 foreach ($gpo in $gpos) {
-  $gpoIndex++
-  $guidPath = Join-Path -Path $sysvol -ChildPath ('{{{0}}}' -f ([string]$gpo.Id))
-  $iniPath = Join-Path -Path $guidPath -ChildPath 'GPT.INI'
-  if (Test-Path -LiteralPath $iniPath) {
-    try {
-      $hash = (Get-FileHash -LiteralPath $iniPath -Algorithm SHA256).Hash.ToLowerInvariant()
-      Write-Evidence ("obs gpo_{0:d4} {1}" -f $gpoIndex, $hash)
-    } catch {
+  $guid = ([string]$gpo.Id).ToLowerInvariant()
+  $name = 'gpo_{0}' -f (Get-TextDigest $guid).Substring(0, 16)
+  try {
+    $guidPath = '{0}\{{{1}}}' -f $sysvol, $guid
+    if (-not (Test-Path -LiteralPath "$guidPath\GPT.INI")) {
+      throw 'The policy folder is not readable'
     }
+    $files = @(Get-ChildItem -LiteralPath $guidPath -Recurse -File -Force -ErrorAction Stop |
+      Sort-Object -Property FullName)
+    $manifest = @(foreach ($file in $files) {
+      $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+      '{0} {1}' -f $hash, $file.FullName.Substring($guidPath.Length)
+    })
+    Write-Evidence ("obs {0} {1}" -f $name, (Get-TextDigest ($manifest -join "`n").ToLowerInvariant()))
+  } catch {
+    Write-Evidence ("obs {0} no_data unavailable" -f $name)
+  }
+}
+
+# A template is reported as vulnerable only when all of this holds: the
+# requester names the subject, no manager approval or extra signature is needed,
+# the certificate can authenticate a client, and somebody outside the built-in
+# administrators may enroll.
+$authenticationUsages = @(
+  '1.3.6.1.5.5.7.3.2',      # Client Authentication
+  '1.3.6.1.5.2.3.4',        # PKINIT Client Authentication
+  '1.3.6.1.4.1.311.20.2.2', # Smart Card Logon
+  '2.5.29.37.0'             # Any Purpose
+)
+$enrollmentRights = @(
+  '0e10c968-78fb-11d2-90d4-00c04f79dc55', # Certificate-Enrollment
+  'a05b8cc2-17bc-4802-a710-e7c15ab866a2', # Certificate-AutoEnrollment
+  '00000000-0000-0000-0000-000000000000'  # every extended right
+)
+function Test-PrivilegedSid([string]$sid) {
+  # SYSTEM, Administrators, domain controllers, Domain and Enterprise Admins.
+  return ($sid -in @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-9')) -or ($sid -match '^S-1-5-21-[0-9-]+-(512|516|519)$')
+}
+function Test-OpenEnrollment($template) {
+  try {
+    $rules = $template.nTSecurityDescriptor.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+      if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+      if (([int]$rule.ActiveDirectoryRights -band 0x100) -eq 0) { continue } # ExtendedRight
+      if ($enrollmentRights -notcontains [string]$rule.ObjectType) { continue }
+      if (-not (Test-PrivilegedSid ([string]$rule.IdentityReference.Value))) { return $true }
+    }
+    return $false
+  } catch {
+    # An unreadable access list is not proof that enrollment is closed.
+    return $true
   }
 }
 
 try {
   $root = Get-ADRootDSE -ErrorAction Stop
-  $templates = @(Get-ADObject -SearchBase $root.configurationNamingContext -LDAPFilter '(objectClass=pKICertificateTemplate)' -Properties msPKI-Certificate-Name-Flag,msPKI-Enrollment-Flag -ErrorAction Stop)
+  $templates = @(Get-ADObject -SearchBase $root.configurationNamingContext -LDAPFilter '(objectClass=pKICertificateTemplate)' -Properties msPKI-Certificate-Name-Flag,msPKI-Enrollment-Flag,msPKI-RA-Signature,pKIExtendedKeyUsage,nTSecurityDescriptor -ErrorAction Stop)
 } catch {
   $templates = @()
 }
@@ -134,9 +189,16 @@ foreach ($template in $templates) {
   if ($null -ne $template['msPKI-Enrollment-Flag']) {
     $enrollFlag = [int]$template['msPKI-Enrollment-Flag']
   }
+  $signatures = 0
+  if ($null -ne $template['msPKI-RA-Signature']) {
+    $signatures = [int]$template['msPKI-RA-Signature']
+  }
+  $usages = @($template['pKIExtendedKeyUsage'] | Where-Object { $_ })
+  # A certificate without any usage is accepted for every purpose.
+  $authenticates = ($usages.Count -eq 0) -or (@($usages | Where-Object { $authenticationUsages -contains $_ }).Count -gt 0)
   $suppliesSubject = ($nameFlag -band 0x1) -ne 0
   $managerApproval = ($enrollFlag -band 0x2) -ne 0
-  if ($suppliesSubject -and -not $managerApproval) {
+  if ($suppliesSubject -and -not $managerApproval -and $signatures -eq 0 -and $authenticates -and (Test-OpenEnrollment $template)) {
     Write-Evidence ("adcs t{0:d4} vulnerable" -f $templateIndex)
   } else {
     Write-Evidence ("adcs t{0:d4} safe" -f $templateIndex)
