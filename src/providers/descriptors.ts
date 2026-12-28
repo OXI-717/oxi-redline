@@ -6,6 +6,10 @@ import { canonicalJson, sanitizeField, sha256Hex, validateContract, type Provide
 
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 const MAX_PROVIDERS = 64;
+/** Limits of the problem list: other plugins and directory names feed it. */
+export const MAX_PROBLEMS = 32;
+export const MAX_PROBLEM_BYTES = 8 * 1024;
+const MAX_REASON_CHARACTERS = 512;
 
 export interface DiscoveredProvider {
   descriptor: ProviderDescriptor;
@@ -23,10 +27,27 @@ export interface Announcement {
   descriptors: readonly unknown[];
 }
 
+export interface Problem {
+  entry: string;
+  reason: string;
+}
+
 export interface Discovery {
   providers: DiscoveredProvider[];
   /** Entries that were ignored, with a reason. Never silent. */
-  problems: { entry: string; reason: string }[];
+  problems: Problem[];
+  /** Problems that did not fit the limits of the list. */
+  truncated_count: number;
+}
+
+const size = (problem: Problem) => Buffer.byteLength(problem.entry) + Buffer.byteLength(problem.reason);
+
+/** Keeps the list within its count and byte limits and counts what it skips. */
+function report(found: Discovery, entry: string, reason: string): void {
+  const problem = { entry, reason: sanitizeField(reason, MAX_REASON_CHARACTERS) };
+  const bytes = found.problems.reduce((sum, stored) => sum + size(stored), 0);
+  if (found.problems.length >= MAX_PROBLEMS || bytes + size(problem) > MAX_PROBLEM_BYTES) found.truncated_count += 1;
+  else found.problems.push(problem);
 }
 
 /** `<id>@<sha256>` over the canonical descriptor, including the binary hash. */
@@ -76,7 +97,7 @@ const label = (name: string) => sanitizeField(name, 64);
 
 /** Reads `<directory>/<id>/plugin.toml`. A missing directory means no providers. */
 export async function discoverProviders(directory: string, approvals: ReadonlySet<string>): Promise<Discovery> {
-  const found: Discovery = { providers: [], problems: [] };
+  const found: Discovery = { providers: [], problems: [], truncated_count: 0 };
   let entries: Dirent[];
   try {
     entries = await readdir(directory, { withFileTypes: true });
@@ -89,7 +110,7 @@ export async function discoverProviders(directory: string, approvals: ReadonlySe
     .map((entry) => entry.name)
     .sort();
   for (const name of directories.slice(MAX_PROVIDERS)) {
-    found.problems.push({ entry: label(name), reason: `only the first ${MAX_PROVIDERS} providers are read` });
+    report(found, label(name), `only the first ${MAX_PROVIDERS} providers are read`);
   }
   for (const name of directories.slice(0, MAX_PROVIDERS)) {
     try {
@@ -98,7 +119,7 @@ export async function discoverProviders(directory: string, approvals: ReadonlySe
       const approval = approvalKey(descriptor);
       found.providers.push({ descriptor, approval, approved: approvals.has(approval), origin: "providers.d" });
     } catch (error) {
-      found.problems.push({ entry: label(name), reason: explain(error) });
+      report(found, label(name), explain(error));
     }
   }
   return found;
@@ -110,25 +131,29 @@ export function mergeAnnouncements(
   announcements: readonly Announcement[],
   approvals: ReadonlySet<string>,
 ): Discovery {
-  const providers = [...found.providers];
-  const problems = [...found.problems];
+  const merged: Discovery = {
+    providers: [...found.providers],
+    problems: [...found.problems],
+    truncated_count: found.truncated_count,
+  };
+  const { providers } = merged;
   for (const { plugin_id: origin, descriptors } of announcements) {
     for (const document of descriptors) {
       const result = validateContract("provider-descriptor", document);
       if (!result.ok) {
-        problems.push({ entry: origin, reason: `an announced descriptor is invalid: ${result.problems.join("; ")}` });
+        report(merged, label(origin), `an announced descriptor is invalid: ${result.problems.join("; ")}`);
         continue;
       }
       const descriptor = result.value;
       if (providers.some((provider) => provider.descriptor.id === descriptor.id)) {
-        problems.push({ entry: descriptor.id, reason: `${origin} announced an id that is already taken` });
+        report(merged, descriptor.id, `${label(origin)} announced an id that is already taken`);
       } else if (providers.length >= MAX_PROVIDERS) {
-        problems.push({ entry: descriptor.id, reason: `only ${MAX_PROVIDERS} providers are kept` });
+        report(merged, descriptor.id, `only ${MAX_PROVIDERS} providers are kept`);
       } else {
         const approval = approvalKey(descriptor);
         providers.push({ descriptor, approval, approved: approvals.has(approval), origin });
       }
     }
   }
-  return { providers, problems };
+  return merged;
 }

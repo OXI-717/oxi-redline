@@ -80,7 +80,7 @@ describe("panel rpc", () => {
     const text = JSON.stringify(answers);
     expect(text).not.toContain(store.getRun(RUN)!.resume_token);
     expect(text).not.toContain("raw_sha256");
-    expect(answers[1]).toMatchObject({ hidden: 0, findings: [{ status: "refuted", refuted_by: "llm" }] });
+    expect(answers[1]).toMatchObject({ closed: 0, findings: [{ status: "refuted", refuted_by: "llm" }] });
     expect(answers[2]).toMatchObject({ summary: { verdict: "findings" } });
   });
 

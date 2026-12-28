@@ -70,4 +70,29 @@ export const MIGRATIONS: string[] = [
     BEGIN SELECT RAISE(ABORT, 'coverage_ledger is append-only'); END`,
   `CREATE TRIGGER evidence_no_update BEFORE UPDATE ON evidence
     BEGIN SELECT RAISE(ABORT, 'evidence is immutable'); END`,
+  // Orchestrator state: the digest of the approved plan and the step progress.
+  // The plan itself is not stored: a resume presents it again.
+  `CREATE TABLE run_plans (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    plan_sha256 TEXT NOT NULL,
+    progress TEXT NOT NULL,
+    events_dropped INTEGER NOT NULL DEFAULT 0
+  ) STRICT`,
+  // Bounded journal of a run. A replayed event has the same key.
+  `CREATE TABLE run_events (
+    ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    span_id TEXT,
+    detail TEXT,
+    ts TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    UNIQUE (run_id, dedup_key)
+  ) STRICT`,
+  `CREATE INDEX run_events_by_run ON run_events (run_id, ordinal)`,
+  // Records and progress frames accepted over all attempts of a run. Earlier
+  // databases kept the count in `progress`.
+  `ALTER TABLE run_plans ADD COLUMN frames INTEGER NOT NULL DEFAULT 0`,
+  `UPDATE run_plans SET frames = COALESCE(json_extract(progress, '$.frames'), 0)`,
 ];
