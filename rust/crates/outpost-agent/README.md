@@ -11,7 +11,7 @@ outpost-agent hello [--stdio]
 outpost-agent check --module <name> [--module <name>]...
 outpost-agent check --module backups --restore-stdin
 outpost-agent check --module <name> --adapter <name> --tool <absolute-path> [options]
-outpost-agent self-test [--environment-stdin | --history-stdin]
+outpost-agent self-test [--cache-dir <absolute-path> | --environment-stdin | --history-stdin]
 outpost-agent heartbeat --stdin
 ```
 
@@ -26,11 +26,17 @@ echoed. Exit code 0 means every selected module passed, 1 means an adverse or
 incomplete result, 2 means rejected input or arguments.
 
 Input is bounded to 1025 lines of at most 512 bytes, LF terminated, on standard
-input. Use Unix seconds. Tool output is bounded too: 64 KiB by default, 4 MiB
+input. A check that selects `active-directory` reads up to 200000 lines, because
+the collector prints one line per computer; every other module of that run keeps
+the 1025 line bound. Input over a bound is refused as a whole, with exit code 2
+and no module report. Use Unix seconds. Tool output is bounded too: 64 KiB by default, 4 MiB
 for medium-sized auditor reports, 64 MiB for Trivy JSON and OpenSCAP XML, and
-`--report` files share the 64 MiB bound. A tool runs in its own process group
-and the whole run — exit and output — is bounded by the adapter deadline; a
-descendant that keeps the pipe open is killed with its group.
+`--report` files share the 64 MiB bound. The whole run of a tool — exit and
+output — is bounded by the adapter deadline. On Unix the tool runs in its own
+process group, and a descendant that keeps the pipe open is killed with it. On
+Windows only the direct child is killed: processes it started may outlive a
+`tool_timeout`, so bound them with the service or scheduled task that runs the
+agent.
 
 ## Shared snapshots and exceptions
 
@@ -65,8 +71,9 @@ DOCKER-USER ...`, `v6 ...`, `nft4 add rule ip filter DOCKER-USER ...`,
 `nft6 ...`) and `conntrack max <n> count <n>`. The backend is detected from the
 rule syntax, and `-A` and `-I` commands are replayed in chain order. Both
 address families need a chain and a default deny: a drop or
-reject counts only when it is unconditional (an inbound interface match is
-allowed) and no earlier unconditional accept, return or goto shadows it; a
+reject counts only when it is unconditional (a match on an external inbound
+interface is allowed; `lo`, `docker*`, `br-*` and `veth*` are internal and
+narrow the rule) and no earlier unconditional accept, return or goto shadows it; a
 comment is never a verdict. A drop behind an unconditional jump into another
 chain is `no_data`, because that chain is not part of the evidence. A conntrack
 table at or above its limit fails. Rootless Docker,
@@ -174,6 +181,10 @@ future expiry allows only a marker mismatch. At or after expiry the check fails
 even if the snapshots match. Empty input yields `no_data`. A missing wipe
 attestation is always a failure.
 
+The result is a module report like any other: `schema_version`, `module`, `at`,
+the aggregate `status` and `reason`, and one `results` entry per source with the
+source as its `rule`.
+
 Read-only backup adapters:
 
 - `pgbackrest`: `pgbackrest --stanza <name> verify --output=text --verbose`;
@@ -234,6 +245,17 @@ signature checks and local read-only probes for the envelope tool, permissions
 and database freshness. `self-test --environment-stdin` evaluates supplied
 lines (`tool`, `capability`, `database`, `envelope`) instead of local probes.
 
+The GnuPG probe needs a successful `--version` with a readable version number,
+otherwise the tool is `tool_unusable`. It never proves that keys are in place,
+so a local self-test reports the envelope as `no_data`
+(`envelope_unverified`) and cannot pass as a whole; supply `envelope gpg ready`
+with `--environment-stdin` after checking the keys.
+
+The database age is `UpdatedAt` of `db/metadata.json` in the Trivy cache:
+`--cache-dir`, else `TRIVY_CACHE_DIR`, else the default cache of Trivy. The
+reason is `database_missing`, `database_unreadable` (also for a date in the
+future) or `database_stale` (more than seven days old).
+
 ## Envelopes
 
 On Linux, use `python3 scripts/outpost/seal-report.py AGENT SIGNER RECIPIENT
@@ -242,5 +264,6 @@ trusted binary path, two independently verified full v4 fingerprints in the
 local GnuPG keyring and a new filename in a trusted directory. Supply the same
 input on standard input. A negative result still produces an envelope. Require
 a completed file and validate the expected signer at ingest before accepting
-the report. `scripts/outpost/seal-restore.py` remains for the restore report.
+the report. `scripts/outpost/seal-restore.py` remains for the restore report
+and also accepts the unversioned one that older agents printed.
 Transfer and scheduling are external.

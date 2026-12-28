@@ -47,6 +47,8 @@ pub enum Request {
 
 struct Flight {
     sent: Instant,
+    /// Set when the attempt is over and only its cause is still being asked.
+    ended: Option<Instant>,
     scheduled: Instant,
     expected: Option<Duration>,
 }
@@ -174,20 +176,33 @@ impl Metrics {
             request,
             Flight {
                 sent,
+                ended: None,
                 scheduled: due.unwrap_or(sent).max(self.start),
                 expected,
             },
         );
     }
 
+    /// Freezes the latency of an attempt that is over, so that asking for its
+    /// cause adds neither time nor a request in flight. `sample` still follows.
+    pub fn stop(&self, request: Request) {
+        // Read the clock first: waiting for the lock is not latency.
+        let ended = Instant::now();
+        let mut state = self.state.lock().expect("metrics");
+        if let Some(flight) = state.activity.pending.get_mut(&request) {
+            flight.ended = Some(ended);
+        }
+    }
+
     pub fn sample(&self, request: Request, result: Result<bool, Failure>) {
-        let now = Instant::now();
+        let sampled = Instant::now();
         let mut state = self.state.lock().expect("metrics");
         let flight = state
             .activity
             .pending
             .remove(&request)
             .expect("registered request");
+        let now = flight.ended.unwrap_or(sampled);
         let w = &mut state.window;
         // Warm-up latency stays out of the measured distribution. Fatal
         // failures are still reported even if measurement never starts.
@@ -273,6 +288,7 @@ impl Metrics {
         }
         let mut in_flight = 0;
         let mut max_age = 0;
+        let mut undiagnosed = 0;
         // Include a request that crossed the warm-up boundary only for
         // the time it has been blocking a VU during measurement.
         for flight in activity
@@ -280,6 +296,16 @@ impl Metrics {
             .values()
             .filter(|f| now >= self.start && now >= f.sent)
         {
+            // An attempt that ended after the cutoff was still running at it.
+            if let Some(ended) = flight.ended.filter(|ended| *ended <= now) {
+                // The run stopped before the cause was known: the attempt has
+                // no outcome, but it is no longer in flight.
+                if terminal && ended >= self.start {
+                    undiagnosed += 1;
+                    flight.record(&mut w.corrected, ended);
+                }
+                continue;
+            }
             in_flight += 1;
             max_age =
                 max_age.max(now.duration_since(flight.sent.max(self.start)).as_micros() as u64);
@@ -292,7 +318,10 @@ impl Metrics {
             ("requests", c.requests),
             ("in_flight", in_flight),
             ("in_flight_max_us", max_age),
-            ("unfinished", if terminal { in_flight } else { 0 }),
+            (
+                "unfinished",
+                if terminal { in_flight + undiagnosed } else { 0 },
+            ),
             ("http2", c.h2),
             ("target_errors", c.errors),
             ("proxy_errors", c.proxy_errors),
@@ -486,5 +515,56 @@ impl Output {
         drop(self.tx);
         drop(self.tail);
         self.done.recv_timeout(Duration::from_millis(350)) == Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUEST: Request = Request::Step(0);
+
+    fn label(sample: &OnMetric, key: &str) -> u64 {
+        sample.labels[key].parse().unwrap()
+    }
+
+    #[test]
+    fn an_attempt_stopped_after_the_cutoff_was_still_in_flight_at_it() {
+        let metrics = Metrics::new(Instant::now());
+        metrics.begin(REQUEST, None, None);
+        thread::sleep(Duration::from_millis(20));
+        let cutoff = Instant::now();
+        thread::sleep(Duration::from_millis(400));
+        // The task is not cancelled yet and reaches its diagnosis.
+        metrics.stop(REQUEST);
+        let sample = metrics.terminal(250, cutoff);
+        assert_eq!(label(&sample, "in_flight"), 1);
+        assert_eq!(label(&sample, "unfinished"), 1);
+        assert!(label(&sample, "in_flight_max_us") >= 20_000);
+        assert!(sample.value < 200_000.0, "{sample:?}");
+    }
+
+    #[test]
+    fn a_wait_for_the_metrics_lock_is_not_latency() {
+        // `stop` then `sample` for a refused tunnel, `sample` alone otherwise.
+        for stopped in [false, true] {
+            let metrics = Metrics::new(Instant::now());
+            metrics.begin(REQUEST, None, None);
+            thread::scope(|scope| {
+                let held = metrics.state.lock().unwrap();
+                scope.spawn(|| {
+                    if stopped {
+                        metrics.stop(REQUEST);
+                    }
+                    metrics.sample(REQUEST, Ok(false));
+                });
+                thread::sleep(Duration::from_secs(1));
+                drop(held);
+            });
+            let sample = metrics.snapshot(250);
+            assert_eq!(label(&sample, "requests"), 1);
+            assert!(sample.value < 500_000.0, "stopped {stopped}: {sample:?}");
+            assert!(label(&sample, "p99_raw_us") < 500_000, "{sample:?}");
+        }
     }
 }

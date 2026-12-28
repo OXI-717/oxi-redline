@@ -1,11 +1,32 @@
 """Sign and encrypt one local restore report with pre-provisioned GnuPG keys."""
 
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+
+
+def restore_report(stdout, code):
+    """One restore report: the module format, or what older agents printed."""
+    try:
+        report = json.loads(stdout)
+    except ValueError:
+        return False
+    if not isinstance(report, dict) or report.get("module") != "backups":
+        return False
+    if "schema_version" not in report:
+        # Older agents printed results, or only a status for an empty input.
+        return isinstance(report.get("results"), list) or report.get("reason") == "empty"
+    status = report.get("status")
+    return (
+        report["schema_version"] == "1.0.0"
+        and isinstance(report.get("results"), list)
+        and status in ("pass", "fail", "no_data", "not_supported")
+        and (status == "pass") == (code == 0)
+    )
 
 
 def seal(agent, signer, recipient, output):
@@ -18,7 +39,7 @@ def seal(agent, signer, recipient, output):
         stdout=subprocess.PIPE,
         check=False,
     )
-    if report.returncode not in (0, 1) or not report.stdout.startswith(b'{"module":"backups",'):
+    if report.returncode not in (0, 1) or not restore_report(report.stdout, report.returncode):
         return 2
     with tempfile.NamedTemporaryFile(dir=Path(output).parent) as encrypted:
         subprocess.run(

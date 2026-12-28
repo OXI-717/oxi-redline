@@ -1,15 +1,18 @@
 //! Ephemeral per-run certificate authority for the `dast-mitm` profile.
 //!
-//! The CA lives only in memory. Its Name Constraints extension permits only the
-//! DNS names of the manifest, so a leaf certificate cannot be issued for a host
-//! outside the allowlist.
+//! The CA lives only in memory and ends with the run window. Its Name
+//! Constraints extension permits only the DNS names and addresses of the
+//! manifest and excludes the whole name type the manifest does not use, so a
+//! leaf certificate for another host does not verify.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
+    BasicConstraints, CertificateParams, CidrSubnet, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -56,6 +59,8 @@ pub struct EphemeralCa {
     ca_pem: String,
     issuer: Issuer<'static, KeyPair>,
     permitted_hosts: Vec<String>,
+    /// End of the run window in seconds since the Unix epoch.
+    not_after: u64,
     leafs: Mutex<HashMap<String, LeafCertificate>>,
 }
 
@@ -69,8 +74,9 @@ impl std::fmt::Debug for EphemeralCa {
 
 impl EphemeralCa {
     /// Creates an ephemeral CA whose Name Constraints permit exactly the
-    /// listed hosts (wildcards are converted to DNS subtrees).
-    pub fn new(allowed_hosts: &[String]) -> Result<Self, CaError> {
+    /// listed hosts (wildcards are converted to DNS subtrees). It expires at
+    /// `not_after`, the end of the run window in Unix seconds.
+    pub fn new(allowed_hosts: &[String], not_after: u64) -> Result<Self, CaError> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
@@ -81,25 +87,8 @@ impl EphemeralCa {
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
         ];
-        let permitted = allowed_hosts
-            .iter()
-            .filter_map(|host| {
-                let host = host.to_ascii_lowercase();
-                if host.parse::<std::net::IpAddr>().is_ok() {
-                    None
-                } else if let Some(suffix) = host.strip_prefix("*.") {
-                    Some(GeneralSubtree::DnsName(format!(".{suffix}")))
-                } else {
-                    Some(GeneralSubtree::DnsName(host))
-                }
-            })
-            .collect::<Vec<_>>();
-        if !permitted.is_empty() {
-            params.name_constraints = Some(NameConstraints {
-                permitted_subtrees: permitted,
-                excluded_subtrees: Vec::new(),
-            });
-        }
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(not_after);
+        params.name_constraints = Some(name_constraints(allowed_hosts));
         let key = KeyPair::generate()?;
         let cert = params.self_signed(&key)?;
         let ca_der = cert.der().clone();
@@ -113,6 +102,7 @@ impl EphemeralCa {
                 .iter()
                 .map(|host| host.to_ascii_lowercase())
                 .collect(),
+            not_after,
             leafs: Mutex::new(HashMap::new()),
         })
     }
@@ -160,6 +150,7 @@ impl EphemeralCa {
         params
             .distinguished_name
             .push(DnType::CommonName, host.clone());
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(self.not_after);
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -179,18 +170,74 @@ impl EphemeralCa {
     }
 }
 
+/// Name Constraints of RFC 5280. A name type without a permitted subtree would
+/// be unrestricted, so an unused type is excluded as a whole.
+fn name_constraints(allowed_hosts: &[String]) -> NameConstraints {
+    let mut names = Vec::new();
+    let mut addresses = Vec::new();
+    for host in allowed_hosts {
+        let host = host.to_ascii_lowercase();
+        if let Ok(address) = host.parse::<IpAddr>() {
+            let bits = if address.is_ipv4() { 32 } else { 128 };
+            addresses.push(GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(
+                address, bits,
+            )));
+        } else if let Some(suffix) = host.strip_prefix("*.") {
+            names.push(GeneralSubtree::DnsName(format!(".{suffix}")));
+        } else {
+            names.push(GeneralSubtree::DnsName(host));
+        }
+    }
+    let mut excluded_subtrees = Vec::new();
+    if names.is_empty() {
+        // The empty DNS constraint matches every name.
+        excluded_subtrees.push(GeneralSubtree::DnsName(String::new()));
+    }
+    if addresses.is_empty() {
+        for any in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ] {
+            excluded_subtrees.push(GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(
+                any, 0,
+            )));
+        }
+    }
+    names.append(&mut addresses);
+    NameConstraints {
+        permitted_subtrees: names,
+        excluded_subtrees,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use x509_parser::parse_x509_certificate;
 
+    /// A run window that ends far in the future.
+    const END: u64 = 4_000_000_000;
+
+    #[test]
+    fn the_certificates_end_with_the_run_window() {
+        let ca = EphemeralCa::new(&["shop.example.com".to_owned()], END).unwrap();
+        let leaf = ca.leaf_for("shop.example.com").unwrap();
+        for der in [ca.der(), &leaf.chain[0]] {
+            let (_, parsed) = parse_x509_certificate(der.as_ref()).unwrap();
+            assert_eq!(parsed.validity().not_after.timestamp(), 4_000_000_000);
+        }
+    }
+
     #[test]
     fn ca_has_name_constraints_for_the_allowlist() {
-        let ca = EphemeralCa::new(&[
-            "shop.example.com".to_owned(),
-            "*.api.example.com".to_owned(),
-            "10.20.0.5".to_owned(),
-        ])
+        let ca = EphemeralCa::new(
+            &[
+                "shop.example.com".to_owned(),
+                "*.api.example.com".to_owned(),
+                "10.20.0.5".to_owned(),
+            ],
+            END,
+        )
         .unwrap();
         assert!(ca.pem().contains("CERTIFICATE"));
         let (_, parsed) = parse_x509_certificate(ca.der().as_ref()).unwrap();
@@ -203,7 +250,7 @@ mod tests {
             .permitted_subtrees
             .clone()
             .unwrap_or_default();
-        assert_eq!(permitted.len(), 2, "IP hosts are not DNS subtrees");
+        assert_eq!(permitted.len(), 3, "two DNS subtrees and one address");
         let names: Vec<String> = permitted
             .iter()
             .map(|subtree| format!("{:?}", subtree.base))
@@ -214,7 +261,7 @@ mod tests {
 
     #[test]
     fn leaves_are_issued_per_host_and_cached() {
-        let ca = EphemeralCa::new(&["shop.example.com".to_owned()]).unwrap();
+        let ca = EphemeralCa::new(&["shop.example.com".to_owned()], END).unwrap();
         let first = ca.leaf_for("shop.example.com").unwrap();
         let second = ca.leaf_for("shop.example.com").unwrap();
         assert_eq!(first.chain.len(), 2);
@@ -231,10 +278,13 @@ mod tests {
 
     #[test]
     fn hosts_outside_the_allowlist_are_not_issued() {
-        let ca = EphemeralCa::new(&[
-            "shop.example.com".to_owned(),
-            "*.api.example.com".to_owned(),
-        ])
+        let ca = EphemeralCa::new(
+            &[
+                "shop.example.com".to_owned(),
+                "*.api.example.com".to_owned(),
+            ],
+            END,
+        )
         .unwrap();
         assert!(ca.leaf_for("shop.example.com").is_ok());
         assert!(ca.leaf_for("v1.api.example.com").is_ok());
@@ -245,9 +295,64 @@ mod tests {
 
     #[test]
     fn leaf_keys_differ_between_hosts() {
-        let ca = EphemeralCa::new(&["shop.example.com".to_owned(), "lab-web".to_owned()]).unwrap();
+        let ca =
+            EphemeralCa::new(&["shop.example.com".to_owned(), "lab-web".to_owned()], END).unwrap();
         let one = ca.leaf_for("shop.example.com").unwrap();
         let two = ca.leaf_for("lab-web").unwrap();
         assert_ne!(one.chain[0], two.chain[0]);
+    }
+
+    /// Signs `name` with the CA key past the allowlist and asks a real TLS
+    /// verifier whether the CA constraints let the leaf through.
+    fn accepted_by_a_client(ca: &EphemeralCa, name: &str) -> bool {
+        use rustls::client::WebPkiServerVerifier;
+        use rustls::client::danger::ServerCertVerifier as _;
+        use rustls_pki_types::{ServerName, UnixTime};
+
+        let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&key, &ca.issuer).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            crate::tls::provider(),
+        )
+        .build()
+        .unwrap();
+        verifier
+            .verify_server_cert(
+                leaf.der(),
+                &[],
+                &ServerName::try_from(name.to_owned()).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .is_ok()
+    }
+
+    #[test]
+    fn the_ca_cannot_vouch_for_a_name_of_an_unused_type_or_address() {
+        let dns_only = EphemeralCa::new(&["shop.example.com".to_owned()], END).unwrap();
+        assert!(accepted_by_a_client(&dns_only, "shop.example.com"));
+        assert!(!accepted_by_a_client(&dns_only, "evil.example.net"));
+        assert!(!accepted_by_a_client(&dns_only, "10.20.0.5"));
+        assert!(!accepted_by_a_client(&dns_only, "fd00:20::5"));
+
+        let address_only = EphemeralCa::new(&["10.20.0.5".to_owned()], END).unwrap();
+        assert!(accepted_by_a_client(&address_only, "10.20.0.5"));
+        assert!(!accepted_by_a_client(&address_only, "10.20.0.6"));
+        assert!(!accepted_by_a_client(&address_only, "fd00:20::5"));
+        assert!(!accepted_by_a_client(&address_only, "shop.example.com"));
+
+        let both = EphemeralCa::new(
+            &["shop.example.com".to_owned(), "10.20.0.5".to_owned()],
+            END,
+        )
+        .unwrap();
+        assert!(accepted_by_a_client(&both, "shop.example.com"));
+        assert!(accepted_by_a_client(&both, "10.20.0.5"));
+        assert!(!accepted_by_a_client(&both, "10.20.0.6"));
     }
 }

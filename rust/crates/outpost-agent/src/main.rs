@@ -37,7 +37,7 @@ const USAGE: &str = "Usage:
   outpost-agent check --module <name> [--module <name>]...
   outpost-agent check --module backups --restore-stdin
   outpost-agent check --module <name> --adapter <name> --tool <path> [options]
-  outpost-agent self-test
+  outpost-agent self-test [--cache-dir <absolute Trivy cache path>]
   outpost-agent self-test --environment-stdin
   outpost-agent self-test --history-stdin
   outpost-agent heartbeat --stdin
@@ -63,6 +63,9 @@ const MODULES: &[&str] = &[
 ];
 
 const MAX_INPUT_LINES: usize = 1025;
+/// `collect-ad.ps1` prints one line per domain computer.
+const MAX_DIRECTORY_INPUT_LINES: usize = 200_000;
+const TOO_MANY_LINES: &str = "local input exceeds the line limit";
 const MAX_INPUT_LINE_BYTES: usize = 512;
 /// Aligned with the large tool-output bound: a Trivy JSON or OpenSCAP XML
 /// report of a real host is far bigger than a few KiB.
@@ -89,12 +92,18 @@ fn only_module(modules: &[String], name: &str) -> bool {
     modules.len() == 1 && modules.first().is_some_and(|module| module == name)
 }
 
-fn read_lines() -> Result<Vec<String>, ()> {
+/// Reads all of standard input, or nothing: a bound that is exceeded refuses
+/// the whole input.
+fn read_lines(max_lines: usize) -> Result<Vec<String>, &'static str> {
+    let invalid = "invalid local input";
     let mut reader = redline_core::FrameReader::new(std::io::stdin().lock());
     let mut lines = Vec::new();
-    while let Some(line) = reader.next_frame().map_err(|_| ())? {
-        if line.len() > MAX_INPUT_LINE_BYTES || lines.len() >= MAX_INPUT_LINES {
-            return Err(());
+    while let Some(line) = reader.next_frame().map_err(|_| invalid)? {
+        if line.len() > MAX_INPUT_LINE_BYTES {
+            return Err(invalid);
+        }
+        if lines.len() >= max_lines {
+            return Err(TOO_MANY_LINES);
         }
         lines.push(line);
     }
@@ -144,7 +153,7 @@ fn hello(stdio: bool) -> ExitCode {
 type Evaluator = fn(&[String], u64) -> Result<(String, bool), ()>;
 fn local(command: &'static str, evaluate: Evaluator) -> ExitCode {
     let run = || {
-        let lines = read_lines()?;
+        let lines = read_lines(MAX_INPUT_LINES).map_err(|_| ())?;
         let now = now_seconds()?;
         evaluate(&lines, now)
     };
@@ -479,7 +488,12 @@ fn run_check(args: &[&str]) -> ExitCode {
         return local("check", backup::check);
     }
     let run = || -> Result<Vec<ModuleReport>, &'static str> {
-        let lines = read_lines().map_err(|()| "invalid local input")?;
+        let directory = parsed.modules.iter().any(|name| name == "active-directory");
+        let lines = read_lines(if directory {
+            MAX_DIRECTORY_INPUT_LINES
+        } else {
+            MAX_INPUT_LINES
+        })?;
         let now = now_seconds().map_err(|()| "invalid local input")?;
         let (shared, per_module) = split_evidence(&parsed.modules, lines)?;
         let mut reports = Vec::new();
@@ -487,6 +501,9 @@ fn run_check(args: &[&str]) -> ExitCode {
             let mut module_lines = shared.clone();
             if let Some(lines) = per_module.get(module) {
                 module_lines.extend(lines.iter().cloned());
+            }
+            if module != "active-directory" && module_lines.len() > MAX_INPUT_LINES {
+                return Err(TOO_MANY_LINES);
             }
             reports.push(evaluate_module(module, &parsed, &module_lines, now)?);
         }
@@ -515,16 +532,24 @@ fn run_check(args: &[&str]) -> ExitCode {
 }
 
 fn run_self_test(args: &[&str]) -> ExitCode {
+    let local_probes = |cache_dir: Option<&str>| match selftest::check(
+        None,
+        cache_dir,
+        now_seconds().unwrap_or(0),
+    ) {
+        Ok(report) => emit_report(&report),
+        Err(()) => rejected("self-test", "invalid local input"),
+    };
     match args {
-        [] => match selftest::check(None, now_seconds().unwrap_or(0)) {
-            Ok(report) => emit_report(&report),
-            Err(()) => rejected("self-test", "invalid local input"),
-        },
+        [] => local_probes(None),
+        ["--cache-dir", directory] if tools::valid_absolute_path(directory) => {
+            local_probes(Some(directory))
+        }
         ["--environment-stdin"] => {
             let run = || {
-                let lines = read_lines()?;
+                let lines = read_lines(MAX_INPUT_LINES).map_err(|_| ())?;
                 let now = now_seconds()?;
-                selftest::check(Some(&lines), now)
+                selftest::check(Some(&lines), None, now)
             };
             match run() {
                 Ok(report) => emit_report(&report),

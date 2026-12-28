@@ -631,3 +631,171 @@ async fn regression_stall_p99_survives_target_timeout() {
     assert!(window.value >= 2_900_000.0, "p99_us={}", window.value);
     assert!(count(&samples, "missed_arrivals") >= 580);
 }
+
+fn open_window(manifest: &mut redline_core::contracts::TargetManifest) {
+    use redline_core::time::format_utc;
+    let now = i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap();
+    manifest.window_utc.start = format_utc(now - 60);
+    manifest.window_utc.end = format_utc(now + 3600);
+    manifest.ownership_proof.approved_at = format_utc(now - 120);
+}
+
+fn check(
+    method: redline_core::contracts::OwnershipMethod,
+    subject: &str,
+) -> redline_core::contracts::OwnershipCheck {
+    use redline_core::time::format_utc;
+    let now = i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap();
+    redline_core::contracts::OwnershipCheck {
+        method,
+        subject: subject.into(),
+        nonce_sha256: "0".repeat(64),
+        installation_key_id: "install-demo".into(),
+        verified_at: format_utc(now - 30),
+        expires_at: format_utc(now + 3600),
+    }
+}
+
+#[tokio::test]
+async fn excluded_paths_follow_the_gate_and_not_the_spelling() {
+    let lab = Lab::new().await;
+    for (excluded, path, allowed) in [
+        ("/admin/delete", "/Admin/Delete", false),
+        ("/admin/delete/", "/admin/delete", false),
+        ("/ADMIN/delete", "/admin/delete/all", false),
+        ("/admin/delete", "/admin/delete-other", true),
+    ] {
+        let mut input = lab.input(1);
+        input.manifest.excluded_paths = vec![excluded.into()];
+        input.plan.scenarios[0].steps[0].path = path.into();
+        let result = input.plan.validate(&input.manifest, 1, input.proxy);
+        assert_eq!(result.is_ok(), allowed, "{excluded} against {path}");
+    }
+}
+
+#[tokio::test]
+async fn load_and_proxy_share_one_authorization_rule() {
+    use redline_core::contracts::{Contour, OwnershipMethod};
+    let lab = Lab::new().await;
+    let mut input = lab.input(1);
+    open_window(&mut input.manifest);
+
+    // A lab on private networks needs no ownership check of its own.
+    assert_eq!(input.manifest.contour, Contour::LocalLab);
+    assert!(input.manifest.ownership_proof.checks.is_empty());
+    assert_eq!(input.plan.authorize(&input.manifest), Ok(()));
+
+    // A declared check that has run out is not ignored.
+    let mut expired = check(OwnershipMethod::LabAttestation, "lab-web");
+    expired.expires_at = expired.verified_at.clone();
+    input.manifest.ownership_proof.checks = vec![expired];
+    assert!(input.plan.authorize(&input.manifest).is_err());
+
+    // Every other contour needs a current check for the loaded host.
+    input.manifest.contour = Contour::InternalContour;
+    input.manifest.ownership_proof.checks = Vec::new();
+    assert!(input.plan.authorize(&input.manifest).is_err());
+    input.manifest.ownership_proof.checks = vec![check(OwnershipMethod::LabAttestation, "lab-web")];
+    assert_eq!(input.plan.authorize(&input.manifest), Ok(()));
+
+    // External load needs a pinned-IP proof, as the proxy does.
+    input.manifest.contour = Contour::ExternalOwned;
+    // A synthetic public range, assembled so that no real address is written.
+    input.manifest.allowed_ip_cidrs = vec![format!("{}.0.0.0/24", 11)];
+    for (method, allowed) in [
+        (OwnershipMethod::DnsTxt, false),
+        (OwnershipMethod::LabAttestation, false),
+        (OwnershipMethod::WellKnownPinnedIp, true),
+    ] {
+        input.manifest.ownership_proof.checks = vec![check(method, "lab-web")];
+        assert_eq!(
+            input.plan.authorize(&input.manifest).is_ok(),
+            allowed,
+            "{method:?}"
+        );
+    }
+}
+
+/// A proxy whose every CONNECT is answered with `status`.
+async fn refusing_proxy(status: u16) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn an_unreachable_target_is_measured_and_not_taken_for_a_proxy_failure() {
+    let lab = Lab::new().await;
+    for (status, target) in [(502, true), (504, true), (403, false), (503, false)] {
+        let mut input = lab.input(1);
+        input.plan.websocket = None;
+        input.proxy = refusing_proxy(status).await;
+        let (_, samples) = exercise(input).await;
+        if target {
+            assert_eq!(count(&samples, "proxy_errors"), 0, "{status}");
+            assert!(count(&samples, "target_errors") > 1, "{status}");
+        } else {
+            assert_eq!(count(&samples, "proxy_errors"), 1, "{status}");
+            assert_eq!(count(&samples, "target_errors"), 0, "{status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_tunnel_is_measured_without_its_diagnosis() {
+    let lab = Lab::new().await;
+    // With one request per second the diagnosis waits a whole second for its
+    // turn. The last case ends the run inside that wait.
+    for (status, duration_ms, target) in [(502, 2500, true), (503, 2500, false), (502, 900, true)] {
+        let mut input = lab.input(1);
+        input.plan.websocket = None;
+        input.plan.duration_ms = duration_ms;
+        input.manifest.global_rps_cap = 1;
+        input.proxy = refusing_proxy(status).await;
+        let (_, samples) = exercise(input).await;
+        let case = format!("{status}/{duration_ms}: {samples:?}");
+        let latencies: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.name == "latency_p99")
+            .map(|sample| sample.value)
+            .collect();
+        assert!(!latencies.is_empty(), "{case}");
+        assert!(latencies.iter().all(|us| *us < 500_000.0), "{case}");
+        for sample in &samples {
+            let age: u64 = sample.labels["in_flight_max_us"].parse().unwrap();
+            assert!(age < 500_000, "{case}");
+        }
+        if duration_ms < 1000 {
+            // The attempt never got its cause, and nothing hides that.
+            assert_eq!(count(&samples, "unfinished"), 1, "{case}");
+            assert_eq!(count(&samples, "in_flight"), 0, "{case}");
+        } else if target {
+            assert_eq!(count(&samples, "proxy_errors"), 0, "{case}");
+            assert!(count(&samples, "target_errors") >= 1, "{case}");
+        } else {
+            assert_eq!(count(&samples, "proxy_errors"), 1, "{case}");
+            assert_eq!(count(&samples, "target_errors"), 0, "{case}");
+        }
+    }
+}

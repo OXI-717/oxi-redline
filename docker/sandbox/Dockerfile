@@ -23,7 +23,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates python3 nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home-dir /tmp --shell /usr/sbin/nologin redline \
+    && /usr/sbin/useradd --system --uid 10001 --home-dir /tmp --shell /usr/sbin/nologin redline \
     && mkdir -p /etc/oxi-redline /work/input /work \
     && cp /etc/ssl/certs/ca-certificates.crt /etc/oxi-redline/ca.pem \
     && chown -R redline:redline /work /etc/oxi-redline \

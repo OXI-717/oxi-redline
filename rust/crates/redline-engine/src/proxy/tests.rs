@@ -22,7 +22,7 @@ use super::control::send_kill;
 use super::{HostResolver, ProxyConfig, ServerOptions, StaticResolver, start_proxy};
 use crate::scope_gate::{HttpsReply, OwnershipVerifier};
 use crate::test_support::utc;
-use redline_core::contracts::{Contract, TargetManifest};
+use redline_core::contracts::{Contract, NetworkProfile, TargetManifest};
 
 fn temp_dir(label: &str) -> PathBuf {
     let base = if std::path::Path::new("/tmp").is_dir() {
@@ -107,6 +107,8 @@ fn options(
         upstream_roots: roots,
         skip_ownership_verification: true,
         skip_periodic_recheck: true,
+        tunnel_idle: None,
+        tunnel_bytes: None,
         verifier: None,
     }
 }
@@ -1483,4 +1485,373 @@ async fn an_http1_origin_receives_the_origin_form() {
     }
     proxy.stop("test");
     let _ = proxy.wait().await;
+}
+
+#[tokio::test]
+async fn a_kill_sent_by_a_client_that_hangs_up_at_once_stops_the_proxy() {
+    let directory = temp_dir("early-close");
+    let socket = directory.join("control.sock");
+    let manifest = manifest("dast-passthrough", "lab-web", 8080, 100, &["GET"]);
+    let proxy = start_proxy(
+        config(manifest, "run_00000040", Some(socket.clone())),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    {
+        use std::io::Write as _;
+        let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        client.write_all(b"{\"cmd\":\"kill\"}\n").unwrap();
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(2), proxy.wait())
+        .await
+        .expect("the kill-switch was lost");
+    assert!(outcome.aborted);
+    assert_eq!(outcome.reason, "kill-switch");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn an_internal_contour_without_an_ownership_check_does_not_start() {
+    let mut internal = manifest("dast-passthrough", "lab-web", 8080, 100, &["GET"]);
+    internal.contour = redline_core::contracts::Contour::InternalContour;
+    let mut options = options(
+        "lab-web",
+        vec![IpAddr::from([127, 0, 0, 1])],
+        true,
+        Vec::new(),
+    );
+    options.skip_ownership_verification = false;
+    let error = start_proxy(config(internal, "run_00000041", None), options)
+        .await
+        .err()
+        .expect("load refuses this manifest, so the proxy does too");
+    assert!(error.contains("ownership"), "{error}");
+}
+
+#[tokio::test]
+async fn an_at_sign_in_the_query_is_not_userinfo() {
+    let (stand, seen) = recording_stand(OK_REPLY).await;
+    let port = stand.port();
+    let proxy = lab_proxy(port, &["GET"]).await;
+    let answer = exchange(
+        proxy.listen,
+        &format!(
+            "GET http://lab-web:{port}/search?email=a@example.com HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(text(&seen).contains("GET /search?email=a@example.com HTTP/1.1"));
+    let answer = exchange(
+        proxy.listen,
+        &format!("GET http://user@lab-web:{port}/ HTTP/1.1\r\nHost: lab-web:{port}\r\n\r\n"),
+    )
+    .await;
+    assert!(answer.contains("userinfo"), "{answer}");
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+/// A TLS upstream that answers late and remembers how many connections it
+/// held at the same time.
+async fn slow_tls_stand(alpn: &[u8]) -> (TlsStand, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (root_params, root_key, root) = new_root();
+    let (leaf_der, leaf_key) = issue_leaf("lab-web", &root_params, &root_key);
+    let mut server_config = ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_der, root.clone()], leaf_key)
+        .unwrap();
+    server_config.alpn_protocols = vec![alpn.to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peak = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let highest = Arc::clone(&peak);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let busy = Arc::clone(&busy);
+            let highest = Arc::clone(&highest);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |_: Request<Incoming>| {
+                    let busy = Arc::clone(&busy);
+                    let highest = Arc::clone(&highest);
+                    async move {
+                        highest
+                            .fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            "slow",
+                        ))))
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (TlsStand { address, root }, peak)
+}
+
+#[tokio::test]
+async fn dast_mitm_holds_max_concurrency_towards_the_target() {
+    holds_two_requests_towards(b"http/1.1").await;
+    holds_two_requests_towards(b"h2").await;
+}
+
+/// Eight requests finish one after another, so every slot is given back.
+async fn holds_two_requests_towards(upstream: &[u8]) {
+    let (stand, peak) = slow_tls_stand(upstream).await;
+    let port = stand.address.port();
+    let mut limited = manifest("dast-mitm", "lab-web", port, 1000, &["GET"]);
+    limited.max_concurrency = 2;
+    let proxy = start_proxy(
+        config(limited, "run_00000042", None),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        ),
+    )
+    .await
+    .unwrap();
+    let ca = proxy.ca_cert_der.clone().unwrap();
+    let tls = connect_proxy_tls(proxy.listen, "lab-web", port, ca, b"h2")
+        .await
+        .unwrap();
+    let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut responses = Vec::new();
+    for index in 0..8 {
+        sender = sender.ready().await.unwrap();
+        let request = http::Request::builder()
+            .uri(format!("https://lab-web:{port}/index"))
+            .body(())
+            .unwrap();
+        let (mut response, _) = sender.send_request(request, true).unwrap();
+        if index == 0 {
+            let first = (&mut response).await.unwrap();
+            assert_eq!(first.status(), 200);
+            // The server announced how many streams one tunnel may run at once.
+            assert_eq!(sender.current_max_send_streams(), 2);
+        } else {
+            responses.push(response);
+        }
+    }
+    for response in responses {
+        let response = tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        while let Some(chunk) = body.data().await {
+            let _ = chunk.unwrap();
+        }
+    }
+    assert!(
+        peak.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "upstream connections: {peak:?}"
+    );
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+/// Several tunnels share the one upstream limit of the run.
+#[tokio::test]
+async fn dast_mitm_shares_the_upstream_limit_between_tunnels() {
+    let (stand, peak) = slow_tls_stand(b"http/1.1").await;
+    let port = stand.address.port();
+    let mut limited = manifest("dast-mitm", "lab-web", port, 1000, &["GET"]);
+    limited.max_concurrency = 2;
+    let proxy = start_proxy(
+        config(limited, "run_00000043", None),
+        options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        ),
+    )
+    .await
+    .unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let listen = proxy.listen;
+        let ca = proxy.ca_cert_der.clone().unwrap();
+        tasks.spawn(async move {
+            let tls = connect_proxy_tls(listen, "lab-web", port, ca, b"h2")
+                .await
+                .unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let warm_up = Request::builder()
+                .uri(format!("https://lab-web:{port}/index"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let response = sender.send_request(warm_up).await.unwrap();
+            let _ = http_body_util::BodyExt::collect(response.into_body()).await;
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let request = Request::builder()
+                    .uri(format!("https://lab-web:{port}/index"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let mut sender = sender.clone();
+                let response = sender.send_request(request);
+                requests.spawn(async move {
+                    let response = response.await.unwrap();
+                    let status = response.status();
+                    let _ = http_body_util::BodyExt::collect(response.into_body()).await;
+                    status
+                });
+            }
+            while let Some(status) = requests.join_next().await {
+                assert_eq!(status.unwrap(), StatusCode::OK);
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        peak.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "upstream connections: {peak:?}"
+    );
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+async fn closes_within(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        let mut buffer = [0u8; 4096];
+        while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn an_idle_or_oversized_intercepted_tunnel_is_closed() {
+    let stand = tls_http_stand("lab-web").await;
+    let port = stand.address.port();
+    for (idle, bytes) in [
+        (Some(Duration::from_millis(300)), None),
+        (None, Some(6_000u64)),
+    ] {
+        let mut options = options(
+            "lab-web",
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        );
+        options.tunnel_idle = idle;
+        options.tunnel_bytes = bytes;
+        let proxy = start_proxy(
+            config(
+                manifest("dast-mitm", "lab-web", port, 1000, &["GET"]),
+                "run_00000044",
+                None,
+            ),
+            options,
+        )
+        .await
+        .unwrap();
+        let ca = proxy.ca_cert_der.clone().unwrap();
+        let mut stream = connect_proxy_tls(proxy.listen, "lab-web", port, ca, b"http/1.1")
+            .await
+            .unwrap();
+        if bytes.is_some() {
+            let filler = "a".repeat(8_000);
+            let request = format!(
+                "GET /index HTTP/1.1\r\nHost: lab-web:{port}\r\nX-Filler: {filler}\r\n\r\n"
+            );
+            let _ = stream.write_all(request.as_bytes()).await;
+        }
+        assert!(
+            closes_within(&mut stream, Duration::from_secs(3)).await,
+            "idle {idle:?} bytes {bytes:?}"
+        );
+        proxy.stop("test");
+        let _ = proxy.wait().await;
+    }
+}
+
+/// Clients send no SNI for an address, so the tunnel cannot require one there.
+#[tokio::test]
+async fn dast_mitm_serves_a_target_named_by_an_ipv4_address() {
+    let host = "10.20.0.5";
+    let stand = tls_http_stand(host).await;
+    let port = stand.address.port();
+    let proxy = start_proxy(
+        config(
+            manifest("dast-mitm", host, port, 1000, &["GET"]),
+            "run_00000045",
+            None,
+        ),
+        options(
+            host,
+            vec![IpAddr::from([127, 0, 0, 1])],
+            true,
+            vec![stand.root.clone()],
+        ),
+    )
+    .await
+    .unwrap();
+    let ca = proxy.ca_cert_der.clone().unwrap();
+    let mut stream = connect_proxy_tls(proxy.listen, host, port, ca, b"http/1.1")
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!("GET /index HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    proxy.stop("test");
+    let _ = proxy.wait().await;
+}
+
+#[test]
+fn a_load_tunnel_lasts_for_the_rest_of_the_window_without_a_byte_cap() {
+    let window = Duration::from_secs(7_200);
+    let (lifetime, bytes) = super::tunnel_limits(NetworkProfile::Load, window);
+    assert_eq!(lifetime, window, "a 30 minute soak has to fit");
+    assert_eq!(bytes, u64::MAX);
+    let (lifetime, bytes) = super::tunnel_limits(NetworkProfile::DastPassthrough, window);
+    assert_eq!(lifetime, Duration::from_secs(300));
+    assert_eq!(bytes, 64 * 1024 * 1024);
 }

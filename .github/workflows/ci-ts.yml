@@ -12,6 +12,7 @@ on:
       - 'icons/**'
       - 'PLUGIN_OVERVIEW.md'
       - 'schemas/**'
+      - 'rules/opengrep/**'
       - '.github/workflows/ci-ts.yml'
   push:
     branches: [main]
@@ -25,6 +26,7 @@ on:
       - 'icons/**'
       - 'PLUGIN_OVERVIEW.md'
       - 'schemas/**'
+      - 'rules/opengrep/**'
       - '.github/workflows/ci-ts.yml'
 
 permissions:

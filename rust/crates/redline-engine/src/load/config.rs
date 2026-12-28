@@ -1,14 +1,13 @@
-use std::{
-    net::SocketAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, time::Duration};
 
 use redline_core::{
     SecretString,
     contracts::{HttpMethod, TargetManifest, patterns::Pattern},
-    time::parse_utc,
+    time::UtcInstant,
 };
 use serde::{Deserialize, Deserializer};
+
+use redline_engine::scope_gate::{GateError, TargetGate, now_instant};
 
 use super::Check;
 
@@ -109,10 +108,9 @@ fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretString>, D::Er
     required_secret(d).map(Some)
 }
 
-fn utc(value: &str) -> Check<SystemTime> {
-    let time = parse_utc(value).ok_or("invalid authorization time")?;
-    let seconds = u64::try_from(time.seconds).map_err(|_| "invalid authorization time")?;
-    Ok(UNIX_EPOCH + Duration::new(seconds, time.nanos))
+/// The same gate the proxy builds from this manifest.
+fn gate(m: &TargetManifest) -> Check<TargetGate> {
+    TargetGate::new(m.clone()).map_err(|_| "invalid target manifest or scope")
 }
 
 fn pointer(text: &str) -> bool {
@@ -158,9 +156,10 @@ impl Plan {
     }
 
     pub fn validate(&self, m: &TargetManifest, users: u32, proxy: SocketAddr) -> Check<()> {
+        let gate = gate(m)?;
         if !Pattern::RunId.is_match(&self.run_id)
             || self.host.contains('*')
-            || !m.allowed_hosts.contains(&self.host)
+            || !gate.host_allowed(&self.host)
             || !m.allowed_ports.contains(&self.port)
             || reqwest::Url::parse(&format!("https://{}/", self.authority()))
                 .ok()
@@ -169,9 +168,7 @@ impl Plan {
             return Err("invalid run_id or target outside manifest");
         }
         if let Ok(ip) = self.host.parse() {
-            m.scope_policy()
-                .and_then(|policy| policy.check(ip))
-                .map_err(|_| "address outside manifest")?;
+            gate.check_ip(ip).map_err(|_| "address outside manifest")?;
         }
         if users == 0
             || users.saturating_mul(1 + u32::from(self.websocket.is_some())) > m.max_concurrency
@@ -226,22 +223,20 @@ impl Plan {
                 return Err("invalid authorization header");
             }
         }
-        let check_path = |method, path: &str| {
+        // The gate decides what the manifest allows. Only the template rule is
+        // load's own: values are substituted into the query, so the resource
+        // has to be literal.
+        let check_path = |method: HttpMethod, path: &str| {
             let resource = path.split('?').next().ok_or("invalid path")?;
-            if !m.allowed_methods.contains(&method)
-                || !resource.starts_with('/')
-                || path.len() > 2048
+            if path.len() > 2048
                 || path
                     .bytes()
                     .any(|b| !b.is_ascii_graphic() || matches!(b, b'#' | b'\\'))
-                || resource.contains("//")
-                || resource.split('/').any(|p| matches!(p, "." | ".."))
                 || !resource
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
-                || m.excluded_paths
-                    .iter()
-                    .any(|p| resource.starts_with(p.split('?').next().unwrap_or(p)))
+                || gate.check_method(method.as_str()).is_err()
+                || gate.check_path(path).is_err()
             {
                 return Err("method or path outside manifest");
             }
@@ -298,22 +293,23 @@ impl Plan {
         Ok(())
     }
 
+    /// The window and ownership rule of the gate, for the whole planned run
+    /// and one second of shutdown.
     pub fn authorize(&self, m: &TargetManifest) -> Check<()> {
-        let now = SystemTime::now();
-        let end = now + self.total() + Duration::from_secs(1);
-        if utc(&m.window_utc.start)? > now
-            || utc(&m.window_utc.end)? < end
-            || utc(&m.ownership_proof.approved_at)? > now
-        {
-            return Err("load outside authorized window");
-        }
-        if !m.ownership_proof.checks.iter().any(|c| {
-            c.subject == self.host
-                && utc(&c.verified_at).is_ok_and(|at| at <= now)
-                && utc(&c.expires_at).is_ok_and(|at| at >= end)
-        }) {
-            return Err("missing current ownership check for load host");
-        }
-        Ok(())
+        let now = now_instant();
+        let span = self.total() + Duration::from_secs(1);
+        let until = UtcInstant {
+            seconds: now
+                .seconds
+                .saturating_add(i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
+                .saturating_add(1),
+            nanos: now.nanos,
+        };
+        gate(m)?
+            .authorize(&[&self.host], now, until)
+            .map_err(|error| match error {
+                GateError::Window(_) => "load outside authorized window",
+                _ => "missing current ownership check for load host",
+            })
     }
 }
