@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import {
   SCHEMA_VERSION,
   findingIdentity,
@@ -19,8 +19,9 @@ import {
   type GuaranteeLevel,
 } from "../../contracts/index";
 import { SafeArgvRunner, verifyMinimumSemver } from "./exec";
-import { GitHistoryError, stageGitHistory } from "./git-history";
+import { stageGitHistory } from "./git-history";
 import { coverageRelevantSkips, createEmptyWorkspace, createIsolatedCopy, type IsolatedWorkspace } from "./isolation";
+import { describeFailure, resolveOutsideTarget } from "./paths";
 import { SastExecutionError, type CommandRunner, type ExecResult, type SastAdapterResult, type ToolPin } from "./types";
 
 export const GITLEAKS_MIN_VERSION = "8.24.0";
@@ -114,8 +115,8 @@ export interface GitleaksOptions {
   /** Optional git log range for mode === "git" (e.g. "origin/main..HEAD"). */
   logOpts?: string;
   /**
-   * Operator-supplied config path override. Must resolve OUTSIDE the target
-   * directory; a config inside the scanned tree is refused (fail-closed).
+   * Operator-supplied config path override. Must be absolute and resolve
+   * OUTSIDE the target directory; anything else is refused (fail-closed).
    */
   configPath?: string;
   timeoutMs?: number;
@@ -323,26 +324,16 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
   const runner = options.runner ?? new SafeArgvRunner();
   const timeoutMs = options.timeoutMs ?? GITLEAKS_DEFAULT_TIMEOUT_MS;
 
-  // Resolve the target once; the actual scan runs on an isolated copy so the
-  // repository cannot suppress findings through .gitleaksignore or
-  // .gitattributes, and so every reported path stays relative.
-  const canonicalTarget = resolve(options.targetDir);
-
-  // An operator config inside the scanned tree would let the repository
-  // control its own rules: refuse it up front (fail-closed).
-  if (options.configPath) {
-    const resolvedConfig = resolve(options.configPath);
-    if (!isAbsolute(resolvedConfig)) {
-      return gitleaksFailure(options, "no_data", "gitleaks configPath must be an absolute path", null, capturedAt);
-    }
-    if (resolvedConfig === canonicalTarget || resolvedConfig.startsWith(`${canonicalTarget}${sep}`)) {
-      return gitleaksFailure(
-        options,
-        "no_data",
-        "gitleaks configPath is inside the scanned target; a repository must not control its own secret-scanning rules",
-        null,
-        capturedAt,
-      );
+  // The scan runs on an isolated copy, so the repository cannot suppress
+  // findings through .gitleaksignore or .gitattributes, and every reported
+  // path stays relative. An operator config is resolved first: a path inside
+  // the scanned tree would let the repository control its own rules.
+  let operatorConfig: string | null = null;
+  if (options.configPath !== undefined && options.configPath !== "") {
+    try {
+      operatorConfig = await resolveOutsideTarget(options.configPath, options.targetDir, "gitleaks configPath");
+    } catch (error) {
+      return gitleaksFailure(options, "no_data", describeFailure(error), null, capturedAt);
     }
   }
 
@@ -384,39 +375,27 @@ export async function runGitleaksAdapter(options: GitleaksOptions): Promise<Sast
     }
   } catch (error) {
     await workspace?.cleanup();
-    return gitleaksFailure(
-      options,
-      "no_data",
-      // Raw filesystem errors from the history walk carry host paths.
-      `gitleaks scan copy could not be staged: ${
-        trustedGit !== null && !(error instanceof GitHistoryError)
-          ? `filesystem error ${(error as NodeJS.ErrnoException).code ?? "while reading the repository"}`
-          : error instanceof Error
-            ? error.message
-            : "isolation failed"
-      }`,
-      null,
-      capturedAt,
-    );
+    return gitleaksFailure(options, "no_data", `gitleaks scan copy could not be staged: ${describeFailure(error)}`, null, capturedAt);
   }
 
-  const trusted = await stageTrustedGitleaksPaths();
-  const effectiveConfig = options.configPath ?? trusted.configPath;
-
+  let trusted: GitleaksTrustedPaths | null = null;
   try {
+    trusted = await stageTrustedGitleaksPaths();
     return await runGitleaksWithTrustedPaths(
       options,
       runner,
       trusted,
-      effectiveConfig,
+      operatorConfig ?? trusted.configPath,
       trustedPathDirs,
       workspace,
       historyGaps,
       capturedAt,
       timeoutMs,
     );
+  } catch (error) {
+    return gitleaksFailure(options, "no_data", `gitleaks run failed: ${describeFailure(error)}`, null, capturedAt);
   } finally {
-    await trusted.cleanup();
+    await trusted?.cleanup();
     await workspace.cleanup();
   }
 }
@@ -450,7 +429,7 @@ async function runGitleaksWithTrustedPaths(
     verifyMinimumSemver(actualVersion, options.pin.minimumVersion || GITLEAKS_MIN_VERSION, "gitleaks");
   } catch (error) {
     const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
-    const reason = error instanceof Error ? error.message : "gitleaks preflight failed";
+    const reason = describeFailure(error);
     return gitleaksFailure(options, status, reason, null, capturedAt);
   }
 
@@ -476,13 +455,7 @@ async function runGitleaksWithTrustedPaths(
     });
   } catch (error) {
     const status = error instanceof SastExecutionError && error.code === "not_supported" ? "not_supported" : "no_data";
-    return gitleaksFailure(
-      options,
-      status,
-      error instanceof Error ? error.message : "gitleaks execution failed",
-      null,
-      capturedAt,
-    );
+    return gitleaksFailure(options, status, `gitleaks execution failed: ${describeFailure(error)}`, null, capturedAt);
   }
 
   if (res.timedOut) {
