@@ -98,7 +98,7 @@ const COVERAGE: Record<CoverageView["status"], { label: string; variant: BadgePr
 const VERDICT = {
   clean: "Every recorded check passed and there are no open findings.",
   findings: "There are findings or failed checks.",
-  incomplete: "Incomplete: some checks have no data. This is not a clean result.",
+  incomplete: "Incomplete: the run has not finished, or some checks have no data. This is not a clean result.",
   no_coverage: "Nothing was checked yet. This is not a clean result.",
 } as const;
 

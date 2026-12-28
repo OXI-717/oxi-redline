@@ -1,17 +1,15 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  ContractViolation,
   SCHEMA_VERSION,
   SEVERITIES,
+  canonicalJson,
   findingIdentity,
   nowUtc,
   parseContract,
-  prepareEvidence,
   sanitizeArgv,
   sanitizeBeforeHash,
   sanitizeField,
   sha256Hex,
-  sliceBytes,
   type CoverageBalances,
   type CoverageEntry,
   type EvidenceRecord,
@@ -25,7 +23,7 @@ import { MIGRATIONS } from "./migrations";
 export class StoreError extends Error {
   override readonly name = "StoreError";
   constructor(
-    readonly code: "not_found" | "invalid_state" | "invalid_token" | "trust_violation" | "conflict",
+    readonly code: "not_found" | "invalid_state" | "invalid_token" | "trust_violation" | "conflict" | "missing_evidence",
     message: string,
   ) {
     super(message);
@@ -46,9 +44,9 @@ export interface Page {
 export interface CoverageSummary {
   counts: CoverageBalances;
   /**
-   * `clean` is the only verdict that supports a "zero findings" claim, and it
-   * follows from the ledger: at least one entry, and the latest entry of every
-   * reference passed.
+   * `clean` is the only verdict that supports a "zero findings" claim. The run
+   * is completed, the ledger has at least one entry, and the latest entry of
+   * every reference passed.
    */
   verdict: "clean" | "findings" | "incomplete" | "no_coverage";
 }
@@ -75,31 +73,44 @@ function page({ limit = 50, offset = 0 }: Page): [number, number] {
   return [bounded, Math.max(Math.trunc(offset) || 0, 0)];
 }
 
-/** Defense in depth: a provider may run older rules than this host. */
+/** Text the sanitizer would still change is never stored, wherever it is. */
+function requireSanitized(value: unknown, field = "record"): void {
+  if (typeof value === "string") {
+    // Build metadata such as +20260115103000 is not a phone number.
+    const text = field.endsWith("tool_semver") ? value.replaceAll("+", " ") : value;
+    if (sanitizeBeforeHash(text) !== text) throw new StoreError("trust_violation", `${field} is not sanitized`);
+  } else if (typeof value === "object" && value !== null) {
+    for (const [key, child] of Object.entries(value)) {
+      requireSanitized(child, Array.isArray(value) ? field : `${field}.${key}`);
+    }
+  }
+}
+
+/**
+ * Defense in depth: a provider may run older rules than this host. Free text is
+ * redacted again. The slice is not: its public hash was computed by the
+ * provider, so the contract refuses a slice that still needs redaction.
+ */
 function cleanEvidence(record: EvidenceRecord): EvidenceRecord {
-  const bytes = sliceBytes(record);
-  if (bytes === null) throw new ContractViolation("evidence-record", ["verbatim_slice is not canonical base64"]);
-  const slice = prepareEvidence(bytes);
-  const cleaned: EvidenceRecord = {
+  const { environment_fingerprint: environment } = record;
+  const cleaned = parseContract("evidence-record", {
     ...record,
     source_version: sanitizeField(record.source_version, 64),
+    environment_fingerprint: {
+      ...environment,
+      target_revision:
+        environment.target_revision === null ? null : sanitizeField(environment.target_revision, 128),
+    },
     command_argv_sanitized: sanitizeArgv(record.command_argv_sanitized).map((argument) => sanitizeField(argument, 4096)),
-  };
-  if (slice.redacted_sha256 !== record.redacted_sha256) {
-    Object.assign(cleaned, {
-      slice_encoding: slice.slice_encoding,
-      verbatim_slice: slice.verbatim_slice,
-      slice_end: record.slice_start + slice.slice_end,
-      redacted_sha256: slice.redacted_sha256,
-      // The referenced file was produced with the same insufficient rules.
-      full_artifact_ref: null,
-    });
-  }
-  return parseContract("evidence-record", cleaned);
+  });
+  // Checked as bytes by the contract: its base64 form is not text.
+  const { verbatim_slice: _slice, ...metadata } = cleaned;
+  requireSanitized(metadata, "evidence");
+  return cleaned;
 }
 
 function cleanFinding(finding: Finding): Finding {
-  return parseContract("finding", {
+  const cleaned = parseContract("finding", {
     ...finding,
     ...findingIdentity({ ...finding, payload: finding.normalized_payload }),
     title: sanitizeField(finding.title, 256),
@@ -111,14 +122,18 @@ function cleanFinding(finding: Finding): Finding {
         ? null
         : { ...finding.refuted_by, reason: sanitizeField(finding.refuted_by.reason, 4096) },
   });
+  requireSanitized(cleaned, "finding");
+  return cleaned;
 }
 
 function cleanCoverage(entry: CoverageEntry): CoverageEntry {
-  return parseContract("coverage-ledger", {
+  const cleaned = parseContract("coverage-ledger", {
     ...entry,
     coverage_ref: sanitizeField(entry.coverage_ref, 2048),
     reason: entry.reason === null ? null : sanitizeField(entry.reason, 2048),
   });
+  requireSanitized(cleaned, "coverage");
+  return cleaned;
 }
 
 const isDecided = (finding: Finding) =>
@@ -174,6 +189,7 @@ export class RedlineStore {
       created_at: now,
       updated_at: now,
     });
+    requireSanitized(run, "run");
     const { changes } = this.db
       .prepare(
         `INSERT INTO runs (run_id, target_id, state, code_revision, token_budget_usd, created_at, updated_at)
@@ -255,10 +271,14 @@ export class RedlineStore {
     this.db.prepare("UPDATE runs SET spent_usd = spent_usd + ? WHERE run_id = ?").run(usd, runId);
   }
 
-  /** Closes the run and computes its balances in one transaction. */
+  /**
+   * Closes the run and computes its balances in one transaction. Every evidence
+   * id that a finding or a coverage entry names must be stored by then.
+   */
   completeRun(runId: string): RunState {
     return inTransaction(this.db, () => {
       this.requireTransition(runId, "completed");
+      this.requireEvidence(runId);
       const { spent_usd: spent } = this.db.prepare("SELECT spent_usd FROM runs WHERE run_id = ?").get(runId) as RunRow;
       const balances = {
         findings: this.count("SELECT COUNT(*) AS n FROM findings WHERE run_id = ?", runId),
@@ -289,6 +309,7 @@ export class RedlineStore {
    */
   applyProviderRecord(runId: string, source: string, seq: number, record: ProviderRecord): { applied: boolean } {
     if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError("seq must be a positive integer");
+    requireSanitized(source, "source");
     return inTransaction(this.db, () => {
       this.requireActive(runId);
       if (seq <= this.cursor(runId, source)) return { applied: false };
@@ -333,7 +354,7 @@ export class RedlineStore {
 
   private insertEvidence(record: EvidenceRecord): void {
     const clean = cleanEvidence(record);
-    const document = JSON.stringify(clean);
+    const document = canonicalJson(clean);
     const existing = this.db
       .prepare("SELECT document FROM evidence WHERE run_id = ? AND evidence_id = ?")
       .get(clean.run_id, clean.evidence_id) as { document: string } | undefined;
@@ -365,14 +386,14 @@ export class RedlineStore {
         next.status,
         next.refuted_by?.kind ?? null,
         next.updated_at,
-        JSON.stringify(next),
+        canonicalJson(next),
       );
     return next;
   }
 
   private insertCoverage(entry: CoverageEntry): void {
     const clean = cleanCoverage(entry);
-    const document = JSON.stringify(clean);
+    const document = canonicalJson(clean);
     this.db
       .prepare(
         `INSERT INTO coverage_ledger (run_id, entry_sha256, source, coverage_ref, status, llm_status, ts, document)
@@ -485,7 +506,7 @@ export class RedlineStore {
     let verdict: CoverageSummary["verdict"] = "clean";
     if (visible > 0 || counts.fail > 0) verdict = "findings";
     else if (total === 0) verdict = "no_coverage";
-    else if (counts.pass !== total) verdict = "incomplete";
+    else if (counts.pass !== total || this.getRun(runId)?.state !== "completed") verdict = "incomplete";
     return { counts, verdict };
   }
 
@@ -493,6 +514,25 @@ export class RedlineStore {
 
   private count(sql: string, runId: string): number {
     return Number((this.db.prepare(sql).get(runId) as { n: number }).n);
+  }
+
+  private requireEvidence(runId: string): void {
+    const missing = this.db
+      .prepare(
+        `SELECT evidence_id FROM (
+           SELECT item.value AS evidence_id FROM findings, json_each(findings.document, '$.evidence_ids') AS item
+             WHERE findings.run_id = @run
+           UNION
+           SELECT json_extract(document, '$.evidence_id') FROM coverage_ledger WHERE run_id = @run
+         ) WHERE evidence_id IS NOT NULL
+           AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
+         ORDER BY evidence_id LIMIT 6`,
+      )
+      .all({ run: runId }) as { evidence_id: string }[];
+    if (missing.length === 0) return;
+    const names = missing.slice(0, 5).map((row) => row.evidence_id);
+    const list = names.join(", ") + (missing.length > names.length ? " and more" : "");
+    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${list}`);
   }
 
   private toRun({ spent_usd: _spent, final_balances: balances, ...row }: RunRow): RunState {

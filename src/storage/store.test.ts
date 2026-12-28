@@ -58,6 +58,13 @@ const code = (work: () => unknown): string => {
   return "no error";
 };
 
+/** The same document with the keys of every object in reverse order. */
+function reversed<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(reversed) as T;
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).reverse().map(([key, child]) => [key, reversed(child)])) as T;
+}
+
 describe("durability", () => {
   it("runs in WAL mode with fsync on commit", () => {
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
@@ -109,6 +116,26 @@ describe("durability", () => {
     expect(() => apply(1, { kind: "evidence", evidence: { ...evidence, evidence_id: "bad" } })).toThrow();
     expect(store.cursor(RUN, "probe-engine")).toBe(0);
     expect(store.getRun(RUN)!.last_seq).toBe(0);
+  });
+
+  it("does not complete a run that names missing evidence", () => {
+    store.startRun(RUN);
+    apply(1, { kind: "finding", finding: candidate });
+    expect(code(() => store.completeRun(RUN))).toBe("missing_evidence");
+    expect(store.getRun(RUN)).toMatchObject({ state: "running", final_balances: null });
+    apply(2, { kind: "evidence", evidence });
+    apply(3, { kind: "coverage", coverage: { ...pass, evidence_id: "evd_00000099" } });
+    expect(() => store.completeRun(RUN)).toThrow(/not stored: evd_00000099$/);
+
+    // The same id in another run does not count.
+    const other = "run_11111111demo";
+    store.createRun({ run_id: other, target_id: "demo-shop", code_revision: "0123456", token_budget_usd: 0 });
+    store.startRun(other);
+    const foreign = { ...evidence, run_id: other, evidence_id: "evd_00000099" };
+    store.applyProviderRecord(other, "probe-engine", 1, { kind: "evidence", evidence: foreign });
+    expect(code(() => store.completeRun(RUN))).toBe("missing_evidence");
+    apply(4, { kind: "evidence", evidence: { ...evidence, evidence_id: "evd_00000099" } });
+    expect(store.completeRun(RUN).state).toBe("completed");
   });
 
   it("allows only defined state transitions", () => {
@@ -192,14 +219,18 @@ describe("sanitizing on write", () => {
     const marker = "MARKERTOKEN0123456789";
     store.startRun(RUN);
     const slice = `Authorization: Bearer ${marker}\nbody`;
+    const dirty = { ...evidence, verbatim_slice: slice, slice_end: slice.length, redacted_sha256: sha256Hex(slice) };
+    expect(() => apply(1, { kind: "evidence", evidence: dirty })).toThrow(/verbatim_slice is not sanitized/);
     apply(1, {
       kind: "evidence",
       evidence: {
         ...evidence,
+        source_version: `1.0 token=${marker}`,
+        environment_fingerprint: {
+          ...evidence.environment_fingerprint,
+          target_revision: `release by ${marker}@example.com`,
+        },
         command_argv_sanitized: ["tool", "--api-key", marker],
-        verbatim_slice: slice,
-        slice_end: slice.length,
-        redacted_sha256: sha256Hex(slice),
       },
     });
     const source = {
@@ -227,14 +258,27 @@ describe("sanitizing on write", () => {
     });
 
     const stored = store.getEvidence(RUN, evidence.evidence_id)!;
-    expect(stored.verbatim_slice).toBe("Authorization: [REDACTED:header]\nbody");
-    expect(stored.redacted_sha256).toBe(sha256Hex(stored.verbatim_slice));
-    expect(stored.full_artifact_ref, "an unsanitized artifact is not referenced").toBeNull();
+    expect(stored.environment_fingerprint.target_revision).toBe("release by [REDACTED:email]");
+    expect(stored.source_version).toBe("1.0 token=[REDACTED:secret]");
     expect(store.getFinding(RUN, finding_id)!.normalized_payload).toBe("password=[REDACTED:secret]");
-    db.pragma("wal_checkpoint(FULL)");
-    for (const name of readdirSync(directory)) {
-      expect(readFileSync(join(directory, name)).includes(marker), name).toBe(false);
-    }
+    const files = () => readdirSync(directory).map((name) => [name, readFileSync(join(directory, name))] as const);
+    const wal = files().find(([name]) => name.endsWith("-wal"));
+    expect(wal![1].includes("[REDACTED:email]"), "the records are in the WAL").toBe(true);
+    for (const [name, bytes] of files()) expect(bytes.includes(marker), name).toBe(false);
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    for (const [name, bytes] of files()) expect(bytes.includes(marker), name).toBe(false);
+  });
+
+  it("refuses metadata that it cannot redact", () => {
+    store.startRun(RUN);
+    // A path or an id with a marker in it would no longer be a path or an id.
+    const key = `sk-${"a".repeat(20)}`;
+    const artifact = { ...evidence.full_artifact_ref!, path: `artifacts/${key}.log` };
+    expect(code(() => apply(1, { kind: "evidence", evidence: { ...evidence, full_artifact_ref: artifact } }))).toBe(
+      "trust_violation",
+    );
+    expect(code(() => apply(1, { kind: "evidence", evidence }, key))).toBe("trust_violation");
+    expect(store.getEvidence(RUN, evidence.evidence_id)).toBeNull();
   });
 
   it("treats evidence as immutable", () => {
@@ -244,6 +288,18 @@ describe("sanitizing on write", () => {
     const changed = { ...evidence, source_version: "9.9.9" };
     expect(code(() => apply(3, { kind: "evidence", evidence: changed }))).toBe("conflict");
     expect(() => db.prepare("UPDATE evidence SET document = '{}'").run()).toThrow(/immutable/);
+  });
+
+  it("recognizes a repeated record whatever the order of its keys", () => {
+    store.startRun(RUN);
+    apply(1, { kind: "evidence", evidence });
+    apply(2, { kind: "evidence", evidence: reversed(evidence) });
+    apply(3, { kind: "coverage", coverage: pass });
+    apply(4, { kind: "coverage", coverage: reversed(pass) });
+    expect(store.listCoverage(RUN)).toHaveLength(1);
+    apply(5, { kind: "coverage", coverage: { ...pass, ts: "2026-01-15T10:59:59Z" } });
+    expect(store.listCoverage(RUN), "a new observation is a new entry").toHaveLength(2);
+    expect(store.cursor(RUN, "probe-engine")).toBe(5);
   });
 });
 
@@ -255,12 +311,24 @@ describe("coverage", () => {
     expect(verdict()).toBe("no_coverage");
     const refused = { ...fixture<CoverageEntry>("coverage-ledger.valid.model-refused"), source: "probe-engine" };
     apply(1, { kind: "coverage", coverage: pass });
-    expect(verdict()).toBe("clean");
+    expect(verdict(), "the run has not finished").toBe("incomplete");
     apply(2, { kind: "coverage", coverage: refused });
     expect(verdict()).toBe("incomplete");
     apply(3, { kind: "coverage", coverage: { ...refused, status: "pass", llm_status: "OK", reason: null } });
+    apply(4, { kind: "evidence", evidence });
+    store.completeRun(RUN);
     expect(verdict(), "a later entry supersedes the refusal").toBe("clean");
-    apply(4, { kind: "finding", finding: llmRefuted });
+  });
+
+  it("never calls a crashed or disputed run clean", () => {
+    store.startRun(RUN);
+    apply(1, { kind: "coverage", coverage: pass });
+    store.crashRun(RUN);
+    expect(verdict()).toBe("incomplete");
+    store.resumeRun(RUN, store.getRun(RUN)!.resume_token!);
+    apply(2, { kind: "evidence", evidence });
+    apply(3, { kind: "finding", finding: llmRefuted });
+    store.completeRun(RUN);
     expect(verdict(), "a model refutation does not make a run clean").toBe("findings");
   });
 
