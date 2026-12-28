@@ -25,6 +25,7 @@
     "dist",
     "!dist/**/*.map",
     "schemas",
+    "rules",
     "skills",
     "icons",
     "PLUGIN_OVERVIEW.md",

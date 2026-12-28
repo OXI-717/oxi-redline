@@ -43,5 +43,11 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
           echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
           tar --extract --gzip --file "$RUNNER_TEMP/gitleaks.tar.gz" --directory "$RUNNER_TEMP" gitleaks
-      - name: Scan the whole history
-        run: '"$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --no-banner --verbose .'
+      - name: Scan the history
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          scope=()
+          # A pull request answers for its own history, not for other remote branches.
+          if [[ "$EVENT" == "pull_request" ]]; then scope=(--log-opts=HEAD); fi
+          "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --no-banner --verbose "${scope[@]}" .

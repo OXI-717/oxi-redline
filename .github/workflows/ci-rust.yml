@@ -2,10 +2,10 @@ name: Rust
 
 on:
   pull_request:
-    paths: ['rust/**', 'schemas/**', '.github/workflows/ci-rust.yml']
+    paths: ['rust/**', 'schemas/**', 'scripts/outpost/**', '.github/workflows/ci-rust.yml']
   push:
     branches: [main]
-    paths: ['rust/**', 'schemas/**', '.github/workflows/ci-rust.yml']
+    paths: ['rust/**', 'schemas/**', 'scripts/outpost/**', '.github/workflows/ci-rust.yml']
 
 permissions:
   contents: read

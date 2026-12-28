@@ -2,10 +2,10 @@ name: Schemas
 
 on:
   pull_request:
-    paths: ['schemas/**', '.github/workflows/ci-schemas.yml']
+    paths: ['schemas/**', 'scripts/validate-schemas.mjs', 'scripts/generate-contract-index.mjs', 'package.json', 'package-lock.json', '.github/workflows/ci-schemas.yml']
   push:
     branches: [main]
-    paths: ['schemas/**', '.github/workflows/ci-schemas.yml']
+    paths: ['schemas/**', 'scripts/validate-schemas.mjs', 'scripts/generate-contract-index.mjs', 'package.json', 'package-lock.json', '.github/workflows/ci-schemas.yml']
 
 permissions:
   contents: read

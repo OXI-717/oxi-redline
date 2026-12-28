@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 import { BUILT_IN_CAPABILITIES, SCHEMA_VERSION, sha256Hex, type ProviderDescriptor } from "../contracts/index";
 import { ProviderSession } from "./session";
 
-const VERSION = "0.1.0";
+// The binaries and the plugin are released together, under one version.
+const { version: VERSION } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
 const root = fileURLToPath(new URL("../../rust/target", import.meta.url));
 const suffix = process.platform === "win32" ? ".exe" : "";
 
@@ -84,6 +85,11 @@ describe.each(["redline-engine", "outpost-agent"])("live %s", (name) => {
     } finally {
       await session.close();
     }
+  });
+
+  it.runIf(path !== undefined)("is refused when it is of another release", async () => {
+    const stale = { ...descriptor(["handshake"]), version: "999.0.0" };
+    await expect(ProviderSession.open(stale, IDENTITY)).rejects.toThrow("the provider version differs from its descriptor");
   });
 
   it.runIf(path !== undefined && name === "outpost-agent")("accepts its available outpost capabilities", async () => {
