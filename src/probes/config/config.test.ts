@@ -199,7 +199,7 @@ server {
     expect(clean.findings).toHaveLength(0);
     expect(clean.coverage[0]!.status).toBe("pass");
 
-    const rootless = auditDockerUserRules("firewall/docker-user.rules", "# rootless Docker mode active", BASE_OPTS);
+    const rootless = auditDockerUserRules("firewall/docker-user.rules", "runtime rootless-docker", BASE_OPTS);
     expect(rootless.findings).toHaveLength(0);
     expect(rootless.coverage[0]!.status).toBe("not_supported");
     expect(validateContract("coverage-ledger", rootless.coverage[0]!).ok).toBe(true);
@@ -250,7 +250,10 @@ export const APP_CONFIG = {
     const highOrCritical = result.findings.filter((f) => f.severity === "high" || f.severity === "critical");
     expect(highOrCritical).toHaveLength(0);
     expect(result.findings).toHaveLength(0);
-    expect(result.coverage.every((c) => c.status === "pass")).toBe(true);
+    // IPv6 firewall rules are never evaluated and are recorded as such.
+    expect(result.coverage.filter((c) => c.status !== "pass").map((c) => [c.coverage_ref, c.status])).toEqual([
+      ["file:firewall/docker-user.rules#ipv6", "no_data"],
+    ]);
   });
 });
 

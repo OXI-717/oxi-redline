@@ -1,4 +1,6 @@
-import { sanitizeBeforeHash, type Severity } from "../../contracts/index";
+import type { Severity } from "../../contracts/index";
+import { sanitizePreservingLines } from "./redact";
+import { detectSecrets, type SecretHit, type SecretKind } from "./secret-detector";
 import {
   buildCoverageEntry,
   buildFindingAndEvidence,
@@ -9,13 +11,8 @@ import {
   type FindingDraft,
 } from "./types";
 
-const REDACTION_MARKER_PATTERN = /\[REDACTED:([a-z0-9-]+)\]/g;
-
-/**
- * Only secret-bearing redaction markers trigger JS bundle leak findings.
- * Benign contact emails or phone numbers in UI copy are not treated as leaked credentials.
- */
-const SECRET_MARKER_SEVERITY: Record<string, Severity> = {
+/** Severity of each kind of leak. Contact data in UI copy is not a credential. */
+const SECRET_SEVERITY: Record<SecretKind, Severity> = {
   "private-key": "critical",
   token: "critical",
   "url-credentials": "critical",
@@ -27,17 +24,30 @@ const SECRET_MARKER_SEVERITY: Record<string, Severity> = {
 function lineSnippet(lines: readonly string[], lineNumber: number): string {
   const start = Math.max(0, lineNumber - 2);
   const end = Math.min(lines.length, lineNumber + 1);
-  // Always sanitize before returning any excerpt.
   return lines
     .slice(start, end)
-    .map((line, i) => `${start + i + 1}: ${sanitizeBeforeHash(line).slice(0, 300)}`)
+    .map((line, i) => `${start + i + 1}: ${line.slice(0, 300)}`)
     .join("\n");
 }
 
+/** One-based line of every hit, found with a single pass over the file. */
+function lineNumbers(content: string, hits: readonly SecretHit[]): Map<SecretHit, number> {
+  const numbers = new Map<SecretHit, number>();
+  let line = 1;
+  let next = content.indexOf("\n");
+  for (const hit of [...hits].sort((a, b) => a.index - b.index)) {
+    while (next !== -1 && next < hit.index) {
+      line += 1;
+      next = content.indexOf("\n", next + 1);
+    }
+    numbers.set(hit, line);
+  }
+  return numbers;
+}
+
 /**
- * Audits a static JS bundle for embedded secrets by delegating exclusively to the
- * canonical sanitizer rules in `src/contracts/sanitize.ts`. Every finding and
- * evidence slice is sanitized before creation, hashing, or storage.
+ * Audits a static JS bundle for embedded secrets. `detectSecrets` decides what
+ * is a leak; the whole file is sanitized before any excerpt is cut from it.
  */
 export function auditJsBundle(
   filePath: string,
@@ -46,43 +56,35 @@ export function auditJsBundle(
 ): ConfigAuditResult {
   const normPath = normalizeAssetPath(filePath);
   const asset = options.asset ?? normPath;
-  const lines = content.split(/\r?\n/);
+  const hits = detectSecrets(content);
+  // The sanitizer stops a value at `&` and similar, so detected literals go first.
+  const withoutLiterals = hits.reduce(
+    (text, hit) => (hit.literal === null ? text : text.replaceAll(hit.literal, "[REDACTED:secret]")),
+    content,
+  );
+  const lines = sanitizePreservingLines(withoutLiterals).split(/\r?\n/);
+  const numbers = lineNumbers(content, hits);
   const drafts: FindingDraft[] = [];
+  const seen = new Set<string>();
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx]!;
-    const sanitizedLine = sanitizeBeforeHash(rawLine);
-    if (sanitizedLine === rawLine) continue;
-
-    // Identify only markers newly introduced by sanitizing this line.
-    const existingMarkers = new Set(Array.from(rawLine.matchAll(REDACTION_MARKER_PATTERN), (m) => m[0]));
-    const newMarkerKinds = new Set<string>();
-    for (const match of sanitizedLine.matchAll(REDACTION_MARKER_PATTERN)) {
-      if (!existingMarkers.has(match[0])) {
-        const kind = match[1]!;
-        if (kind in SECRET_MARKER_SEVERITY) {
-          newMarkerKinds.add(kind);
-        }
-      }
-    }
-
-    for (const kind of newMarkerKinds) {
-      const severity = SECRET_MARKER_SEVERITY[kind]!;
-      const lineNumber = idx + 1;
-      drafts.push({
-        attackClass: `config/js-bundle-secret-${kind}`,
-        asset,
-        location: `${normPath}:${lineNumber}`,
-        payload: `marker=[REDACTED:${kind}] excerpt=${sanitizedLine.trim().slice(0, 160)}`,
-        title: `Embedded secret (${kind}) detected in static JS bundle ${normPath}`,
-        severity,
-        remediation:
-          "Remove credentials, API keys, private keys, and tokens from client-side JavaScript bundles; rotate exposed credentials and keep secrets strictly server-side.",
-        rawEvidence: lineSnippet(lines, lineNumber),
-        sourceTool: "redline-config-js-bundle",
-        commandArgv: ["redline-config-js-bundle", "--file", normPath],
-      });
-    }
+  for (const hit of hits) {
+    const lineNumber = numbers.get(hit)!;
+    const kind = hit.kind;
+    if (seen.has(`${lineNumber}:${kind}`)) continue;
+    seen.add(`${lineNumber}:${kind}`);
+    drafts.push({
+      attackClass: `config/js-bundle-secret-${kind}`,
+      asset,
+      location: `${normPath}:${lineNumber}`,
+      payload: `marker=[REDACTED:${kind}] excerpt=${(lines[lineNumber - 1] ?? "").trim().slice(0, 160)}`,
+      title: `Embedded secret (${kind}) detected in static JS bundle ${normPath}`,
+      severity: SECRET_SEVERITY[kind],
+      remediation:
+        "Remove credentials, API keys, private keys, and tokens from client-side JavaScript bundles; rotate exposed credentials and keep secrets strictly server-side.",
+      rawEvidence: lineSnippet(lines, lineNumber),
+      sourceTool: "redline-config-js-bundle",
+      commandArgv: ["redline-config-js-bundle", "--file", normPath],
+    });
   }
 
   const built = drafts.map((draft) => buildFindingAndEvidence(options, draft));

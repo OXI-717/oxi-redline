@@ -7,6 +7,7 @@ import {
   type ConfigAuditResult,
   type FindingDraft,
 } from "./types";
+import { sanitizePreservingLines } from "./redact";
 
 export interface NginxDirective {
   name: string;
@@ -192,12 +193,12 @@ function locationTargetPath(dir: NginxDirective): string {
 }
 
 function isRestrictedLocation(blockDirectives: readonly NginxDirective[], parentDirectives: readonly NginxDirective[]): boolean {
+  // Ordered outermost first: the last occurrence is the value nginx inherits.
   const all = [...parentDirectives, ...blockDirectives];
-  const hasAuth = all.some(
-    (d) =>
-      (d.name === "auth_basic" && d.args[0]?.toLowerCase() !== "off") ||
-      (d.name === "auth_request" && d.args[0]?.toLowerCase() !== "off"),
-  );
+  const hasAuth = ["auth_basic", "auth_request"].some((name) => {
+    const nearest = all.findLast((d) => d.name === name);
+    return nearest !== undefined && nearest.args[0]?.toLowerCase() !== "off";
+  });
   if (hasAuth) return true;
 
   const hasDenyReturn = blockDirectives.some(
@@ -228,6 +229,10 @@ function isTlsServer(serverDirectives: readonly NginxDirective[]): boolean {
       (d.name === "listen" && d.args.some((arg) => arg === "ssl" || arg.includes("443"))) ||
       d.name === "ssl_certificate",
   );
+}
+
+function hasInclude(directives: readonly NginxDirective[]): boolean {
+  return directives.some((d) => d.name === "include" || hasInclude(d.children));
 }
 
 function snippetLines(lines: readonly string[], lineNumber: number, radius = 2): string {
@@ -329,7 +334,7 @@ export function auditNginxConfig(
 ): ConfigAuditResult {
   const normPath = normalizeAssetPath(filePath);
   const asset = options.asset ?? normPath;
-  const lines = content.split(/\r?\n/);
+  const lines = sanitizePreservingLines(content).split(/\r?\n/);
   const ast = parseNginxConfig(content);
   const drafts: FindingDraft[] = [];
 
@@ -485,16 +490,22 @@ export function auditNginxConfig(
   const findings = built.map((b) => b.finding);
   const evidence = built.map((b) => b.evidence);
 
+  // An included file is never read here, so its directives are unknown.
+  const unread = hasInclude(ast);
+  const status = findings.length > 0 ? "fail" : ast.length === 0 || unread ? "no_data" : "pass";
+  const reason =
+    status === "fail"
+      ? `detected ${findings.length} nginx configuration issue(s)`
+      : ast.length === 0
+        ? "nginx configuration file contained no parseable directives"
+        : "nginx configuration uses include directives whose files were not read";
+
   const coverage = [
     buildCoverageEntry(
       options,
       `file:${normPath}`,
-      ast.length === 0 ? "no_data" : findings.length > 0 ? "fail" : "pass",
-      ast.length === 0
-        ? "nginx configuration file contained no parseable directives"
-        : findings.length > 0
-          ? `detected ${findings.length} nginx configuration issue(s)`
-          : null,
+      status,
+      status === "pass" ? null : reason,
       evidence[0]?.evidence_id ?? null,
       "redline-config-nginx",
     ),
