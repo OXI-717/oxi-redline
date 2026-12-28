@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FIXTURES } from "../contracts/fixtures.generated";
 import { MAX_LINE_BYTES, type ProviderDescriptor, type TargetManifest } from "../contracts/index";
 import { RedlineStore } from "../storage/index";
 import { migrateTestDatabase, openTestDatabase } from "../storage/testing";
-import { approvalKey, discoverProviders, parseApprovals, parseDescriptor } from "./descriptors";
+import { approvalKey, discoverProviders, mergeAnnouncements, parseApprovals, parseDescriptor } from "./descriptors";
 import { ProviderHost } from "./host";
 import { LineDecoder } from "./ndjson";
 import { ProviderSession, type RunRequest } from "./session";
@@ -126,6 +126,61 @@ describe("discovery", () => {
   });
 });
 
+describe("secrets in a descriptor", () => {
+  const base = fixture<ProviderDescriptor>("provider-descriptor.valid.example");
+  const withArgs = (...args: string[]) => ({ ...base, exec: { ...base.exec, args } });
+  const withEnv = (name: string) =>
+    ({ ...base, exec: { ...base.exec, env_allowlist: [name] } }) as unknown as ProviderDescriptor;
+
+  it.each([
+    ["a flag and its value", withArgs("run", "--api-key", "MARKER")],
+    ["a joined flag", withArgs("run", "--password=MARKER")],
+    ["user information", withArgs("-u", "demo:MARKER")],
+    ["credentials in a URL", withArgs("https://demo:MARKER@example.com/")],
+    ["a header", withArgs("-H", "Authorization: Bearer MARKER")],
+    ["a name", { ...base, name: "Probe token=MARKER" }],
+    ["a path", { ...base, exec: { ...base.exec, path: "/opt/MARKER@example.com/probe" } }],
+    ["an environment variable", withEnv("VENDOR_API_KEY")],
+    ["a loader variable", withEnv("LD_PRELOAD")],
+  ])("refuses %s in every way in", async (_name, descriptor) => {
+    const refusal = (() => {
+      try {
+        parseDescriptor(toToml(descriptor));
+      } catch (error) {
+        return String(error);
+      }
+      return "accepted";
+    })();
+    expect(refusal).toMatch(/recognizable secret|allowed values/);
+    expect(refusal).not.toContain("MARKER");
+
+    const found = { providers: [], problems: [] };
+    const merged = mergeAnnouncements(found, [{ plugin_id: "other-plugin", descriptors: [descriptor] }], new Set());
+    expect(merged.providers).toEqual([]);
+    expect(merged.problems).toMatchObject([{ entry: "other-plugin" }]);
+    expect(JSON.stringify(merged)).not.toContain("MARKER");
+
+    await expect(ProviderSession.open(descriptor, IDENTITY)).rejects.toThrow(/provider-descriptor/);
+  });
+
+  it("accepts build metadata that looks like a phone number", () => {
+    const descriptor = { ...base, version: "1.2.0+20260115103000" };
+    expect(parseDescriptor(toToml(descriptor))).toEqual(descriptor);
+  });
+});
+
+describe("on Windows", () => {
+  it("refuses to start a provider", async () => {
+    const descriptor = scriptedProvider(directory, "scripted", `exit(0);`);
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      await expect(ProviderSession.open(descriptor, IDENTITY)).rejects.toMatchObject({ code: "not_supported" });
+    } finally {
+      platform.mockRestore();
+    }
+  });
+});
+
 describe("session", () => {
   it("runs from hello to commit in order", async () => {
     const { result, records } = await runScript(`
@@ -152,6 +207,7 @@ describe("session", () => {
 
   it.each([
     ["a missing commit", `exit(0);`, /before its commit/],
+    ["a rounded seq", `await raw(JSON.stringify({ ...base, type: "ping", seq: 1 }).replace('"seq":1', '"seq":1.00000000000000000001') + "\\n"); await sleep(5000);`, /not unambiguous/],
     ["wrong commit counts", `${COMMIT(1, 0, 0)} exit(0);`, /commit claims 1 evidence/],
     ["a skipped seq", `seq += 1; ${COMMIT(0, 0, 0)}`, /expected seq 1, received 2/],
     ["a message after the commit", `${COMMIT(0, 0, 0)} await send("ping", {}); exit(0);`, /follows the commit/],
@@ -191,20 +247,20 @@ describe("session", () => {
     );
     const literal = `$(touch ${join(directory, "pwned")}); echo * | cat`;
     descriptor.exec.args = [literal, proof];
-    descriptor.exec.env_allowlist = ["REDLINE_TEST_ALLOWED"];
-    process.env["REDLINE_TEST_ALLOWED"] = "1";
-    process.env["REDLINE_TEST_SECRET"] = "MARKER";
+    descriptor.exec.env_allowlist = ["TZ", "LC_CTYPE"];
+    vi.stubEnv("TZ", "UTC");
+    vi.stubEnv("LC_CTYPE", "token=MARKER");
+    vi.stubEnv("REDLINE_TEST_SECRET", "MARKER");
     try {
       const session = await ProviderSession.open(descriptor, IDENTITY);
       await session.run(REQUEST, { onRecord: () => {} });
       await session.close();
     } finally {
-      delete process.env["REDLINE_TEST_ALLOWED"];
-      delete process.env["REDLINE_TEST_SECRET"];
+      vi.unstubAllEnvs();
     }
     const [argument, names, cwd] = JSON.parse(readFileSync(proof, "utf8")) as [string, string[], string];
     expect(argument).toBe(literal);
-    expect(names).toEqual(["REDLINE_TEST_ALLOWED"]);
+    expect(names, "a value with a secret is not passed either").toEqual(["TZ"]);
     expect(existsSync(join(directory, "pwned"))).toBe(false);
     expect(existsSync(cwd), "the private directory is removed").toBe(false);
   });

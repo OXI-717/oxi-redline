@@ -59,7 +59,7 @@ describe("cli", () => {
   it("verifies the bundled contracts", async () => {
     const result = await host.harness.behavior.runCli(["verify-contracts", "--json"]);
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout ?? "")).toMatchObject({ ok: true, problems: [], checked: { fixtures: 75 } });
+    expect(JSON.parse(result.stdout ?? "")).toMatchObject({ ok: true, problems: [], checked: { fixtures: 89, ndjson_vectors: 69 } });
   });
 
   it("fails on unknown commands and options", async () => {
@@ -115,6 +115,20 @@ describe("provider announcements", () => {
     await expect(announce([{ ...descriptor, allowed_hosts: ["shop.example.com"] }])).rejects.toThrow(/additional/);
     const answer = await host.harness.behavior.callRpc("providers_discover", null);
     expect(answer).toMatchObject({ providers: [] });
+  });
+
+  it("stores no descriptor with a secret and ignores a stored one", async () => {
+    const secret = { ...descriptor, exec: { ...descriptor.exec, args: ["--api-key", "MARKER"] } };
+    const refused = await announce([descriptor, secret]).catch(String);
+    expect(refused).toMatch(/exec\.args contains a recognizable secret/);
+    expect(refused).not.toContain("MARKER");
+    const { kv } = host.bb.storage;
+    expect(await kv.list("announced/")).toEqual([]);
+
+    await kv.set("announced/other-plugin", [secret]);
+    const answer = await host.harness.behavior.callRpc("providers_discover", null);
+    expect(answer).toMatchObject({ providers: [], problems: [{ entry: "other-plugin" }] });
+    expect(JSON.stringify(answer)).not.toContain("MARKER");
   });
 
   it("rejects a malformed approval setting", async () => {

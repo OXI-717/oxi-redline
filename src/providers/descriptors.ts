@@ -2,7 +2,7 @@ import { constants, type Dirent } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "smol-toml";
-import { sha256Hex, validateContract, type ProviderDescriptor } from "../contracts/index";
+import { canonicalJson, sanitizeField, sha256Hex, validateContract, type ProviderDescriptor } from "../contracts/index";
 
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 const MAX_PROVIDERS = 64;
@@ -19,7 +19,8 @@ export interface DiscoveredProvider {
 /** Descriptors that another BB plugin offers. They need approval as well. */
 export interface Announcement {
   plugin_id: string;
-  descriptors: ProviderDescriptor[];
+  /** Read from storage, so they are validated again. */
+  descriptors: readonly unknown[];
 }
 
 export interface Discovery {
@@ -28,19 +29,9 @@ export interface Discovery {
   problems: { entry: string; reason: string }[];
 }
 
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (typeof value !== "object" || value === null) return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .sort(([left], [right]) => (left < right ? -1 : 1))
-      .map(([key, child]) => [key, canonical(child)]),
-  );
-}
-
 /** `<id>@<sha256>` over the canonical descriptor, including the binary hash. */
 export function approvalKey(descriptor: ProviderDescriptor): string {
-  return `${descriptor.id}@${sha256Hex(JSON.stringify(canonical(descriptor)))}`;
+  return `${descriptor.id}@${sha256Hex(canonicalJson(descriptor))}`;
 }
 
 /** Parses the approval setting: one `<id>@<sha256>` per line. */
@@ -80,6 +71,9 @@ function explain(error: unknown): string {
   return error instanceof Error ? error.message : "plugin.toml cannot be read";
 }
 
+/** A directory name is untrusted text, too. */
+const label = (name: string) => sanitizeField(name, 64);
+
 /** Reads `<directory>/<id>/plugin.toml`. A missing directory means no providers. */
 export async function discoverProviders(directory: string, approvals: ReadonlySet<string>): Promise<Discovery> {
   const found: Discovery = { providers: [], problems: [] };
@@ -95,7 +89,7 @@ export async function discoverProviders(directory: string, approvals: ReadonlySe
     .map((entry) => entry.name)
     .sort();
   for (const name of directories.slice(MAX_PROVIDERS)) {
-    found.problems.push({ entry: name, reason: `only the first ${MAX_PROVIDERS} providers are read` });
+    found.problems.push({ entry: label(name), reason: `only the first ${MAX_PROVIDERS} providers are read` });
   }
   for (const name of directories.slice(0, MAX_PROVIDERS)) {
     try {
@@ -104,7 +98,7 @@ export async function discoverProviders(directory: string, approvals: ReadonlySe
       const approval = approvalKey(descriptor);
       found.providers.push({ descriptor, approval, approved: approvals.has(approval), origin: "providers.d" });
     } catch (error) {
-      found.problems.push({ entry: name, reason: explain(error) });
+      found.problems.push({ entry: label(name), reason: explain(error) });
     }
   }
   return found;
@@ -119,7 +113,13 @@ export function mergeAnnouncements(
   const providers = [...found.providers];
   const problems = [...found.problems];
   for (const { plugin_id: origin, descriptors } of announcements) {
-    for (const descriptor of descriptors) {
+    for (const document of descriptors) {
+      const result = validateContract("provider-descriptor", document);
+      if (!result.ok) {
+        problems.push({ entry: origin, reason: `an announced descriptor is invalid: ${result.problems.join("; ")}` });
+        continue;
+      }
+      const descriptor = result.value;
       if (providers.some((provider) => provider.descriptor.id === descriptor.id)) {
         problems.push({ entry: descriptor.id, reason: `${origin} announced an id that is already taken` });
       } else if (providers.length >= MAX_PROVIDERS) {

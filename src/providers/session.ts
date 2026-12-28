@@ -1,6 +1,9 @@
 import {
   MAX_LINE_BYTES,
   SCHEMA_VERSION,
+  parseContract,
+  parseJson,
+  sanitizeBeforeHash,
   sanitizeField,
   validateContract,
   type Commit,
@@ -98,10 +101,11 @@ export class ProviderSession {
     signal?: AbortSignal,
   ): Promise<ProviderSession> {
     signal?.throwIfAborted();
+    parseContract("provider-descriptor", descriptor);
     const env: Record<string, string> = {};
     for (const name of descriptor.exec.env_allowlist) {
       const value = process.env[name];
-      if (value !== undefined) env[name] = value;
+      if (value !== undefined && sanitizeBeforeHash(value) === value) env[name] = value;
     }
     const provider = await ProviderProcess.start({
       path: descriptor.exec.path,
@@ -215,7 +219,7 @@ export class ProviderSession {
     });
     const frame = await this.within(this.nextMessage(), this.descriptor.limits.handshake_timeout_ms, "handshake");
     if (frame.type === "error") throw this.failure(frame);
-    if (frame.type !== "welcome" || frame.seq !== 0) throw new ProtocolViolation("the first message must be welcome");
+    if (frame.type !== "welcome") throw new ProtocolViolation("the first message must be welcome");
     if (frame.provider.version !== this.descriptor.version) {
       throw new ProtocolViolation("the provider version differs from its descriptor");
     }
@@ -289,9 +293,9 @@ export class ProviderSession {
     if (line === null) throw new ProtocolViolation("the provider ended before its commit");
     let document: unknown;
     try {
-      document = JSON.parse(line);
+      document = parseJson(line);
     } catch {
-      throw new ProtocolViolation("a line is not valid JSON");
+      throw new ProtocolViolation("a line is not valid or not unambiguous JSON");
     }
     const result = validateContract("provider-protocol", document);
     if (!result.ok) throw new ProtocolViolation(`invalid message: ${result.problems.join("; ")}`);

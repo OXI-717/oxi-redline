@@ -25,7 +25,6 @@ import {
   SEVERITIES,
   validateContract,
   verifyContracts,
-  type ProviderDescriptor,
 } from "./contracts/index";
 import { ProviderHost, approvalKey, parseApprovals, type Announcement } from "./providers/index";
 import { RedlineStore } from "./storage/index";
@@ -76,7 +75,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return Promise.all(
       keys.map(async (key) => ({
         plugin_id: key.slice(ANNOUNCED.length),
-        descriptors: (await bb.storage.kv.get<ProviderDescriptor[]>(key)) ?? [],
+        descriptors: (await bb.storage.kv.get<unknown[]>(key)) ?? [],
       })),
     );
   };
@@ -206,12 +205,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
                 hint: "Reinstall the plugin. If it persists, report it.",
               });
             }
-            const { fixtures, sanitizer_vectors, finding_id_vectors } = report.checked;
+            const { fixtures, ndjson_vectors, sanitizer_vectors, finding_id_vectors } = report.checked;
             return {
               exitCode: 0,
               stdout: options.json
                 ? JSON.stringify(report)
-                : `Contracts ${report.schema_version} match: ${fixtures} fixtures, ${sanitizer_vectors} sanitizer vectors, ${finding_id_vectors} finding id vectors`,
+                : `Contracts ${report.schema_version} match: ${fixtures} fixtures, ${ndjson_vectors} NDJSON vectors, ${sanitizer_vectors} sanitizer vectors, ${finding_id_vectors} finding id vectors`,
             };
           },
         }),

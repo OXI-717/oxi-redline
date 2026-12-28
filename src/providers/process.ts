@@ -16,6 +16,14 @@ export class ProviderStartError extends Error {
   override readonly name = "ProviderStartError";
 }
 
+/**
+ * On Windows a provider and its children cannot be stopped as one group yet:
+ * that needs a Job Object. An honest refusal is better than orphan processes.
+ */
+export class ProviderPlatformError extends ProviderStartError {
+  readonly code = "not_supported";
+}
+
 export interface ProcessSpec {
   path: string;
   args: readonly string[];
@@ -102,6 +110,9 @@ export class ProviderProcess {
   }
 
   static async start(spec: ProcessSpec): Promise<ProviderProcess> {
+    if (process.platform === "win32") {
+      throw new ProviderPlatformError("not_supported: providers cannot run on Windows yet");
+    }
     const directory = await mkdtemp(join(tmpdir(), "redline-provider-"));
     try {
       const executable = await verifiedCopy(spec.path, spec.sha256, directory);
@@ -109,9 +120,8 @@ export class ProviderProcess {
         cwd: directory,
         env: { ...spec.env },
         shell: false,
-        detached: process.platform !== "win32",
+        detached: true,
         stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
       });
       await new Promise<void>((resolve, reject) => {
         child.once("spawn", resolve);
@@ -154,8 +164,7 @@ export class ProviderProcess {
 
   private signalGroup(signal: NodeJS.Signals): void {
     try {
-      if (process.platform === "win32") this.child.kill(signal);
-      else process.kill(-this.pid, signal);
+      process.kill(-this.pid, signal);
     } catch {
       // ESRCH: the group is already gone.
     }
