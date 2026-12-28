@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -773,10 +773,9 @@ describe.skipIf(!liveGitleaks)("Track C1 live: real gitleaks 8.30.1", () => {
   it(
     "N5: repo .gitleaks.toml allowlist, gitleaks:allow comment, and .gitleaksignore cannot hide a token",
     async () => {
-      const secretPartA = "ghp_";
-      const secretPartB = "LiveProbe";
-      const secretPartC = "0123456789abcdefXYZ9876ABCD";
-      const secret = `${secretPartA}${secretPartB}${secretPartC}`;
+      // Generated at runtime (never a high-entropy literal in source) and
+      // shaped exactly like a classic GitHub PAT so the trusted rule fires.
+      const secret = `ghp_${randomBytes(32).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 36)}`;
 
       const target = join(tempDir, "live-gl");
       mkdirSync(join(target, "src"), { recursive: true });
