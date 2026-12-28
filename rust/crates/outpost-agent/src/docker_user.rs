@@ -37,8 +37,8 @@ struct RuleLine {
     family: Family,
     backend: Backend,
     verdict: Option<Verdict>,
-    /// The rule matches less than all traffic: only interface matches are
-    /// narrow enough to still count as a default deny.
+    /// The rule matches less than all traffic. A match on an external inbound
+    /// interface is the only one that still counts as a default deny.
     narrowed: bool,
 }
 
@@ -74,6 +74,16 @@ fn skip_quoted(tokens: &[&str], at: &mut usize) -> Result<(), ()> {
     Ok(())
 }
 
+/// Loopback and the container bridges. A drop on them leaves traffic from the
+/// outside untouched, so such a match narrows the rule like any other.
+fn internal_interface(token: &str) -> bool {
+    let name = token.trim_matches('"');
+    name == "lo"
+        || ["docker", "br-", "veth"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// Walks the iptables match options after `DOCKER-USER`.
 fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> {
     let mut verdict = None;
@@ -98,9 +108,14 @@ fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()
                 });
                 at += 2;
             }
-            // Only the inbound interface may narrow a default deny. Target
-            // options such as `--reject-with` do not narrow anything.
-            "-i" | "--in-interface" | "--reject-with" | "--log-prefix" | "--log-level" => {
+            // A match on an external inbound interface does not narrow a default
+            // deny. Target options such as `--reject-with` narrow nothing.
+            "-i" | "--in-interface" => {
+                narrowed |= internal_interface(tokens.get(at + 1).ok_or(())?);
+                at += 1;
+                skip_quoted(tokens, &mut at)?;
+            }
+            "--reject-with" | "--log-prefix" | "--log-level" => {
                 at += 1;
                 skip_quoted(tokens, &mut at)?;
             }
@@ -135,8 +150,8 @@ fn parse_iptables_matches(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()
 }
 
 /// Walks the nft statements after `DOCKER-USER`. Verdict words are statements,
-/// comment strings are never verdicts, and any match except the interface
-/// narrows the rule.
+/// comment strings are never verdicts, and any match except an external inbound
+/// interface narrows the rule.
 fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> {
     let mut verdict = None;
     let mut narrowed = false;
@@ -185,6 +200,7 @@ fn parse_nft_statements(tokens: &[&str]) -> Result<(Option<Verdict>, bool), ()> 
                 skip_quoted(tokens, &mut at)?;
             }
             "iifname" | "iif" => {
+                narrowed |= internal_interface(tokens.get(at + 1).ok_or(())?);
                 at += 1;
                 skip_quoted(tokens, &mut at)?;
             }

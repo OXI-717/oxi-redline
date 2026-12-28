@@ -1678,3 +1678,344 @@ fn an_inserted_accept_in_front_of_the_drop_never_passes() {
     assert_eq!(report["status"], "fail");
     assert_eq!(report["reason"], "default_allow");
 }
+
+fn result_of<'a>(report: &'a Value, rule: &str) -> (&'a str, &'a str) {
+    let entry = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["rule"] == rule)
+        .unwrap();
+    (
+        entry["status"].as_str().unwrap(),
+        entry["reason"].as_str().unwrap(),
+    )
+}
+
+/// The local self-test with `PATH` and the Trivy cache under the test's control.
+#[cfg(unix)]
+fn local_self_test(path: &Path, cache: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_outpost-agent"))
+        .arg("self-test")
+        .env("PATH", path)
+        .env("TRIVY_CACHE_DIR", cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    json_lines(&output).remove(0)
+}
+
+#[cfg(unix)]
+#[test]
+fn self_test_reads_the_date_of_the_trivy_database() {
+    const WEEK: u64 = 7 * 86_400;
+    let dir = temp_dir("trivy-db");
+    let db = dir.join("db");
+    fs::create_dir_all(&db).unwrap();
+    let database = |report: &Value| {
+        let (status, reason) = result_of(report, "database_trivy");
+        (status.to_owned(), reason.to_owned())
+    };
+    let check = |status: &str, reason: &str| {
+        assert_eq!(
+            database(&local_self_test(&dir, &dir)),
+            (status.to_owned(), reason.to_owned())
+        );
+    };
+    let updated = |age: u64| {
+        let at = redline_core::time::format_utc(i64::try_from(now() - age).unwrap());
+        let at = at.replace('Z', ".123456789Z");
+        fs::write(
+            db.join("metadata.json"),
+            format!(r#"{{"Version":2,"UpdatedAt":"{at}"}}"#),
+        )
+        .unwrap();
+    };
+
+    check("no_data", "database_missing");
+    updated(WEEK - 120);
+    check("pass", "database_fresh");
+    updated(WEEK + 120);
+    check("no_data", "database_stale");
+    for broken in [
+        "",
+        "{",
+        "{}",
+        r#"{"UpdatedAt":7}"#,
+        r#"{"UpdatedAt":"soon"}"#,
+    ] {
+        fs::write(db.join("metadata.json"), broken).unwrap();
+        check("no_data", "database_unreadable");
+    }
+    fs::write(
+        db.join("metadata.json"),
+        r#"{"UpdatedAt":"2999-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    check("no_data", "database_unreadable");
+
+    updated(60);
+    let output = Command::new(env!("CARGO_BIN_EXE_outpost-agent"))
+        .args(["self-test", "--cache-dir"])
+        .arg(&dir)
+        .env("TRIVY_CACHE_DIR", "/nonexistent/example")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        database(&json_lines(&output)[0]),
+        ("pass".to_owned(), "database_fresh".to_owned()),
+        "{output:?}"
+    );
+    let output = run(&["self-test", "--cache-dir", "relative"]);
+    assert_eq!(output.status.code(), Some(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_test_does_not_call_a_broken_gpg_ready() {
+    let dir = temp_dir("gpg-probe");
+    for broken in [
+        "echo 'gpg (GnuPG) 2.4.8'; exit 2",
+        "exit 0",
+        "echo 'not a version'",
+    ] {
+        fake_tool(&dir, "gpg", broken);
+        let report = local_self_test(&dir, &dir);
+        assert_eq!(
+            result_of(&report, "tool_gpg"),
+            ("no_data", "tool_unusable"),
+            "{broken}"
+        );
+        assert_eq!(
+            result_of(&report, "envelope_gpg"),
+            ("no_data", "envelope_unavailable"),
+            "{broken}"
+        );
+    }
+    fake_tool(&dir, "gpg", "echo 'gpg (GnuPG) 2.4.8'");
+    let report = local_self_test(&dir, &dir);
+    assert_eq!(result_of(&report, "tool_gpg"), ("pass", "present"));
+    // A version answer says nothing about keys, so readiness stays unproven.
+    assert_eq!(
+        result_of(&report, "envelope_gpg"),
+        ("no_data", "envelope_unverified")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn large_domain(computers: usize) -> String {
+    use std::fmt::Write as _;
+    let mut input = String::from("os windows-server-2022\ndomain_joined yes\n");
+    let expiry = now() + 86_400;
+    for computer in 1..=computers {
+        writeln!(input, "laps_expiration c{computer:05} {expiry}").unwrap();
+    }
+    writeln!(input, "laps_coverage {computers} {computers}").unwrap();
+    input
+}
+
+#[test]
+fn active_directory_reads_a_large_domain_whole_or_not_at_all() {
+    let args = ["check", "--module", "active-directory"];
+    for computers in [1022, 1023, 30_000] {
+        let output = run_stdin(&args, &large_domain(computers));
+        assert_eq!(output.status.code(), Some(1), "{computers}: {output:?}");
+        let report = &json_lines(&output)[0];
+        assert_eq!(report["module"], "active-directory", "{computers}");
+        assert_eq!(
+            result_of(report, "laps_coverage").0,
+            "pass",
+            "{computers}: {report}"
+        );
+    }
+
+    // The bound itself: 200000 lines are read, one more refuses everything.
+    let output = run_stdin(&args, &large_domain(200_000 - 3));
+    assert_eq!(json_lines(&output)[0]["module"], "active-directory");
+    let output = run_stdin(&args, &large_domain(200_000 - 2));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["reason"], "local input exceeds the line limit");
+    assert!(lines[0].get("results").is_none());
+
+    // Other modules keep the small bound.
+    let output = run_stdin(
+        &["check", "--module", "docker-user"],
+        &"conntrack max 1 count 0\n".repeat(1026),
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+fn restore_record(source: &str, marker: u64) -> String {
+    let hash = "a".repeat(64);
+    let done = now() - 10;
+    format!("{source} 0 7 12 {hash} {marker} 12 {hash} {done} protected encrypted 1 wiped={done}\n")
+}
+
+#[test]
+fn a_restore_report_has_the_module_format() {
+    let args = ["check", "--module", "backups", "--restore-stdin"];
+    let mixed = restore_record("restic", 7) + &restore_record("wal-g", 8);
+    for (input, code, status, reason, sources) in [
+        (String::new(), 1, "no_data", "empty", 0),
+        (restore_record("restic", 7), 0, "pass", "verified", 1),
+        (mixed, 1, "fail", "restore_mismatch", 2),
+    ] {
+        let output = run_stdin(&args, &input);
+        assert_eq!(output.status.code(), Some(code), "{input}: {output:?}");
+        let report = &json_lines(&output)[0];
+        assert_eq!(report["schema_version"], "1.0.0", "{report}");
+        assert_eq!(report["module"], "backups");
+        assert!(report["at"].as_u64().is_some(), "{report}");
+        assert_eq!(report["status"], status);
+        assert_eq!(report["reason"], reason);
+        assert_eq!(report["results"].as_array().unwrap().len(), sources);
+        if sources > 0 {
+            assert_eq!(result_of(report, "restic"), ("pass", "verified"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_restore_envelope_reads_both_report_formats() {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/outpost/seal-restore.py");
+    let dir = temp_dir("seal-restore");
+    // Encryption is GnuPG's business: the stand only has to hand bytes through.
+    fake_tool(&dir, "gpg", "cat");
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let key = "0".repeat(40);
+    let seal = |agent: &Path, input: &str, name: &str| {
+        let sealed = dir.join(name);
+        let mut child = Command::new("python3")
+            .arg("-I")
+            .arg(&script)
+            .arg(agent)
+            .args([&key, &key])
+            .arg(&sealed)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        (status.code(), fs::read_to_string(sealed).ok())
+    };
+
+    let agent = Path::new(env!("CARGO_BIN_EXE_outpost-agent"));
+    let (code, sealed) = seal(agent, &restore_record("restic", 7), "pass");
+    assert_eq!(code, Some(0));
+    assert!(sealed.unwrap().contains(r#""schema_version":"1.0.0""#));
+    let (code, sealed) = seal(agent, "", "empty");
+    assert_eq!(code, Some(1));
+    assert!(sealed.unwrap().contains(r#""reason":"empty""#));
+    assert_eq!(seal(agent, "private-input\n", "rejected"), (Some(2), None));
+
+    let report = |name: &str, line: &str, code: i32| {
+        fake_tool(
+            &dir,
+            name,
+            &format!("cat >/dev/null\necho '{line}'\nexit {code}"),
+        )
+    };
+    // What an agent of the previous release prints.
+    for (name, line, code) in [
+        (
+            "old-results",
+            r#"{"module":"backups","at":1,"results":[{"source":"restic","status":"pass","reason":"verified"}]}"#,
+            0,
+        ),
+        (
+            "old-empty",
+            r#"{"module":"backups","status":"no_data","reason":"empty"}"#,
+            1,
+        ),
+    ] {
+        let (sealed_code, sealed) = seal(&report(name, line, code), "", &format!("{name}.out"));
+        assert_eq!(sealed_code, Some(code), "{name}");
+        assert_eq!(sealed.unwrap().trim_end(), line);
+    }
+    for (name, line, code) in [
+        ("not-json", r#"{"module":"backups",broken"#, 0),
+        ("other-module", r#"{"module":"heartbeat","results":[]}"#, 0),
+        (
+            "other-version",
+            r#"{"schema_version":"2.0.0","module":"backups","status":"pass","results":[]}"#,
+            0,
+        ),
+        (
+            "status-against-exit",
+            r#"{"schema_version":"1.0.0","module":"backups","status":"fail","results":[]}"#,
+            0,
+        ),
+        ("no-results", r#"{"module":"backups","status":"pass"}"#, 0),
+    ] {
+        assert_eq!(
+            seal(&report(name, line, code), "", &format!("{name}.out")),
+            (Some(2), None),
+            "{name}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_drop_on_an_internal_interface_is_no_default_deny() {
+    let verdict = |rule: &str| {
+        let input = format!("runtime docker\ncap_net_admin present\n{rule}\n");
+        let output = run_stdin(&["check", "--module", "docker-user"], &input);
+        let report = json_lines(&output).remove(0);
+        let (status, reason) = result_of(&report, "docker_user_v4_drop");
+        (status.to_owned(), reason.to_owned())
+    };
+    let pass = verdict("v4 -A DOCKER-USER -i eth0 -j DROP");
+    assert_eq!(pass.0, "pass", "{pass:?}");
+    for internal in [
+        "docker0",
+        "br-0123456789ab",
+        "br-+",
+        "lo",
+        "docker+",
+        "\"docker0\"",
+    ] {
+        for flag in ["-i", "--in-interface"] {
+            let rule = format!("v4 -A DOCKER-USER {flag} {internal} -j DROP");
+            assert_eq!(verdict(&rule).0, "fail", "{rule}");
+        }
+    }
+    let nft = |matcher: &str| format!("nft4 add rule ip filter DOCKER-USER {matcher} counter drop");
+    assert_eq!(verdict(&nft("iifname \"eth0\"")).0, "pass");
+    for internal in ["\"docker0\"", "\"br-0123456789ab\"", "\"br-*\"", "lo"] {
+        for matcher in ["iifname", "iif"] {
+            let rule = nft(&format!("{matcher} {internal}"));
+            assert_eq!(verdict(&rule).0, "fail", "{rule}");
+        }
+    }
+}
+
+/// The limit needs Windows to reproduce, so this only keeps it from being
+/// dropped from the two places that describe tool timeouts.
+#[test]
+fn the_windows_timeout_limit_is_documented() {
+    for text in [
+        include_str!("../src/tools.rs"),
+        include_str!("../README.md"),
+    ] {
+        assert!(text.contains("Windows only the direct child is killed"));
+    }
+}

@@ -1,9 +1,12 @@
 //! Runs an external read-only tool by absolute path and argument list.
 //!
 //! There is no shell, stdin is closed, stderr is discarded and stdout is
-//! bounded. The tool runs in its own process group; when the deadline passes
-//! — including when a descendant keeps the pipe open — the whole group is
-//! killed and the run is reported as a timeout.
+//! bounded. When the deadline passes — including when a descendant keeps the
+//! pipe open — the run is reported as a timeout.
+//!
+//! On Unix the tool runs in its own process group and the whole group is
+//! killed. On Windows only the direct child is killed: there is no Job Object
+//! here, so processes started by the tool may outlive the timeout.
 
 use std::io::Read;
 use std::path::Path;

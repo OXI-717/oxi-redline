@@ -1,8 +1,14 @@
 //! Local self-test: isolation invariants, tool and permission presence,
 //! database freshness and envelope readiness.
 
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
 use crate::report::{ModuleReport, RuleResult, Status, validate_report};
 use crate::util::{DAY, is_rule_id, number, semver};
+
+/// Real metadata is a few hundred bytes.
+const MAX_METADATA_BYTES: u64 = 64 * 1024;
 
 const FORBIDDEN_DEPENDENCIES: &[&str] = &[
     "redline-engine",
@@ -70,6 +76,15 @@ fn sql_check() -> RuleResult {
     }
 }
 
+/// A database is stale once it is more than seven days old.
+fn freshness(updated: u64, now: u64) -> (Status, &'static str) {
+    if now.saturating_sub(updated) > 7 * DAY {
+        (Status::NoData, "database_stale")
+    } else {
+        (Status::Pass, "database_fresh")
+    }
+}
+
 fn environment_results(lines: &[String], now: u64) -> Result<Vec<RuleResult>, ()> {
     let mut results = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -125,19 +140,12 @@ fn environment_results(lines: &[String], now: u64) -> Result<Vec<RuleResult>, ()
                 if updated > now {
                     return Err(());
                 }
-                if updated == 0 {
-                    (
-                        format!("database_{name}"),
-                        (Status::NoData, "database_missing"),
-                    )
-                } else if now - updated > 7 * DAY {
-                    (
-                        format!("database_{name}"),
-                        (Status::NoData, "database_stale"),
-                    )
+                let state = if updated == 0 {
+                    (Status::NoData, "database_missing")
                 } else {
-                    (format!("database_{name}"), (Status::Pass, "database_fresh"))
-                }
+                    freshness(updated, now)
+                };
+                (format!("database_{name}"), state)
             }
             ["envelope", name, state] => {
                 if !is_rule_id(name) || !seen.insert(("envelope", *name)) {
@@ -169,13 +177,91 @@ fn find_on_path(name: &str) -> Option<String> {
         .and_then(|candidate| candidate.to_str().map(str::to_owned))
 }
 
-fn parse_gpg_version(output: &str) -> (u64, u64, u64) {
-    for token in output.split_ascii_whitespace() {
-        if let Ok((major, minor, patch)) = semver(token) {
-            return (major, minor, patch);
+fn parse_gpg_version(output: &str) -> Option<(u64, u64, u64)> {
+    output
+        .split_ascii_whitespace()
+        .find_map(|token| semver(token).ok())
+}
+
+/// The tool counts as present only when it ran successfully and named its
+/// version. Neither says anything about keys, so the local probe never calls
+/// the envelope ready.
+fn gpg_results(gpg: Option<&str>) -> [RuleResult; 2] {
+    let (tool, envelope) = match gpg {
+        None => ("tool_missing", "envelope_unavailable"),
+        Some(path) => {
+            let usable = crate::tools::run_readonly(
+                path,
+                &["--version".to_owned()],
+                std::time::Duration::from_secs(5),
+            )
+            .is_ok_and(|run| run.success && parse_gpg_version(&run.stdout).is_some());
+            if usable {
+                return [
+                    RuleResult::new("tool_gpg", Status::Pass, "present"),
+                    RuleResult::new("envelope_gpg", Status::NoData, "envelope_unverified"),
+                ];
+            }
+            ("tool_unusable", "envelope_unavailable")
         }
+    };
+    [
+        RuleResult::new("tool_gpg", Status::NoData, tool),
+        RuleResult::new("envelope_gpg", Status::NoData, envelope),
+    ]
+}
+
+/// The Trivy cache: `--cache-dir`, then `TRIVY_CACHE_DIR`, then the default
+/// of Trivy itself.
+fn trivy_cache_dir(explicit: Option<&str>) -> Option<PathBuf> {
+    let variable = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(directory) = explicit {
+        return Some(PathBuf::from(directory));
     }
-    (0, 0, 0)
+    if let Some(directory) = variable("TRIVY_CACHE_DIR") {
+        return Some(directory);
+    }
+    let base = if cfg!(target_os = "macos") {
+        variable("HOME").map(|home| home.join("Library").join("Caches"))
+    } else if cfg!(windows) {
+        variable("LOCALAPPDATA")
+    } else {
+        variable("XDG_CACHE_HOME").or_else(|| variable("HOME").map(|home| home.join(".cache")))
+    };
+    base.map(|base| base.join("trivy"))
+}
+
+/// Freshness of the local Trivy database, read from `UpdatedAt` of its own
+/// metadata. A missing, unreadable or old database is never a pass.
+fn database_result(cache: Option<&Path>, now: u64) -> RuleResult {
+    let result = |(status, reason)| RuleResult::new("database_trivy", status, reason);
+    let missing = (Status::NoData, "database_missing");
+    let unreadable = (Status::NoData, "database_unreadable");
+    let Some(cache) = cache else {
+        return result(missing);
+    };
+    let file = match std::fs::File::open(cache.join("db").join("metadata.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return result(missing),
+        Err(_) => return result(unreadable),
+    };
+    let mut text = String::new();
+    let updated = file
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()
+        .filter(|read| *read as u64 <= MAX_METADATA_BYTES)
+        .and_then(|_| redline_core::json::parse(&text).ok())
+        .and_then(|metadata| redline_core::time::parse_utc(metadata.get("UpdatedAt")?.as_str()?))
+        .and_then(|instant| u64::try_from(instant.seconds).ok());
+    match updated {
+        Some(updated) if updated <= now => result(freshness(updated, now)),
+        _ => result(unreadable),
+    }
 }
 
 fn net_admin_present() -> bool {
@@ -201,38 +287,23 @@ fn net_admin_present() -> bool {
     }
 }
 
-fn local_probe_lines() -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(gpg) = find_on_path("gpg") {
-        let version = crate::tools::run_readonly(
-            &gpg,
-            &["--version".to_owned()],
-            std::time::Duration::from_secs(5),
-        )
-        .map(|run| parse_gpg_version(&run.stdout))
-        .unwrap_or((0, 0, 0));
-        lines.push(format!(
-            "tool gpg present {}.{}.{}",
-            version.0, version.1, version.2
-        ));
-        lines.push("envelope gpg ready".to_owned());
+fn local_results(cache_dir: Option<&str>, now: u64) -> Vec<RuleResult> {
+    let mut results = gpg_results(find_on_path("gpg").as_deref()).to_vec();
+    results.push(if net_admin_present() {
+        RuleResult::new("capability_net_admin", Status::Pass, "present")
     } else {
-        lines.push("tool gpg missing 0.0.0".to_owned());
-        lines.push("envelope gpg missing".to_owned());
-    }
-    lines.push(format!(
-        "capability net_admin {}",
-        if net_admin_present() {
-            "present"
-        } else {
-            "missing"
-        }
-    ));
-    lines.push("database trivy 0".to_owned());
-    lines
+        RuleResult::new("capability_net_admin", Status::NoData, "capability_missing")
+    });
+    results.push(database_result(trivy_cache_dir(cache_dir).as_deref(), now));
+    results
 }
 
-pub fn check(environment: Option<&[String]>, now: u64) -> Result<ModuleReport, ()> {
+/// Supplied `environment` lines replace the local probes.
+pub fn check(
+    environment: Option<&[String]>,
+    cache_dir: Option<&str>,
+    now: u64,
+) -> Result<ModuleReport, ()> {
     let mut results = vec![
         isolation_check(),
         capabilities_check(),
@@ -241,10 +312,7 @@ pub fn check(environment: Option<&[String]>, now: u64) -> Result<ModuleReport, (
     ];
     match environment {
         Some(lines) => results.extend(environment_results(lines, now)?),
-        None => {
-            let lines = local_probe_lines();
-            results.extend(environment_results(&lines, now)?);
-        }
+        None => results.extend(local_results(cache_dir, now)),
     }
     Ok(ModuleReport::from_results("self-test", now, results))
 }
@@ -255,7 +323,7 @@ mod tests {
 
     #[test]
     fn builtin_checks_pass() {
-        let report = check(Some(&[]), 100).expect("valid");
+        let report = check(Some(&[]), None, 100).expect("valid");
         assert!(report.is_pass(), "{:?}", report.results);
         assert!(isolation_check().status == Status::Pass);
     }
@@ -274,7 +342,7 @@ mod tests {
         .map(|line| (*line).to_owned())
         .collect();
         let now = 1000 + 8 * DAY;
-        let report = check(Some(&lines), now).expect("valid");
+        let report = check(Some(&lines), None, now).expect("valid");
         assert_eq!(report.status, Status::NoData);
         let status_of = |rule: &str| {
             report
@@ -299,14 +367,14 @@ mod tests {
         .iter()
         .map(|line| (*line).to_owned())
         .collect();
-        assert!(check(Some(&fresh), 2000).expect("valid").is_pass());
+        assert!(check(Some(&fresh), None, 2000).expect("valid").is_pass());
 
         let old_tool: Vec<String> = ["tool trivy present 0.71.0"]
             .iter()
             .map(|line| (*line).to_owned())
             .collect();
         assert_eq!(
-            check(Some(&old_tool), 1000).expect("valid").status,
+            check(Some(&old_tool), None, 1000).expect("valid").status,
             Status::NotSupported
         );
     }
@@ -319,7 +387,29 @@ mod tests {
             "database trivy 999999999999",
             "unknown line",
         ] {
-            assert!(check(Some(&[line.to_owned()]), 100).is_err(), "{line}");
+            assert!(
+                check(Some(&[line.to_owned()]), None, 100).is_err(),
+                "{line}"
+            );
         }
+    }
+
+    #[test]
+    fn a_database_is_fresh_for_exactly_seven_days() {
+        let dir = std::env::temp_dir().join(format!("outpost-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("db")).expect("temp dir");
+        std::fs::write(
+            dir.join("db").join("metadata.json"),
+            r#"{"Version":2,"UpdatedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .expect("metadata");
+        let updated = 1_767_225_600;
+        let at = |now| database_result(Some(&dir), now).reason;
+        assert_eq!(at(updated), "database_fresh");
+        assert_eq!(at(updated + 7 * DAY), "database_fresh");
+        assert_eq!(at(updated + 7 * DAY + 1), "database_stale");
+        assert_eq!(at(updated - 1), "database_unreadable");
+        assert_eq!(database_result(None, updated).reason, "database_missing");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

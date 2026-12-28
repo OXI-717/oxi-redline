@@ -45,7 +45,7 @@ fn snapshot<'a>(fields: &[&'a str]) -> Result<Snapshot<'a>> {
     })
 }
 
-fn restore(fields: &[&str], now: u64) -> Result<(&'static str, &'static str)> {
+fn restore(fields: &[&str], now: u64) -> Result<(Status, &'static str)> {
     let [finished, controls @ ..] = fields else {
         return Err(());
     };
@@ -54,36 +54,36 @@ fn restore(fields: &[&str], now: u64) -> Result<(&'static str, &'static str)> {
         return Err(());
     }
     let Some((wipe, controls)) = controls.split_last() else {
-        return Ok(("fail", "wipe_missing"));
+        return Ok((Status::Fail, "wipe_missing"));
     };
     if controls != ["protected", "encrypted", "1"] {
-        return Ok(("fail", "lab_controls"));
+        return Ok((Status::Fail, "lab_controls"));
     }
     let Some(wiped) = wipe.strip_prefix("wiped=") else {
-        return Ok(("fail", "wipe_missing"));
+        return Ok((Status::Fail, "wipe_missing"));
     };
     if !(finished..=now).contains(&number(wiped)?) {
-        return Ok(("fail", "wipe_time"));
+        return Ok((Status::Fail, "wipe_time"));
     }
 
-    Ok(("pass", "verified"))
+    Ok((Status::Pass, "verified"))
 }
 
-fn compare(fields: &[&str], now: u64) -> Result<(&'static str, &'static str)> {
+fn compare(fields: &[&str], now: u64) -> Result<(Status, &'static str)> {
     let [expiry, marker, rows, checksum, observed @ ..] = fields else {
         return Err(());
     };
     let expected = snapshot(&[marker, rows, checksum])?;
     let expiry = number(expiry)?;
     if expiry != 0 && expiry <= now {
-        return Ok(("fail", "exception_expired"));
+        return Ok((Status::Fail, "exception_expired"));
     }
     match observed {
-        ["no_data"] => Ok(("no_data", "missing_snapshot")),
-        ["not_supported"] => Ok(("not_supported", "unsupported_source")),
+        ["no_data"] => Ok((Status::NoData, "missing_snapshot")),
+        ["not_supported"] => Ok((Status::NotSupported, "unsupported_source")),
         [m, r, c, ..] => {
             let controls = restore(&observed[3..], now)?;
-            if controls.0 != "pass" {
+            if !controls.0.is_pass() {
                 return Ok(controls);
             }
             let actual = snapshot(&[m, r, c])?;
@@ -91,9 +91,9 @@ fn compare(fields: &[&str], now: u64) -> Result<(&'static str, &'static str)> {
                 return Ok(controls);
             }
             if expiry != 0 && expected.rows == actual.rows && expected.checksum == actual.checksum {
-                return Ok(("pass", "marker_exception"));
+                return Ok((Status::Pass, "marker_exception"));
             }
-            Ok(("fail", "restore_mismatch"))
+            Ok((Status::Fail, "restore_mismatch"))
         }
         _ => Err(()),
     }
@@ -101,7 +101,6 @@ fn compare(fields: &[&str], now: u64) -> Result<(&'static str, &'static str)> {
 
 pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
     let mut seen = BTreeSet::new();
-    let mut passed = true;
     let mut results = Vec::new();
     for line in lines {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -114,24 +113,10 @@ pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
             return Err(());
         }
         let (status, reason) = compare(rest, now)?;
-        passed &= status == "pass";
-        results.push(format!(
-            r#"{{"source":"{source}","status":"{status}","reason":"{reason}"}}"#
-        ));
+        results.push(RuleResult::new(source, status, reason));
     }
-    if results.is_empty() {
-        return Ok((
-            r#"{"module":"backups","status":"no_data","reason":"empty"}"#.into(),
-            false,
-        ));
-    }
-    Ok((
-        format!(
-            r#"{{"module":"backups","at":{now},"results":[{}]}}"#,
-            results.join(",")
-        ),
-        passed,
-    ))
+    let report = ModuleReport::from_results("backups", now, results);
+    Ok((report.to_json()?, report.is_pass()))
 }
 
 /// `pgbackrest verify` is read-only: it checks repositories and backups.
