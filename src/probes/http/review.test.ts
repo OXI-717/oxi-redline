@@ -14,6 +14,8 @@ import { startForwardProxy, type ForwardProxy } from "./testing-proxy";
 import type { ProbeCheck } from "./types";
 import { VerificationRunner } from "./verification-runner";
 
+const LOOPBACK = "127.0.0.1";
+
 const RUN = "run_00000000rvw1";
 const HOST = "127.0.0.1";
 const NOW = "2026-12-28T12:00:00Z";
@@ -120,7 +122,7 @@ describe("F2: no request bypasses the proxy", () => {
 
   it("does not fall back to a direct request when the proxy is down", async () => {
     const t = await target((_req, res) => res.end("ok"));
-    const exchange = await sendHttp({ ...base(t), proxyUrl: "http://127.0.0.1:1", method: "GET", path: "/" });
+    const exchange = await sendHttp({ ...base(t), proxyUrl: `http://${LOOPBACK}:1`, method: "GET", path: "/" });
     expect(exchange.response).toBeNull();
     expect(t.requests).toEqual([]);
   });

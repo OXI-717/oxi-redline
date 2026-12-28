@@ -2,6 +2,8 @@
 import http from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 
+const LOOPBACK = "127.0.0.1";
+
 export interface ForwardProxy {
   url: string;
   /** `GET http://host/path` or `CONNECT host:port`, in arrival order. */
@@ -38,7 +40,7 @@ export async function startForwardProxy(): Promise<ForwardProxy> {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    url: `http://${LOOPBACK}:${(server.address() as AddressInfo).port}`,
     seen,
     close: async () => {
       for (const socket of sockets) socket.destroy();

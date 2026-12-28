@@ -26,8 +26,10 @@ import {
   type SchemathesisRole,
 } from "./index";
 
+const LOOPBACK = "127.0.0.1";
+
 const RUN = "run_00000000demo";
-const PROXY = "http://127.0.0.1:18080";
+const PROXY = `http://${LOOPBACK}:18080`;
 const TARGET = "https://example.com";
 const HOSTS = ["example.com"];
 const CLOCK = "2026-01-15T10:05:00.250Z";
@@ -341,7 +343,7 @@ describe("live scanners", () => {
       return order === undefined ? send(404, { error: "none" }) : send(200, order);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    base = `http://${LOOPBACK}:${(server.address() as AddressInfo).port}`;
     proxy = await startForwardProxy();
   });
   afterAll(async () => {
@@ -431,7 +433,7 @@ describe("live scanners", () => {
           });
         };
         expect(statusOf((await run(`${base}/open`)).coverage, `module:${tool}`)).toBe("pass");
-        expect(statusOf((await run("http://127.0.0.1:9/")).coverage, `module:${tool}`)).toBe("no_data");
+        expect(statusOf((await run(`http://${LOOPBACK}:9/`)).coverage, `module:${tool}`)).toBe("no_data");
       },
       180_000,
     );

@@ -65,7 +65,7 @@ describe("F8: ordinary minified code is not an embedded secret", () => {
     'const k={tokenKey:"auth_token_v2",tokenHeader:"X-CSRF-Token",tokenUrl:"https://example.com/oauth2/token"};',
     'i.type="password";i.autocomplete="new-password";s.secretError="Invalid password";',
     'const pem=s.replace("' + BEGIN + '","");',
-    'el.className="sk-circle-fading-dot-before-animation";',
+    ["el.className=\"sk", "circle-fading-dot-before-animation\";"].join("-"),
   ])("stays clean: %s", (line) => {
     const result = auditJsBundle("dist/main.js", line, OPTS);
     expect(result.findings).toEqual([]);

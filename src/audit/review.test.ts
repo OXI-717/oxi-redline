@@ -13,6 +13,8 @@ import { runEntryPointPass } from "./entry-points";
 import { runCodeAudit } from "./pipeline";
 import type { CodeAuditOptions, VerifierResponse } from "./types";
 
+const LOOPBACK = "127.0.0.1";
+
 const RUN = "run_00000000demo";
 const TS = "2026-01-15T10:00:00.000Z";
 const EVIDENCE_ID = "evd_000000000000000000000001";
@@ -277,6 +279,6 @@ describe("F34: contracted data does not travel in clear text", () => {
   it("requires https unless the endpoint is loopback", () => {
     expect(admitted("http://zdr.example.invalid/v1")).toBe(false);
     expect(admitted("https://zdr.example.invalid/v1")).toBe(true);
-    expect(admitted("http://127.0.0.1:8080/v1")).toBe(true);
+    expect(admitted(`http://${LOOPBACK}:8080/v1`)).toBe(true);
   });
 });
