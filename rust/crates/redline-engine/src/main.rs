@@ -1,45 +1,24 @@
 //! `redline-engine`: one binary for the proxy, load, TLS probe and watchdog.
 
-mod load;
-
-use std::convert::Infallible;
-use std::io::{Read, Write};
+use std::io::{BufReader, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use redline_core::Contract;
-use redline_core::contracts::CapabilityState::Available;
-use redline_core::contracts::{NetworkProfile, TargetManifest, capability};
-use redline_core::handshake::Provider;
+use redline_core::SecretString;
+use redline_core::contracts::NetworkProfile;
 use redline_core::readiness::Readiness;
+use redline_engine::input::{load_manifest, read_bounded};
 use redline_engine::proxy::{ProxyConfig, ServerOptions, start_proxy};
 use redline_engine::tls_probe::run_cli as run_tls_probe;
 use redline_engine::watchdog::{WatchdogConfig, run_watchdog_until};
+use redline_engine::{NAME, PROVIDER, VERSION, serve};
 use serde::Serialize;
 
-const NAME: &str = "redline-engine";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 const EXIT_ABORTED: u8 = 4;
-
-const PROVIDER: Provider<'static> = Provider {
-    name: NAME,
-    version: VERSION,
-    capabilities: &[
-        (capability::HANDSHAKE, Available),
-        (capability::PROXY_DAST_PASSTHROUGH, Available),
-        (capability::PROXY_DAST_MITM, Available),
-        (capability::PROXY_LOAD, Available),
-        (capability::LOAD_HTTP2, Available),
-        (capability::LOAD_WEBSOCKET, Available),
-        (capability::TLS_PROBE, Available),
-        (capability::WATCHDOG, Available),
-    ],
-};
 
 #[derive(Parser)]
 #[command(name = NAME, version, about = "Network engine of oxi-redline")]
@@ -53,6 +32,12 @@ enum Command {
     /// Announce the protocol version and capabilities as one NDJSON line.
     Hello {
         /// Read a hello message from stdin and answer it.
+        #[arg(long)]
+        stdio: bool,
+    },
+    /// Run one job of the provider protocol.
+    Serve {
+        /// Read the job from stdin and answer on stdout, as NDJSON.
         #[arg(long)]
         stdio: bool,
     },
@@ -94,6 +79,12 @@ impl From<Profile> for NetworkProfile {
 struct ProxyArgs {
     #[command(flatten)]
     manifest: ManifestArg,
+    /// Also answer `GET /health` here. Only loopback is accepted.
+    #[arg(long, value_name = "ADDR")]
+    health_listen: Option<SocketAddr>,
+    /// Also accept proxy connections on this Unix socket.
+    #[arg(long, value_name = "PATH")]
+    unix_socket: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "dast-passthrough")]
     profile: Profile,
     /// Listening address. Only loopback is accepted.
@@ -165,31 +156,6 @@ struct WatchdogArgs {
     send_kill: bool,
 }
 
-fn read_bounded(path: &Path) -> Result<String, String> {
-    let mut text = String::new();
-    let file = std::fs::File::open(path).map_err(|error| format!("cannot open file: {error}"))?;
-    let read = file
-        .take(MAX_INPUT_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|error| format!("cannot read file: {error}"))?;
-    if read as u64 > MAX_INPUT_BYTES {
-        return Err(format!("file exceeds {MAX_INPUT_BYTES} bytes"));
-    }
-    Ok(text)
-}
-
-/// Loads a manifest and builds its address policy, so that a forbidden scope is
-/// refused before anything else happens.
-fn load_manifest(argument: &ManifestArg) -> Result<TargetManifest, String> {
-    let text = read_bounded(&argument.manifest).map_err(|error| format!("manifest: {error}"))?;
-    let manifest =
-        TargetManifest::from_json(&text).map_err(|error| format!("manifest: {error}"))?;
-    manifest
-        .scope_policy()
-        .map_err(|error| format!("scope: {error}"))?;
-    Ok(manifest)
-}
-
 fn require(condition: bool, message: &str) -> Result<(), String> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
 }
@@ -213,14 +179,40 @@ fn rejected(command: &'static str, reason: String) -> ExitCode {
     }
 }
 
-/// How the load module reports a refusal.
-fn report(command: &'static str, result: Result<Infallible, String>) -> ExitCode {
-    let Err(reason) = result;
-    rejected(command, reason)
+fn load_command(args: &LoadArgs) -> ExitCode {
+    let run = || {
+        let manifest = load_manifest(&args.manifest.manifest)
+            .map_err(|_| "invalid target manifest or scope")?;
+        let scenario = read_bounded(&args.scenario).map_err(|_| "cannot read scenario")?;
+        redline_engine::load::run_cli(
+            manifest,
+            SecretString::new(scenario),
+            args.virtual_users,
+            args.proxy,
+        )
+    };
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(reason) => rejected("load", reason.to_owned()),
+    }
+}
+
+/// One job of the provider protocol over stdin and stdout.
+fn serve_command(stdio: bool) -> ExitCode {
+    if !stdio {
+        eprintln!("{NAME}: serve needs --stdio");
+        return ExitCode::from(redline_core::readiness::EXIT_REJECTED);
+    }
+    ExitCode::from(serve::run(
+        BufReader::new(std::io::stdin()),
+        Box::new(std::io::stdout()),
+        serve::Options::production(),
+    ))
 }
 
 fn proxy_command(args: &ProxyArgs) -> ExitCode {
-    let manifest = match load_manifest(&args.manifest) {
+    let manifest = match load_manifest(&args.manifest.manifest) {
         Ok(manifest) => manifest,
         Err(reason) => return rejected("proxy", reason),
     };
@@ -240,6 +232,8 @@ fn proxy_command(args: &ProxyArgs) -> ExitCode {
         run_id: args.run_id.clone(),
         control_socket: args.control_socket.clone(),
         ca_file: args.ca_file.clone(),
+        health_listen: args.health_listen,
+        unix_socket: args.unix_socket.clone(),
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -283,7 +277,7 @@ fn proxy_command(args: &ProxyArgs) -> ExitCode {
 }
 
 fn tls_probe_command(args: &TlsProbeArgs) -> ExitCode {
-    let manifest = match load_manifest(&args.manifest) {
+    let manifest = match load_manifest(&args.manifest.manifest) {
         Ok(manifest) => manifest,
         Err(reason) => return rejected("tls-probe", reason),
     };
@@ -351,7 +345,7 @@ fn termination_flag() -> Result<Arc<AtomicBool>, String> {
 }
 
 fn watchdog_command(args: &WatchdogArgs) -> ExitCode {
-    let manifest = match load_manifest(&args.manifest) {
+    let manifest = match load_manifest(&args.manifest.manifest) {
         Ok(manifest) => manifest,
         Err(reason) => return rejected("watchdog", reason),
     };
@@ -400,8 +394,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Serve { stdio } => serve_command(stdio),
         Command::Proxy(args) => proxy_command(&args),
-        Command::Load(args) => load::command(args),
+        Command::Load(args) => load_command(&args),
         Command::TlsProbe(args) => tls_probe_command(&args),
         Command::Watchdog(args) => watchdog_command(&args),
     }

@@ -7,13 +7,15 @@ use redline_core::{
 };
 use serde::{Deserialize, Deserializer};
 
-use redline_engine::scope_gate::{GateError, TargetGate, now_instant};
+use crate::scope_gate::{GateError, TargetGate, now_instant};
 
 use super::Check;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    /// `serve --stdio` sets the run of its session; `load` requires one.
+    #[serde(default)]
     pub run_id: String,
     pub host: String,
     pub port: u16,
@@ -51,6 +53,9 @@ pub enum Model {
 #[serde(deny_unknown_fields)]
 pub struct Watchdog {
     pub target_metrics: SocketAddr,
+    /// `serve --stdio` fills this in for a proxy of its own. The unset value
+    /// never passes validation.
+    #[serde(default = "unset")]
     pub proxy_health: SocketAddr,
     pub interval_ms: u64,
     pub timeout_ms: u64,
@@ -99,6 +104,10 @@ pub struct Step {
 pub struct Extract {
     pub pointer: String,
     pub name: String,
+}
+
+fn unset() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 0))
 }
 
 fn required_secret<'de, D: Deserializer<'de>>(d: D) -> Result<SecretString, D::Error> {

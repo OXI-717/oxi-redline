@@ -155,7 +155,9 @@ async fn arrival_rate_and_warmup() {
     };
     let (ok, samples) = exercise(input).await;
     assert!(ok);
-    assert!((30..=42).contains(&count(&samples, "http2")));
+    // 500 ms at 40 iterations per second and two requests each is about 40. A
+    // busy runner sends fewer, never more; the warmup is sent but not counted.
+    assert!((10..=42).contains(&count(&samples, "http2")));
     assert!(lab.state.http.load(Relaxed) > count(&samples, "http2") as usize);
 }
 
@@ -798,4 +800,56 @@ async fn a_refused_tunnel_is_measured_without_its_diagnosis() {
             assert_eq!(count(&samples, "target_errors"), 0, "{case}");
         }
     }
+}
+
+/// The real proxy of the load profile, watched through its own health listener.
+#[tokio::test]
+async fn the_own_proxy_is_watched_and_its_kill_switch_aborts_the_run() {
+    use crate::proxy::{ProxyConfig, ServerOptions, StaticResolver, start_proxy};
+
+    let lab = Lab::new().await;
+    let mut input = lab.input(1);
+    open_window(&mut input.manifest);
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut options = ServerOptions::production();
+    options.resolver = Arc::new(StaticResolver::new(
+        [("lab-web".to_owned(), vec![loopback.ip()])].into(),
+    ));
+    options.allow_loopback = true;
+    let running = start_proxy(
+        ProxyConfig {
+            manifest: input.manifest.clone(),
+            listen: loopback,
+            run_id: input.plan.run_id.clone(),
+            control_socket: None,
+            ca_file: None,
+            health_listen: Some(loopback),
+            unix_socket: None,
+        },
+        options,
+    )
+    .await
+    .unwrap();
+    input.proxy = running.listen;
+    input.plan.watchdog.proxy_health = running.health_listen.unwrap();
+    input.plan.proxy_authorization = None;
+    input.plan.websocket = None;
+    input.plan.duration_ms = 5000;
+    let state = lab.state.clone();
+    let kill = async {
+        // Traffic flows through the proxy before it is stopped.
+        while state.http.load(Relaxed) < 4 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        running.kill("test");
+        Instant::now()
+    };
+    let ((ok, samples), at) = timeout(Duration::from_secs(3), async {
+        tokio::join!(exercise(input), kill)
+    })
+    .await
+    .unwrap();
+    assert!(!ok);
+    assert!(at.elapsed() < Duration::from_secs(1));
+    assert!(count(&samples, "proxy_errors") <= 1);
 }

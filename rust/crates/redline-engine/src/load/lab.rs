@@ -269,6 +269,7 @@ pub struct Lab {
     #[cfg(target_os = "linux")]
     pub ca: String,
     pub roots: RootCertStore,
+    pub certificate: rustls::pki_types::CertificateDer<'static>,
     pub yaml: String,
 }
 
@@ -338,6 +339,7 @@ scenarios:
             #[cfg(target_os = "linux")]
             ca: keys.cert.pem(),
             roots,
+            certificate: keys.cert.der().clone(),
             yaml,
         }
     }

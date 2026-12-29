@@ -419,20 +419,117 @@ impl Window {
     }
 }
 
+/// Where the samples of a run go. The writer runs on a thread of its own, so a
+/// slow reader never slows the load.
+pub trait MetricWriter: Send + 'static {
+    /// `dropped` counts the samples lost so far.
+    fn metric(&mut self, sample: OnMetric, dropped: u64) -> bool;
+    fn commit(&mut self, outcome: CommitOutcome) -> bool;
+}
+
+/// `load` on its own: NDJSON frames with their own numbers.
+struct Frames<W> {
+    sink: W,
+    run_id: String,
+    seq: u64,
+}
+
+impl<W: Write + Send + 'static> Frames<W> {
+    fn write(&mut self, message: &Message) -> bool {
+        encode_frame(message).is_ok_and(|line| {
+            self.sink
+                .write_all(&line)
+                .and_then(|_| self.sink.flush())
+                .is_ok()
+        })
+    }
+}
+
+impl<W: Write + Send + 'static> MetricWriter for Frames<W> {
+    fn metric(&mut self, mut sample: OnMetric, dropped: u64) -> bool {
+        sample.seq = self.seq;
+        sample.run_id = self.run_id.clone();
+        sample.metrics_dropped = dropped;
+        self.seq += 1;
+        self.write(&Message::OnMetric(sample))
+    }
+
+    fn commit(&mut self, outcome: CommitOutcome) -> bool {
+        let commit = Message::Commit(Commit {
+            schema_version: SCHEMA_VERSION.into(),
+            run_id: self.run_id.clone(),
+            span_id: "0000000000000001".into(),
+            source: crate::NAME.into(),
+            seq: self.seq,
+            outcome,
+            counts: CommitCounts {
+                evidence: 0,
+                findings: 0,
+                coverage: 0,
+            },
+        });
+        self.write(&commit)
+    }
+}
+
+/// Sums over every window, the dropped ones included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Totals {
+    pub requests: u64,
+    pub target_errors: u64,
+    pub proxy_errors: u64,
+    pub timeouts: u64,
+    pub missed_arrivals: u64,
+    pub unfinished: u64,
+    /// Highest corrected p99 of one window, in microseconds.
+    pub latency_p99_us: f64,
+}
+
+impl Totals {
+    fn add(&mut self, sample: &OnMetric) {
+        let label = |name: &str| {
+            sample
+                .labels
+                .get(name)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0u64)
+        };
+        self.requests += label("requests");
+        self.target_errors += label("target_errors");
+        self.proxy_errors += label("proxy_errors");
+        self.timeouts += label("timeouts");
+        self.missed_arrivals += label("missed_arrivals");
+        self.unfinished += label("unfinished");
+        if sample.name == "latency_p99" {
+            self.latency_p99_us = self.latency_p99_us.max(sample.value);
+        }
+    }
+}
+
 pub struct Output {
     tx: mpsc::SyncSender<OnMetric>,
     tail: mpsc::SyncSender<OnMetric>,
     pub drops: Arc<AtomicU64>,
     done: mpsc::Receiver<bool>,
     outcome: mpsc::Sender<CommitOutcome>,
+    totals: Mutex<Totals>,
 }
 
 impl Output {
     pub fn spawn(
         run_id: String,
-        mut sink: impl Write + Send + 'static,
+        sink: impl Write + Send + 'static,
         failed: CancellationToken,
     ) -> Check<Self> {
+        let frames = Frames {
+            sink,
+            run_id,
+            seq: 1,
+        };
+        Self::spawn_with(frames, failed)
+    }
+
+    pub fn spawn_with(mut writer: impl MetricWriter, failed: CancellationToken) -> Check<Self> {
         let (tx, rx) = mpsc::sync_channel::<OnMetric>(1);
         let (tail, tail_rx) = mpsc::sync_channel(1);
         let (outcome, finish) = mpsc::channel();
@@ -442,39 +539,17 @@ impl Output {
         thread::Builder::new()
             .name("metric-output".into())
             .spawn(move || {
-                let mut write = |message: &Message| -> bool {
-                    encode_frame(message)
-                        .is_ok_and(|line| sink.write_all(&line).and_then(|_| sink.flush()).is_ok())
-                };
-                let mut seq = 1;
                 let mut next = Instant::now();
-                for mut sample in rx.into_iter().chain(tail_rx) {
+                for sample in rx.into_iter().chain(tail_rx) {
                     thread::sleep(next.saturating_duration_since(Instant::now()));
-                    sample.seq = seq;
-                    sample.run_id = run_id.clone();
-                    sample.metrics_dropped = lost.load(Ordering::Relaxed);
-                    if !write(&Message::OnMetric(sample)) {
+                    if !writer.metric(sample, lost.load(Ordering::Relaxed)) {
                         failed.cancel();
                         return;
                     }
                     next = Instant::now() + Duration::from_millis(100);
-                    seq += 1;
                 }
                 if let Ok(outcome) = finish.recv() {
-                    let ok = write(&Message::Commit(Commit {
-                        schema_version: SCHEMA_VERSION.into(),
-                        run_id,
-                        span_id: "0000000000000001".into(),
-                        source: crate::NAME.into(),
-                        seq,
-                        outcome,
-                        counts: CommitCounts {
-                            evidence: 0,
-                            findings: 0,
-                            coverage: 0,
-                        },
-                    }));
-                    let _ = status.send(ok);
+                    let _ = status.send(writer.commit(outcome));
                 }
             })
             .map_err(|_| "cannot start metric writer")?;
@@ -484,10 +559,20 @@ impl Output {
             drops,
             done,
             outcome,
+            totals: Mutex::default(),
         })
     }
 
+    pub fn totals(&self) -> Totals {
+        *self.totals.lock().expect("metrics")
+    }
+
+    fn count(&self, sample: &OnMetric) {
+        self.totals.lock().expect("metrics").add(sample);
+    }
+
     pub fn submit(&self, sample: OnMetric) -> Check<()> {
+        self.count(&sample);
         match self.tx.try_send(sample) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
@@ -501,6 +586,7 @@ impl Output {
     // A reserved slot prevents a full lossy queue from hiding the final
     // in-flight observations. The same writer applies the 10 Hz bound.
     pub fn submit_tail(&self, sample: OnMetric) -> Check<()> {
+        self.count(&sample);
         self.tail
             .try_send(sample)
             .map_err(|_| "terminal metric unavailable")

@@ -1,12 +1,13 @@
 //! Manifest-bound load execution. No public listener or direct target mode.
 mod config;
 mod metrics;
+pub(crate) mod session;
 mod transport;
 mod vu;
 mod watchdog;
 
 use std::{
-    process::ExitCode,
+    net::SocketAddr,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -29,30 +30,25 @@ use self::{
     vu::{Budget, Run},
     watchdog::{Fuse, Health, Monitor},
 };
-use super::{LoadArgs, load_manifest, read_bounded, report};
-
 type Check<T = ()> = Result<T, &'static str>;
 
-pub fn command(args: LoadArgs) -> ExitCode {
-    match execute(args) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
-        Err(reason) => report("load", Err(reason.to_owned())),
-    }
-}
-
-fn execute(args: LoadArgs) -> Check<bool> {
-    let manifest = load_manifest(&args.manifest).map_err(|_| "invalid target manifest or scope")?;
+/// The `load` command: metrics and the commit go to stdout. `Ok(false)` is a
+/// run that was aborted.
+pub fn run_cli(
+    manifest: TargetManifest,
+    scenario: SecretString,
+    virtual_users: u32,
+    proxy: SocketAddr,
+) -> Result<bool, &'static str> {
     if manifest.network_profile != NetworkProfile::Load {
         return Err("manifest must permit load");
     }
-    if args.virtual_users > manifest.max_concurrency {
+    if virtual_users > manifest.max_concurrency {
         return Err("virtual_users exceeds max_concurrency");
     }
-    let yaml = SecretString::new(read_bounded(&args.scenario).map_err(|_| "cannot read scenario")?);
-    let plan = Plan::parse(&yaml)?;
-    drop(yaml);
-    plan.validate(&manifest, args.virtual_users, args.proxy)?;
+    let plan = Plan::parse(&scenario)?;
+    drop(scenario);
+    plan.validate(&manifest, virtual_users, proxy)?;
     plan.authorize(&manifest)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -65,8 +61,8 @@ fn execute(args: LoadArgs) -> Check<bool> {
         Input {
             plan,
             manifest,
-            users: args.virtual_users,
-            proxy: args.proxy,
+            users: virtual_users,
+            proxy,
             tls: Tls::public(),
         },
         &output,
@@ -80,11 +76,11 @@ fn execute(args: LoadArgs) -> Check<bool> {
     Ok(completed && written)
 }
 
-struct Input {
+pub(crate) struct Input {
     plan: Plan,
     manifest: TargetManifest,
     users: u32,
-    proxy: std::net::SocketAddr,
+    proxy: SocketAddr,
     tls: Tls,
 }
 
@@ -228,7 +224,7 @@ fn milliseconds(d: Duration) -> u32 {
 }
 
 #[cfg(test)]
-mod lab;
+pub(crate) mod lab;
 #[cfg(test)]
 mod tests;
 

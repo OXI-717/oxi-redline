@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Test rig only: lets `examples/lab-engine.rs` reach targets on loopback. No
+# released binary is built with it.
+lab-loopback = []
+
+[[example]]
+name = "lab-engine"
+required-features = ["lab-loopback"]
+
 [dependencies]
 base64 = "0.22"
 bytes.workspace = true
@@ -19,7 +28,7 @@ http-body-util.workspace = true
 httpdate = "1"
 hyper.workspace = true
 hyper-util.workspace = true
-nix = { workspace = true, features = ["net", "process"] }
+nix = { workspace = true, features = ["net", "process", "user"] }
 rcgen.workspace = true
 redline-core.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
@@ -39,6 +48,7 @@ x509-parser.workspace = true
 h2 = "0.4"
 http = "1"
 rcgen = "0.14"
+redline-engine = { workspace = true, features = ["lab-loopback"] }
 tempfile = "3"
 
 [lints]

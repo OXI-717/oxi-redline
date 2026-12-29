@@ -58,6 +58,20 @@ pub enum Health {
     TargetDown,
 }
 
+/// A bare 204, or the 200 of `proxy --health-listen` that says `ok`.
+async fn proxy_healthy(client: &Client, url: &str) -> bool {
+    let Ok(response) = client.get(url).send().await else {
+        return false;
+    };
+    match response.status().as_u16() {
+        204 => true,
+        200 => Document::response(response, 4096)
+            .await
+            .is_ok_and(|doc| doc.0.get("ok") == Some(&serde_json::Value::Bool(true))),
+        _ => false,
+    }
+}
+
 pub struct Monitor {
     client: Client,
     proxies: Vec<String>,
@@ -113,12 +127,7 @@ impl Monitor {
             let client = &self.client;
             let proxy =
                 futures_util::future::try_join_all(self.proxies.iter().map(|url| async move {
-                    if client
-                        .get(url)
-                        .send()
-                        .await
-                        .is_ok_and(|r| r.status().as_u16() == 204)
-                    {
+                    if proxy_healthy(client, url).await {
                         Ok(())
                     } else {
                         Err(Health::ProxyDown)
