@@ -12,6 +12,7 @@ mod health;
 mod osquery;
 mod report;
 mod selftest;
+mod serve;
 mod sources;
 mod tools;
 mod trivy;
@@ -34,6 +35,7 @@ const NAME: &str = "outpost-agent";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Usage:
   outpost-agent hello [--stdio]
+  outpost-agent serve --stdio
   outpost-agent check --module <name> [--module <name>]...
   outpost-agent check --module backups --restore-stdin
   outpost-agent check --module <name> --adapter <name> --tool <path> [options]
@@ -95,8 +97,15 @@ fn only_module(modules: &[String], name: &str) -> bool {
 /// Reads all of standard input, or nothing: a bound that is exceeded refuses
 /// the whole input.
 fn read_lines(max_lines: usize) -> Result<Vec<String>, &'static str> {
+    read_lines_from(std::io::stdin().lock(), max_lines)
+}
+
+fn read_lines_from(
+    input: impl std::io::BufRead,
+    max_lines: usize,
+) -> Result<Vec<String>, &'static str> {
     let invalid = "invalid local input";
-    let mut reader = redline_core::FrameReader::new(std::io::stdin().lock());
+    let mut reader = redline_core::FrameReader::new(input);
     let mut lines = Vec::new();
     while let Some(line) = reader.next_frame().map_err(|_| invalid)? {
         if line.len() > MAX_INPUT_LINE_BYTES {
@@ -584,6 +593,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["hello"] => hello(false),
         ["hello", "--stdio"] => hello(true),
+        ["serve", "--stdio"] => serve::run(),
         ["check", rest @ ..] => run_check(rest),
         ["self-test", rest @ ..] => run_self_test(rest),
         ["heartbeat", "--stdin"] => local("heartbeat", health::heartbeat),

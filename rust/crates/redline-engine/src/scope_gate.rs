@@ -226,7 +226,7 @@ pub struct TargetGate {
     policy: ScopePolicy,
     /// `excluded_paths` in the canonical form requests are compared in (B6).
     excluded: Vec<String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lab-loopback"))]
     test_allow_loopback: bool,
 }
 
@@ -259,12 +259,12 @@ impl TargetGate {
             manifest,
             policy,
             excluded,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "lab-loopback"))]
             test_allow_loopback: false,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lab-loopback"))]
     pub(crate) fn allow_loopback_for_tests(&mut self) {
         self.test_allow_loopback = true;
     }
@@ -315,7 +315,7 @@ impl TargetGate {
 
     /// Checks an address right before the connection is made.
     pub fn check_ip(&self, address: IpAddr) -> Result<(), GateError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "lab-loopback"))]
         if self.test_allow_loopback && address.is_loopback() {
             return Ok(());
         }

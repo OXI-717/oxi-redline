@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 redline-core = { path = "crates/redline-core", version = "0.1.0" }
+redline-engine = { path = "crates/redline-engine", version = "0.1.0" }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-perl"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -120,6 +120,8 @@ fn config(manifest: TargetManifest, run_id: &str, control: Option<PathBuf>) -> P
         run_id: run_id.to_owned(),
         control_socket: control,
         ca_file: None,
+        health_listen: None,
+        unix_socket: None,
     }
 }
 

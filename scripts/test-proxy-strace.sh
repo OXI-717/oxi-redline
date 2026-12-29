@@ -4,11 +4,12 @@
 # of the kernel and not of an adapter that honours HTTP_PROXY:
 #   1. the only interface inside is loopback, and direct connections and DNS
 #      lookups fail;
-#   2. the only way out is a Unix socket to the proxy, bridged to a loopback
-#      port inside; strace shows that a proxied adapter connects nowhere else;
+#   2. the only way out is the socket of `proxy --unix-socket`, the one host
+#      file mounted for it, bridged to a loopback port inside; strace shows
+#      that a proxied adapter connects nowhere else;
 #   3. the proxy refuses a target outside the manifest;
 #   4. a canary file and a listening canary socket of the host are unreachable;
-#   5. the kill-switch stops the proxy.
+#   5. the kill-switch stops the proxy, which removes its socket.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +52,9 @@ cleanup() {
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
-mkdir "$WORK/tools" "$WORK/out" "$WORK/link"
+mkdir "$WORK/tools" "$WORK/out"
+# The proxy takes a socket only in a directory that nobody else may write.
+mkdir -m 700 "$WORK/link"
 
 # The run window is around now: an expired manifest does not start a proxy.
 python3 - "$WORK/manifest.json" <<'PY'
@@ -101,6 +104,7 @@ PY
   --profile dast-passthrough \
   --listen 127.0.0.1:0 \
   --control-socket "$WORK/control.sock" \
+  --unix-socket "$WORK/link/proxy.sock" \
   --run-id run_00000000 >"$WORK/proxy.out" 2>"$WORK/proxy.err" &
 PROXY_PID=$!
 PIDS+=("$PROXY_PID")
@@ -125,8 +129,8 @@ fi
 PROXY_PORT="${LISTEN##*:}"
 echo "ok proxy ready on $LISTEN"
 
-# A bridge between a Unix socket and a loopback TCP port, used on both sides of
-# the namespace boundary.
+# A bridge between a Unix socket and a loopback TCP port: inside the sandbox it
+# gives an HTTP_PROXY adapter a port, outside it serves the canary socket.
 cat >"$WORK/tools/bridge.py" <<'PY'
 import socket
 import sys
@@ -178,9 +182,10 @@ wait_for_line() {
   exit 1
 }
 
-python3 "$WORK/tools/bridge.py" "unix:$WORK/link/proxy.sock" "$LISTEN" >"$WORK/bridge.out" &
-PIDS+=("$!")
-wait_for_line "$WORK/bridge.out"
+if [[ ! -S "$WORK/link/proxy.sock" ]]; then
+  echo "the proxy did not create its unix socket" >&2
+  exit 1
+fi
 
 # Host canaries: a file and a socket that somebody really listens on.
 echo "canary-value" >"$WORK/canary-secret.txt"
@@ -214,6 +219,9 @@ with open("/proc/net/dev", encoding="utf-8") as handle:
     interfaces = [line.split(":")[0].strip() for line in handle.readlines()[2:]]
 if interfaces != ["lo"]:
     raise SystemExit(f"unexpected interfaces in the sandbox: {interfaces}")
+with open("/proc/net/route", encoding="utf-8") as handle:
+    if len(handle.readlines()) > 1:
+        raise SystemExit("the sandbox has a route")
 
 for target in [("198.51.100.7", 80), ("198.51.100.53", 53), ("127.0.0.1", host_proxy_port)]:
     try:
@@ -251,7 +259,7 @@ cat >"$WORK/tools/inside.sh" <<'SH'
 set -eu
 adapter_side=127.0.0.1:18080
 python3 /tools/escape.py "$1" "$2" "$3"
-python3 /tools/bridge.py "$adapter_side" unix:/link/proxy.sock >/tmp/bridge.out &
+python3 /tools/bridge.py "$adapter_side" unix:/run/redline/proxy.sock >/tmp/bridge.out &
 bridge=$!
 for _ in $(seq 1 200); do
   [ -s /tmp/bridge.out ] && break
@@ -277,7 +285,7 @@ done
 bwrap "${BWRAP_ARGS[@]}" \
   --ro-bind "$WORK/tools" /tools \
   --bind "$WORK/out" /work \
-  --bind "$WORK/link" /link \
+  --bind "$WORK/link/proxy.sock" /run/redline/proxy.sock \
   --setenv PATH /usr/bin:/bin \
   --setenv HOME /tmp \
   /bin/sh /tools/inside.sh "$WORK/canary-secret.txt" "$WORK/canary.sock" "$PROXY_PORT"
@@ -318,4 +326,8 @@ if [[ "$PROXY_STATUS" -ne 4 ]]; then
   exit 1
 fi
 unset 'PIDS[0]'
-echo "ok kill-switch stopped the proxy with exit code 4"
+if [[ -e "$WORK/link/proxy.sock" ]]; then
+  echo "the proxy left its unix socket behind" >&2
+  exit 1
+fi
+echo "ok kill-switch stopped the proxy with exit code 4 and removed its socket"

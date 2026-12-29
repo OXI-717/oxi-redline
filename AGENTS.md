@@ -58,6 +58,7 @@ CI is split, so a change runs only what it can break.
 | `ci-schemas.yml` | `schemas/` changes | Schemas and fixtures |
 | `ci-ts.yml` | Plugin code or schemas change | Types, tests, plugin build, marketplace listing |
 | `ci-rust.yml` | `rust/` or schemas change | Format, clippy, tests, licenses |
+| `ci-sandbox.yml` | `docker/` changes | Sandbox image builds and starts without network |
 | `ci-security.yml` | Every pull request | Hygiene, secrets in the whole history |
 | `release.yml` | A `v*.*.*` tag is pushed | Everything, then signed binaries |
 

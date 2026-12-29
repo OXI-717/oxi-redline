@@ -14,7 +14,10 @@ use reqwest::{
     Client, Proxy, Version,
     header::{AUTHORIZATION, HeaderValue},
 };
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName},
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -108,6 +111,14 @@ impl Tls {
         Self::new(RootCertStore::from_iter(
             webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
         ))
+    }
+    /// The public roots and, in the lab rig, the roots of its targets.
+    pub fn with_extra_roots(extra: &[CertificateDer<'static>]) -> Result<Self, &'static str> {
+        let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for root in extra {
+            roots.add(root.clone()).map_err(|_| "invalid trust root")?;
+        }
+        Ok(Self::new(roots))
     }
     pub fn new(roots: RootCertStore) -> Self {
         let mut http = ClientConfig::builder_with_provider(provider())

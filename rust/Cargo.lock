@@ -1273,6 +1273,7 @@ dependencies = [
  "nix",
  "rcgen",
  "redline-core",
+ "redline-engine",
  "reqwest",
  "rustls",
  "rustls-pki-types",

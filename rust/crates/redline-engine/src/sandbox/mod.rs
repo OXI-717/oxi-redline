@@ -8,6 +8,7 @@
 
 pub mod openapi;
 
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,6 +18,9 @@ use serde::Serialize;
 pub const CA_ENV_NAMES: &[&str] = &["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
 /// Inside the sandbox the ephemeral CA is mounted here.
 pub const CA_CONTAINER_PATH: &str = "/etc/oxi-redline/ca.pem";
+/// Inside the sandbox the socket of `proxy --unix-socket` is mounted here. It
+/// is the only way out: the network namespace has no route at all.
+pub const PROXY_SOCKET_PATH: &str = "/run/redline/proxy.sock";
 /// Clean environment variables an adapter may receive.
 /// Directories of `$HOME` that hold credentials; no run lives inside them.
 const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config", ".docker", ".kube"];
@@ -77,11 +81,21 @@ pub struct SandboxSpec {
     pub proxy_url: String,
     /// Ephemeral CA certificate of the `dast-mitm` profile.
     pub ca_file: Option<PathBuf>,
+    /// Socket of `proxy --unix-socket`, below the run directory and outside the
+    /// input and work copies.
+    pub proxy_socket: Option<PathBuf>,
     /// Extra variables; only names from the closed list are accepted.
     pub env: Vec<(String, String)>,
 }
 
 impl SandboxSpec {
+    /// Mounts the socket of the proxy at [`PROXY_SOCKET_PATH`].
+    #[must_use]
+    pub fn with_proxy_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.proxy_socket = Some(socket.into());
+        self
+    }
+
     pub fn validate(&self) -> Result<(), SandboxError> {
         if !self.program.is_absolute() {
             return Err(SandboxError::InvalidProgram(
@@ -122,6 +136,11 @@ impl SandboxSpec {
             .as_ref()
             .map(|ca| check_mount_source(ca, &root))
             .transpose()?;
+        let socket = self
+            .proxy_socket
+            .as_ref()
+            .map(|socket| check_socket_source(socket, &root))
+            .transpose()?;
         // The work copy is writable: nothing read-only may be reachable there.
         let overlap = input.starts_with(&work)
             || work.starts_with(&input)
@@ -132,7 +151,12 @@ impl SandboxSpec {
         let mut budget = MAX_MOUNT_ENTRIES;
         check_tree(&input, &mut budget)?;
         check_tree(&work, &mut budget)?;
-        Ok(Mounts { input, work, ca })
+        Ok(Mounts {
+            input,
+            work,
+            ca,
+            socket,
+        })
     }
 
     /// Environment of the adapter, without any host variable.
@@ -210,6 +234,11 @@ impl SandboxSpec {
             args.push(ca.display().to_string());
             args.push(CA_CONTAINER_PATH.to_owned());
         }
+        if let Some(socket) = &mounts.socket {
+            args.push("--bind".to_owned());
+            args.push(socket.display().to_string());
+            args.push(PROXY_SOCKET_PATH.to_owned());
+        }
         args.push("--chdir".to_owned());
         args.push("/work".to_owned());
         for (name, value) in self.environment() {
@@ -237,6 +266,7 @@ struct Mounts {
     input: PathBuf,
     work: PathBuf,
     ca: Option<PathBuf>,
+    socket: Option<PathBuf>,
 }
 
 fn forbidden(path: &Path) -> SandboxError {
@@ -286,6 +316,21 @@ fn check_mount_source(path: &Path, root: &Path) -> Result<PathBuf, SandboxError>
         .map_err(|_| forbidden(&source))?
         .file_type();
     if !kind.is_dir() && !kind.is_file() {
+        return Err(forbidden(&source));
+    }
+    Ok(source)
+}
+
+/// The one socket that may enter the sandbox: itself no symlink, a socket of
+/// this user, strictly inside the run directory.
+fn check_socket_source(path: &Path, root: &Path) -> Result<PathBuf, SandboxError> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| SandboxError::MissingPath(path.display().to_string()))?;
+    if !metadata.file_type().is_socket() || metadata.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(forbidden(path));
+    }
+    let source = canonical(path)?;
+    if !source.starts_with(root) {
         return Err(forbidden(&source));
     }
     Ok(source)
@@ -374,6 +419,7 @@ mod tests {
             work_dir: root.join("work"),
             proxy_url: "http://proxy.invalid:18080".to_owned(),
             ca_file: Some(root.join("ca.pem")),
+            proxy_socket: None,
             env: vec![("TZ".to_owned(), "UTC".to_owned())],
         }
     }
@@ -552,6 +598,87 @@ mod tests {
             std::fs::read_to_string(spec.input_dir.join("data.txt")).unwrap(),
             "input"
         );
+    }
+
+    fn proxy_socket(spec: &SandboxSpec) -> (PathBuf, std::os::unix::net::UnixListener) {
+        std::fs::create_dir_all(spec.run_root.join("proxy")).unwrap();
+        let path = spec.run_root.join("proxy/proxy.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+
+    #[test]
+    fn only_the_socket_of_the_proxy_is_mounted() {
+        let spec = spec();
+        let (path, _listener) = proxy_socket(&spec);
+        let args = spec.with_proxy_socket(&path).bwrap_args().unwrap();
+        let source = std::fs::canonicalize(&path).unwrap().display().to_string();
+        assert!(
+            args.windows(3)
+                .any(|three| three == ["--bind", source.as_str(), PROXY_SOCKET_PATH])
+        );
+        assert!(!args.iter().any(|arg| arg == "--share-net"));
+    }
+
+    #[test]
+    fn anything_but_a_socket_of_the_run_is_refused() {
+        let spec = spec();
+        let (path, _listener) = proxy_socket(&spec);
+        let outside = self::spec();
+        let (foreign, _other) = proxy_socket(&outside);
+        let link = spec.run_root.join("linked.sock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for socket in [
+            foreign,
+            link,
+            spec.run_root.join("ca.pem"),
+            spec.run_root.join("proxy"),
+        ] {
+            let tried = spec.clone().with_proxy_socket(&socket);
+            assert!(refused(&tried), "{}", socket.display());
+        }
+    }
+
+    /// The one way out of the real sandbox is the mounted socket.
+    #[test]
+    fn a_real_sandbox_reaches_the_proxy_socket_and_has_no_route() {
+        use std::io::{Read, Write};
+        if !bwrap_works() {
+            eprintln!("skipped: bwrap cannot create namespaces here");
+            return;
+        }
+        let mut spec = spec();
+        spec.ca_file = None;
+        let (path, listener) = proxy_socket(&spec);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut ping = [0; 4];
+            stream.read_exact(&mut ping).unwrap();
+            stream.write_all(b"pong").unwrap();
+            ping
+        });
+        spec.program = PathBuf::from("/usr/bin/python3");
+        let script = format!(
+            "import os, socket\n\
+             assert len(open('/proc/net/route').readlines()) <= 1\n\
+             assert os.listdir('/run') == ['redline']\n\
+             assert os.listdir('/run/redline') == ['proxy.sock']\n\
+             assert not os.path.exists('/home')\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.settimeout(5)\n\
+             s.connect('{PROXY_SOCKET_PATH}')\n\
+             s.sendall(b'ping')\n\
+             assert s.recv(4) == b'pong'\n"
+        );
+        spec.args = vec!["-c".to_owned(), script];
+        let status = spec
+            .with_proxy_socket(&path)
+            .command()
+            .unwrap()
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(&server.join().unwrap(), b"ping");
     }
 
     #[test]

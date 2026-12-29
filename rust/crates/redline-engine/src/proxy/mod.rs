@@ -11,7 +11,9 @@
 
 pub mod ca;
 pub mod control;
+mod health;
 pub mod mitm;
+pub mod unix;
 
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -82,12 +84,22 @@ pub struct ProxyConfig {
     pub run_id: String,
     pub control_socket: Option<PathBuf>,
     pub ca_file: Option<PathBuf>,
+    /// Loopback address of the `GET /health` listener.
+    pub health_listen: Option<SocketAddr>,
+    /// Unix socket that accepts proxy connections next to `listen`.
+    pub unix_socket: Option<PathBuf>,
 }
 
 impl ProxyConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.listen.ip().is_loopback() {
             return Err("listen must be loopback".to_owned());
+        }
+        if self
+            .health_listen
+            .is_some_and(|address| !address.ip().is_loopback())
+        {
+            return Err("health-listen must be loopback".to_owned());
         }
         if !Pattern::RunId.is_match(&self.run_id) {
             return Err("run_id is not a valid run identifier".to_owned());
@@ -135,7 +147,7 @@ impl HostResolver for SystemResolver {
 /// Options that are only changed by tests.
 pub struct ServerOptions {
     pub resolver: Arc<dyn HostResolver>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lab-loopback"))]
     pub allow_loopback: bool,
     #[cfg(test)]
     pub upstream_roots: Vec<CertificateDer<'static>>,
@@ -157,7 +169,7 @@ impl ServerOptions {
     pub fn production() -> Self {
         Self {
             resolver: Arc::new(SystemResolver),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "lab-loopback"))]
             allow_loopback: false,
             #[cfg(test)]
             upstream_roots: Vec::new(),
@@ -324,6 +336,10 @@ pub struct ReadyMessage {
     pub control_socket: Option<String>,
     pub ca_file: Option<String>,
     pub ca_cert_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_listen: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unix_socket: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -348,6 +364,7 @@ pub struct ProxyOutcome {
 /// A running proxy and its control handles.
 pub struct RunningProxy {
     pub listen: SocketAddr,
+    pub health_listen: Option<SocketAddr>,
     pub control_socket: Option<PathBuf>,
     pub ca_file: Option<PathBuf>,
     pub ca_cert_pem: Option<String>,
@@ -413,7 +430,7 @@ pub async fn start_proxy(
     let profile = manifest.network_profile;
     #[allow(unused_mut)]
     let mut gate = TargetGate::new(manifest.clone()).map_err(|error| error.to_string())?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lab-loopback"))]
     if options.allow_loopback {
         gate.allow_loopback_for_tests();
     }
@@ -540,6 +557,21 @@ pub async fn start_proxy(
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     let listen = listener.local_addr().map_err(|error| error.to_string())?;
+    // Every listener is bound before anything runs: a refusal leaves no task.
+    let health_listener = match config.health_listen {
+        Some(address) => Some(
+            TcpListener::bind(address)
+                .await
+                .map_err(|error| format!("cannot listen for health checks: {error}"))?,
+        ),
+        None => None,
+    };
+    let health_listen = health_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let unix_listener = config.unix_socket.as_deref().map(unix::bind).transpose()?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let control = ControlState::new(shutdown_tx);
@@ -612,6 +644,12 @@ pub async fn start_proxy(
         None
     };
 
+    let health_task = health_listener
+        .map(|listener| tokio::spawn(health::serve(listener, profile, shutdown_rx.clone())));
+    let bridge_limit = usize::try_from(manifest.max_concurrency).unwrap_or(usize::MAX);
+    let unix_task = unix_listener
+        .map(|socket| tokio::spawn(socket.forward(listen, bridge_limit, shutdown_rx.clone())));
+
     let accept_state = Arc::clone(&state);
     let accept_control = Arc::clone(&control);
     let accept_shutdown = shutdown_rx.clone();
@@ -623,6 +661,10 @@ pub async fn start_proxy(
             accept_shutdown,
         )
         .await;
+        // Both watch the same switch; waiting closes their sockets for good.
+        for task in [health_task, unix_task].into_iter().flatten() {
+            let _ = task.await;
+        }
         if let Some(task) = control_task {
             task.abort();
         }
@@ -654,10 +696,16 @@ pub async fn start_proxy(
             .as_ref()
             .map(|path| path.display().to_string()),
         ca_cert_pem,
+        health_listen,
+        unix_socket: config
+            .unix_socket
+            .as_ref()
+            .map(|path| path.display().to_string()),
     };
 
     Ok(RunningProxy {
         listen,
+        health_listen,
         control_socket: config.control_socket,
         ca_file: config.ca_file,
         ca_cert_pem: ready.ca_cert_pem.clone(),
