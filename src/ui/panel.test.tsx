@@ -108,6 +108,23 @@ describe("run list", () => {
     expect(document.querySelector("dl")).toBeNull();
   });
 
+  it("names the outcome next to the state, so a completed run never just looks clean", async () => {
+    const incomplete: RunView = { ...runOf(1), outcome: "incomplete" };
+    const aborted: RunView = { ...runOf(2, "suspended"), outcome: "aborted" };
+    const running: RunView = { ...runOf(3, "running"), outcome: null };
+    const view = await open({
+      runs_list: () => ({ runs: [incomplete, aborted, running] }),
+      run_get: () => detailOf(incomplete),
+    });
+    await view.findByText("target-1");
+    within(row(incomplete)).getByText("completed");
+    within(row(incomplete)).getByText("Incomplete");
+    within(row(aborted)).getByText("Aborted");
+    expect(within(row(running)).queryByText(/Clean|Findings|Incomplete|Aborted|No coverage/)).toBeNull();
+    show(incomplete);
+    await within(row(incomplete)).findByText("Outcome");
+  });
+
   it("never shows the answer for the previous selection", async () => {
     const answers = new Map<string, (detail: RunDetailView) => void>();
     const view = await open({
@@ -279,6 +296,29 @@ describe("coverage", () => {
     await view.findByText("Earlier gap");
     view.getByRole("list", { name: "Coverage history" });
     view.getByText(/latest result.*passed/i);
+  });
+
+  it("keeps the history switch in place while the other list loads", async () => {
+    const run = runOf(1);
+    const summary: CoverageDetail = {
+      counts: { pass: 0, fail: 0, no_data: 0, not_supported: 0 },
+      verdict: "no_coverage",
+      llm: { model_refusal: 0, provider_block: 0, evasion: 0, scope_violation: 0, failure: 0 },
+      guarantee_levels: {},
+    };
+    const view = await open({
+      runs_list: () => ({ runs: [run] }),
+      run_get: () => detailOf(run),
+      coverage_list: ({ latest }) => (latest ? { entries: [], summary } : new Promise(() => {})),
+    });
+    await view.findByText(run.target_id);
+    show(run);
+    tab("Coverage");
+    const box = (await view.findByRole("checkbox", { name: "Show coverage history" })) as HTMLInputElement;
+    fireEvent.click(box);
+    await view.findByText("Loading…");
+    expect(view.getByRole("checkbox", { name: "Show coverage history" })).toBe(box);
+    expect(box.checked).toBe(true);
   });
 
   it("shows all four statuses, model outcomes and the guarantee level", async () => {

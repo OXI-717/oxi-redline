@@ -12,9 +12,11 @@ import {
   type PluginCliResult,
 } from "@get-bb/plugin-sdk";
 import { toProviderViews } from "../api";
+import type { RunState } from "../contracts/index";
 import type { Discovery } from "../providers/index";
 import type { RedlineStore } from "../storage/index";
 import { OrchestratorError, readProgress, type Orchestrator, type Started } from "./orchestrator";
+import { runOutcome, type RunOutcome } from "./outcome";
 import { MAX_PLAN_BYTES, PlanError, parsePlan, type RunPlan } from "./plan";
 import { REPORT_FORMATS, assess, collectReport, reportChunks, writeReport } from "./report";
 
@@ -56,6 +58,12 @@ export async function refusals<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** What a run found, from its ledger and the reason it stopped. */
+export function outcomeOf(store: RedlineStore, run: RunState): RunOutcome | null {
+  const reason = readProgress(store, run.run_id)?.stop_reason ?? null;
+  return runOutcome(run.state, reason, store.coverageSummary(run.run_id).verdict);
+}
+
 /** The state of one run, without its resume token. */
 export function runDetail(store: RedlineStore, orchestrator: Orchestrator, runId: string, events: number) {
   const run = store.getRun(runId);
@@ -63,7 +71,7 @@ export function runDetail(store: RedlineStore, orchestrator: Orchestrator, runId
   const { resume_token: _token, ...view } = run;
   const progress = readProgress(store, runId);
   return {
-    run: view,
+    run: { ...view, outcome: outcomeOf(store, run) },
     active: orchestrator.isActive(runId),
     spent_usd: store.spent(runId),
     stop_reason: progress?.stop_reason ?? null,
@@ -124,6 +132,7 @@ async function follow(
       ? JSON.stringify({ ok, ...receipt, assessment })
       : [
           `${id} is ${receipt.state}${receipt.stop_reason === null ? "" : ` (${receipt.stop_reason})`}`,
+          `Outcome: ${receipt.outcome ?? "not stopped yet"}`,
           assessment.statement,
         ].join("\n"),
   };

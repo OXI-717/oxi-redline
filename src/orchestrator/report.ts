@@ -13,6 +13,7 @@ import {
 } from "../contracts/index";
 import type { CoverageSummary, RedlineStore } from "../storage/index";
 import { readProgress } from "./orchestrator";
+import { runOutcome } from "./outcome";
 
 export const REPORT_FORMATS = ["sarif", "jsonl", "markdown"] as const;
 export type ReportFormat = (typeof REPORT_FORMATS)[number];
@@ -110,6 +111,7 @@ function source(store: RedlineStore, run: RunState, limits: ReportLimits) {
       updated_at,
       spent_usd: store.spent(runId),
       stop_reason: readProgress(store, runId)?.stop_reason ?? null,
+      outcome: runOutcome(state, readProgress(store, runId)?.stop_reason ?? null, assessment.verdict),
     },
     assessment,
     coverage,
@@ -279,6 +281,7 @@ function* toSarif(from: Source): Generator<string> {
       targetId: run.target_id,
       state: run.state,
       stopReason: run.stop_reason,
+      outcome: run.outcome,
       verdict: assessment.verdict,
       clean: assessment.clean,
       statement: assessment.statement,
@@ -380,6 +383,7 @@ function* toMarkdown(from: Source): Generator<string> {
     `- Run: ${code(run.run_id)}`,
     `- Target: ${code(run.target_id)}`,
     `- State: ${run.state}${run.stop_reason === null ? "" : ` (${run.stop_reason})`}`,
+    `- Outcome: ${run.outcome ?? "not stopped yet"}`,
     `- Code revision: ${code(run.code_revision)}`,
     `- Created: ${run.created_at}, updated: ${run.updated_at}`,
     `- Spent: ${run.spent_usd.toFixed(4)} of ${run.token_budget_usd} USD`,

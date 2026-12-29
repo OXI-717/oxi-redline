@@ -105,6 +105,21 @@ const LATEST = `ordinal = (
   WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
 )`;
 
+/** Every reference of the run `@run` to evidence that is not stored, with its source. */
+const MISSING_REFS = `WITH refs AS (
+    SELECT item.value AS evidence_id, owners.source AS source
+    FROM findings JOIN json_each(findings.document, '$.evidence_ids') AS item
+    LEFT JOIN finding_evidence_sources AS owners
+      ON owners.run_id = findings.run_id AND owners.evidence_id = item.value
+    WHERE findings.run_id = @run
+    UNION ALL
+    SELECT json_extract(document, '$.evidence_id'), source FROM coverage_ledger WHERE run_id = @run
+  ), missing AS (
+    SELECT source, evidence_id FROM refs
+    WHERE evidence_id IS NOT NULL AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
+  )`;
+const MAX_LISTED_MISSING = 5;
+
 interface RunRow extends Omit<RunState, "schema_version" | "final_balances"> {
   final_balances: string | null;
   spent_usd: number;
@@ -666,13 +681,36 @@ export class RedlineStore {
     return Number(changes) === 1;
   }
 
-  getPlan(runId: string): { plan_sha256: string; progress: unknown; events_dropped: number; frames: number } | null {
+  /**
+   * Takes the plan of a run for one executor and returns the new revision. An
+   * executor that holds an older one finds that out before its next step.
+   */
+  claimPlan(runId: string, planSha256: string): number {
+    return inTransaction(this.db, () => {
+      const { changes } = this.db
+        .prepare("UPDATE run_plans SET plan_revision = plan_revision + 1 WHERE run_id = ? AND plan_sha256 = ?")
+        .run(runId, planSha256);
+      if (Number(changes) !== 1) throw new StoreError("conflict", `Run ${runId} has another plan`);
+      return this.getPlan(runId)!.plan_revision;
+    });
+  }
+
+  getPlan(runId: string): {
+    plan_sha256: string;
+    plan_revision: number;
+    progress: unknown;
+    events_dropped: number;
+    frames: number;
+  } | null {
     const row = this.db
-      .prepare("SELECT plan_sha256, progress, events_dropped, frames FROM run_plans WHERE run_id = ?")
-      .get(runId) as { plan_sha256: string; progress: string; events_dropped: number; frames: number } | undefined;
+      .prepare("SELECT plan_sha256, plan_revision, progress, events_dropped, frames FROM run_plans WHERE run_id = ?")
+      .get(runId) as
+      | { plan_sha256: string; plan_revision: number; progress: string; events_dropped: number; frames: number }
+      | undefined;
     if (row === undefined) return null;
     return {
       plan_sha256: row.plan_sha256,
+      plan_revision: Number(row.plan_revision),
       progress: JSON.parse(row.progress) as unknown,
       events_dropped: Number(row.events_dropped),
       frames: Number(row.frames),
@@ -742,27 +780,20 @@ export class RedlineStore {
   // Legacy finding references may have no known source.
   missingEvidence(runId: string): { source: string | null; evidence_id: string }[] {
     return this.db.prepare(
-      `WITH refs AS (
-         SELECT item.value AS evidence_id, owners.source AS source
-         FROM findings JOIN json_each(findings.document, '$.evidence_ids') AS item
-         LEFT JOIN finding_evidence_sources AS owners
-           ON owners.run_id = findings.run_id AND owners.evidence_id = item.value
-         WHERE findings.run_id = @run
-         UNION ALL
-         SELECT json_extract(document, '$.evidence_id'), source FROM coverage_ledger WHERE run_id = @run
-       )
-       SELECT source, MIN(evidence_id) AS evidence_id FROM refs
-       WHERE evidence_id IS NOT NULL AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
-       GROUP BY source ORDER BY evidence_id`,
+      `${MISSING_REFS} SELECT source, MIN(evidence_id) AS evidence_id FROM missing GROUP BY source ORDER BY evidence_id`,
     ).all({ run: runId }) as { source: string | null; evidence_id: string }[];
   }
 
   private requireEvidence(runId: string): void {
-    const missing = this.missingEvidence(runId);
-    if (missing.length === 0) return;
-    const list = missing.slice(0, 5).map((row) => row.evidence_id).join(", ");
-    const sources = missing.flatMap(({ source }) => source === null ? [] : [source]);
-    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${list}`, sources);
+    const sources = this.missingEvidence(runId).flatMap(({ source }) => (source === null ? [] : [source]));
+    // Listed by id, not by source: several sources may name the same record.
+    const ids = this.db
+      .prepare(`${MISSING_REFS} SELECT DISTINCT evidence_id FROM missing ORDER BY evidence_id`)
+      .all({ run: runId }) as { evidence_id: string }[];
+    if (ids.length === 0) return;
+    const shown = ids.slice(0, MAX_LISTED_MISSING).map((row) => row.evidence_id).join(", ");
+    const more = ids.length > MAX_LISTED_MISSING ? ` and ${ids.length - MAX_LISTED_MISSING} more` : "";
+    throw new StoreError("missing_evidence", `Run ${runId} refers to evidence that is not stored: ${shown}${more}`, sources);
   }
 
   private toRun({ spent_usd: _spent, final_balances: balances, ...row }: RunRow): RunState {

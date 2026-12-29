@@ -20,7 +20,7 @@ import {
   type FindingView,
 } from "./api";
 import { CHANGED } from "./changed";
-import { runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
 import { Orchestrator, OrchestratorError } from "./orchestrator/orchestrator";
 import { parseTargetApprovals } from "./orchestrator/plan";
 import { verifyOfficialArtifact } from "./orchestrator/release";
@@ -166,12 +166,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         },
       };
     },
-    runs_list: (page) => ({ runs: store.listRuns(page).map(toRunView) }),
+    runs_list: (page) => ({ runs: store.listRuns(page).map((run) => toRunView(run, outcomeOf(store, run))) }),
     run_get: ({ run_id }) => {
       const detail = runDetail(store, orchestrator, run_id, 50);
       if (detail === null) throw new RpcRefusal({ code: "not_found", message: "The run does not exist" });
       // runDetail already left the token out; the view names its fields.
-      return { ...detail, run: toRunView(store.getRun(run_id)!) };
+      return { ...detail, run: toRunView(store.getRun(run_id)!, detail.run.outcome) };
     },
     run_stop: async ({ run_id }) => {
       try {
@@ -288,10 +288,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (options.run !== undefined) return runStatus(options.run, options.json);
             const { providers: found, ...rest } = await status();
             const views = toProviderViews(found);
-            const recent = store.listRuns({ limit: 10 }).map(({ run_id, target_id, state }) => ({
-              run_id,
-              target_id,
-              state,
+            const recent = store.listRuns({ limit: 10 }).map((run) => ({
+              run_id: run.run_id,
+              target_id: run.target_id,
+              state: run.state,
+              outcome: outcomeOf(store, run),
             }));
             if (options.json) {
               const { problems, truncated_count } = found;
@@ -303,7 +304,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             const lines = [
               `OXI Redline ${version}, contracts ${SCHEMA_VERSION}`,
               `Runs: ${RUN_PHASES.map((phase) => `${rest.runs[phase]} ${phase}`).join(", ")}`,
-              ...recent.map((run) => `  ${run.run_id} ${run.target_id}: ${run.state}`),
+              ...recent.map(
+                (run) =>
+                  `  ${run.run_id} ${run.target_id}: ${run.state}${run.outcome === null ? "" : `, ${run.outcome}`}`,
+              ),
               views.length === 0 ? "Providers: none installed" : "Providers:",
               ...views.map(
                 (view) =>
@@ -373,6 +377,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (asJson) return { exitCode: 0, stdout: JSON.stringify({ ok: true, ...detail, resume_token: token }) };
     const lines = [
       `${run.run_id} ${run.target_id}: ${run.state}${detail.stop_reason === null ? "" : ` (${detail.stop_reason})`}`,
+      `Outcome: ${run.outcome ?? "not stopped yet"}`,
       assessment.statement,
       `Coverage: ${coverage.pass} passed, ${coverage.fail} failed, ${coverage.no_data} no data, ${coverage.not_supported} not supported`,
       `Spent: ${detail.spent_usd.toFixed(4)} of ${run.token_budget_usd} USD`,
@@ -413,6 +418,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           run_id: run.run_id,
           target_id: run.target_id,
           state: run.state,
+          outcome: outcomeOf(store, run),
           coverage: store.coverageSummary(run.run_id),
           closed_findings: closed,
         },

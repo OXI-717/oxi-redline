@@ -3,7 +3,7 @@
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { RUN_PHASES } from "../contracts/index";
-import { readPlanFile, runDetail, type Services } from "./cli";
+import { outcomeOf, readPlanFile, runDetail, type Services } from "./cli";
 import { OrchestratorError } from "./orchestrator";
 import { PlanError } from "./plan";
 import { REPORT_FORMATS, assess, collectReport, reportChunks } from "./report";
@@ -38,6 +38,7 @@ export function registerRunTools(bb: BbPluginApi, services: Services): void {
           run_id: run.run_id,
           target_id: run.target_id,
           state: run.state,
+          outcome: outcomeOf(store, run),
           verdict: assess(store, run.run_id).verdict,
         }));
         return JSON.stringify({ runs: Object.fromEntries(RUN_PHASES.map((phase) => [phase, counts[phase]])), recent });

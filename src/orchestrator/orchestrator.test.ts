@@ -117,7 +117,7 @@ describe("full cycle", () => {
   it("stores records and correlated events and completes the run", async () => {
     install("probe", FULL("probe"));
     const { run_id, receipt } = await run(approvedPlan(["probe"]));
-    expect(receipt).toEqual({ run_id, state: "completed", stop_reason: null });
+    expect(receipt).toEqual({ run_id, state: "completed", stop_reason: null, outcome: "findings" });
     expect(findings(run_id)).toHaveLength(1);
     expect(store.getEvidence(run_id, "evd_00000001")).not.toBeNull();
     expect(store.getRun(run_id)!.final_balances).toMatchObject({ findings: 1, evidence: 1 });
@@ -251,6 +251,18 @@ ${commit(0, 1, 0)}`);
     }
   });
 
+  it("resumes a run whose missing evidence predates the record of its owner", async () => {
+    install("probe", `${sends("probe", { findings: [candidate("GET /a")] })}
+${commit(0, 1, 0)}`);
+    const plan = approvedPlan(["probe"]);
+    const { run_id, receipt } = await run(plan);
+    expect(receipt.stop_reason).toBe("missing_evidence");
+    // A run stored before `finding_evidence_sources` existed has no owner there.
+    db.prepare("DELETE FROM finding_evidence_sources WHERE run_id = ?").run(run_id);
+    expect(store.missingEvidence(run_id)).toMatchObject([{ source: null }]);
+    expect(await resume(run_id, plan)).toMatchObject({ state: "suspended", stop_reason: "missing_evidence" });
+  });
+
   it("refuses an evidence retry without a responsible step", async () => {
     install("probe", `${sends("probe", { findings: [candidate("GET /a")] })}
 ${commit(0, 1, 0)}`);
@@ -323,7 +335,7 @@ describe("kill switch and limits", () => {
     const [provider, child] = pids();
 
     const receipt = await orchestrator.stop(run_id);
-    expect(receipt).toEqual({ run_id, state: "suspended", stop_reason: "stop_requested" });
+    expect(receipt).toEqual({ run_id, state: "suspended", stop_reason: "stop_requested", outcome: "aborted" });
     expect(await done).toEqual(receipt);
     await until(() => !isAlive(provider!) && !isAlive(child!));
     expect(reasons(run_id)[0]).toMatch(/incomplete_coverage: the run was stopped/);

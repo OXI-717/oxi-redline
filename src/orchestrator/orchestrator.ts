@@ -1,12 +1,14 @@
 // Runs a plan step by step on top of the store. The store holds what happened;
 // the orchestrator decides what runs, when it stops and what was not covered.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { z } from "zod";
 import {
   SCHEMA_VERSION,
   sanitizeField,
   sha256Hex,
   type CoverageStatus,
+  type ProviderDescriptor,
   type RunPhase,
 } from "../contracts/index";
 import {
@@ -16,17 +18,22 @@ import {
   ProviderTimeout,
   SPEND_METRIC,
   type DataFrame,
+  type DiscoveredProvider,
   type ProviderHost,
 } from "../providers/index";
 import { StoreError, type RedlineStore } from "../storage/index";
 import { LoopMonitor } from "./loop";
+import { runOutcome, type RunOutcome } from "./outcome";
 import {
   ORCHESTRATOR_SOURCE,
   planDigest,
   requireAuthorizedNow,
+  requireConsistentPolicy,
   targetApprovalKey,
   type RunPlan,
 } from "./plan";
+import { stepKey, stepOrder, stepRef } from "./policy-compiler";
+import { recordCompletions } from "./reexecution";
 
 export const MAX_ACTIVE_RUNS = 4;
 const NOTIFY_INTERVAL_MS = 250;
@@ -58,6 +65,7 @@ export const STOP_REASONS = [
   "missing_evidence",
   "approval_revoked",
   "plugin_unloaded",
+  "plan_mismatch",
 ] as const;
 export type StopReason = (typeof STOP_REASONS)[number];
 
@@ -73,20 +81,67 @@ const WHY: Record<StopReason, string> = {
   missing_evidence: "a record names evidence that was never stored",
   approval_revoked: "a human withdrew an approval",
   plugin_unloaded: "the plugin was unloaded",
+  plan_mismatch: "the plan of the run changed",
 };
 
 const progressSchema = z.object({
   steps: z.array(
     z.object({
       provider: z.string(),
-      state: z.enum(["pending", "finished", "given_up"]),
+      id: z.string().optional(),
+      state: z.enum(["pending", "finished", "given_up", "skipped"]),
       failures: z.number().int().nonnegative(),
+      /** The step sent a coverage entry, in this or an earlier attempt. */
+      reported: z.boolean().optional(),
+      /** Hashes of the references it left without data or support. */
+      gaps: z.array(z.string()).optional(),
     }),
   ),
+  facts: z.record(z.string(), z.enum(["established", "revoked"])).optional(),
   stop_reason: z.enum(STOP_REASONS).nullable(),
 });
 export type Progress = z.infer<typeof progressSchema>;
 export type Step = Progress["steps"][number];
+
+const FACT_REF = "module:fact:";
+const MAX_GAPS = 64;
+
+/** A withdrawn fact takes with it every fact that was derived from it. */
+function revoke(plan: RunPlan, progress: Progress, fact: string): void {
+  progress.facts ??= {};
+  if (progress.facts[fact] === "revoked") return;
+  progress.facts[fact] = "revoked";
+  for (const step of plan.steps) {
+    if (step.requires_facts?.includes(fact) !== true) continue;
+    for (const derived of step.produces_facts ?? []) revoke(plan, progress, derived);
+  }
+}
+
+/** Why a step must not start, or null when everything it relies on holds. */
+function unmetPrerequisite(plan: RunPlan, progress: Progress, index: number): string | null {
+  const spec = plan.steps[index]!;
+  for (const key of spec.depends_on ?? []) {
+    const needed = progress.steps[plan.steps.findIndex((entry) => stepKey(entry) === key)]!;
+    if (needed.state !== "finished") return `step ${key} is ${needed.state.replace("_", " ")}`;
+    if ((needed.gaps?.length ?? 0) > 0) return `step ${key} left references unchecked`;
+  }
+  for (const fact of spec.requires_facts ?? []) {
+    const state = progress.facts?.[fact];
+    if (state !== "established") return `fact ${fact} is ${state ?? "not established"}`;
+  }
+  return null;
+}
+
+/** Null when the file cannot be read: it then differs from any digest. */
+async function fileDigest(path: string): Promise<string | null> {
+  const hash = createHash("sha256");
+  try {
+    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  } catch {
+    return null;
+  }
+  return hash.digest("hex");
+}
 
 export function readProgress(store: RedlineStore, runId: string): Progress | null {
   const record = store.getPlan(runId);
@@ -118,6 +173,8 @@ export interface Receipt {
   run_id: string;
   state: RunPhase;
   stop_reason: StopReason | null;
+  /** What the run found. Null while it has not stopped. */
+  outcome: RunOutcome | null;
 }
 
 export interface Started {
@@ -135,6 +192,8 @@ export interface LiveStep {
 
 interface Active {
   plan: RunPlan;
+  /** The plan as this executor took it from the store. */
+  claim: { sha: string; revision: number };
   controller: AbortController;
   reason: StopReason | undefined;
   live: LiveStep | null;
@@ -150,6 +209,11 @@ export interface OrchestratorOptions {
   onChange?: () => void;
   onError?: (message: string) => void;
   now?: () => Date;
+  /**
+   * True for the one provider whose completion markers the core may record:
+   * the built-in re-executor, identified by its exact bytes.
+   */
+  trustsReexecution?: (descriptor: ProviderDescriptor) => boolean | Promise<boolean>;
 }
 
 function fingerprint(frame: DataFrame): string {
@@ -202,7 +266,12 @@ export class Orchestrator {
       },
       planDigest(plan),
       {
-        steps: plan.steps.map((step) => ({ provider: step.provider, state: "pending", failures: 0 })),
+        steps: plan.steps.map(({ provider, id }) => ({
+          provider,
+          ...(id === undefined ? {} : { id }),
+          state: "pending",
+          failures: 0,
+        })),
         stop_reason: null,
       } satisfies Progress,
       {
@@ -230,6 +299,8 @@ export class Orchestrator {
       }
       throw error;
     }
+    // An executor that still holds the previous revision may not go on.
+    store.claimPlan(runId, planDigest(plan));
     store.saveProgress(runId, { ...readProgress(store, runId)!, stop_reason: null });
     this.event(runId, "run_resumed", null);
     return this.launch(runId, plan, token);
@@ -293,7 +364,10 @@ export class Orchestrator {
       const canRetry = (source: string | null) => progress.steps.some(
         (step) => step.provider === source && step.state === "pending" && step.failures < plan.limits.max_attempts,
       );
-      if (missing.length === 0 || missing.some(({ source }) => !canRetry(source))) {
+      // A run stored before the owners of references were recorded names none:
+      // any step with attempts left may still send the record.
+      const anyStepLeft = progress.steps.some((step) => canRetry(step.provider));
+      if (missing.length === 0 || missing.some(({ source }) => (source === null ? !anyStepLeft : !canRetry(source)))) {
         throw new OrchestratorError("missing_evidence", "Missing evidence has no responsible step with attempts left");
       }
     }
@@ -307,6 +381,7 @@ export class Orchestrator {
 
   /** Everything that must hold before a provider may see the target. */
   private async gate(plan: RunPlan): Promise<void> {
+    requireConsistentPolicy(plan);
     requireAuthorizedNow(plan, this.now());
     const key = targetApprovalKey(plan.target_manifest);
     if (!(await this.options.targetApprovals()).has(key)) {
@@ -330,8 +405,10 @@ export class Orchestrator {
   }
 
   private launch(runId: string, plan: RunPlan, token: string | null): Started {
+    const record = this.options.store.getPlan(runId)!;
     const active: Active = {
       plan,
+      claim: { sha: record.plan_sha256, revision: record.plan_revision },
       controller: new AbortController(),
       reason: undefined,
       live: null,
@@ -369,7 +446,9 @@ export class Orchestrator {
   private receipt(runId: string): Receipt {
     const run = this.options.store.getRun(runId);
     if (run === null) throw new OrchestratorError("not_found", "The run does not exist");
-    return { run_id: runId, state: run.state, stop_reason: readProgress(this.options.store, runId)?.stop_reason ?? null };
+    const reason = readProgress(this.options.store, runId)?.stop_reason ?? null;
+    const outcome = runOutcome(run.state, reason, this.options.store.coverageSummary(runId).verdict);
+    return { run_id: runId, state: run.state, stop_reason: reason, outcome };
   }
 
   private async drive(active: Active, runId: string, plan: RunPlan, token: string | null): Promise<Receipt> {
@@ -381,7 +460,10 @@ export class Orchestrator {
     const save = () => store.saveProgress(runId, progress);
 
     let reason: StopReason | null = null;
-    for (const step of progress.steps) {
+    // Dependencies first. The gate has refused a graph with a cycle.
+    for (const index of stepOrder(plan.steps)!) {
+      const step = progress.steps[index]!;
+      const spec = plan.steps[index]!;
       if (step.state !== "pending") continue;
       if (active.controller.signal.aborted) break;
       if (usedUp(store.spent(runId), plan.token_budget_usd)) reason = "budget_exhausted";
@@ -390,12 +472,27 @@ export class Orchestrator {
       if (reason !== null) break;
       if (step.failures >= plan.limits.max_attempts) {
         step.state = "given_up";
-        this.cover(runId, step.provider, "no_data", `gave up after ${step.failures} failed attempts`);
+        this.cover(runId, stepRef(spec), "no_data", `gave up after ${step.failures} failed attempts`);
         this.event(runId, "step_given_up", null, step.provider);
         save();
         continue;
       }
-      reason = await this.runStep(active, runId, plan, step, { monitor, deadline, token, save });
+      const unmet = unmetPrerequisite(plan, progress, index);
+      if (unmet !== null) {
+        step.state = "skipped";
+        this.cover(runId, stepRef(spec), "no_data", `prerequisite_unmet: ${unmet}`);
+        this.event(runId, "step_skipped", `prerequisite_unmet: ${unmet}`, step.provider);
+        save();
+        continue;
+      }
+      const check = await this.authorizeStep(runId, active, spec.provider);
+      if (active.controller.signal.aborted) break;
+      if ("reason" in check) {
+        reason = check.reason;
+        this.event(runId, "step_refused", check.detail, step.provider);
+        break;
+      }
+      reason = await this.runStep(active, runId, index, progress, check.provider, { monitor, deadline, token, save });
       active.live = null;
       save();
       if (reason !== null) break;
@@ -415,18 +512,21 @@ export class Orchestrator {
       } catch (error) {
         if (!(error instanceof StoreError) || error.code !== "missing_evidence") throw error;
         reason = "missing_evidence";
-        for (const step of progress.steps) {
+        for (const [index, step] of progress.steps.entries()) {
           if (step.state !== "finished" || !error.sources.includes(step.provider)) continue;
           step.failures += 1;
           step.state = step.failures >= plan.limits.max_attempts ? "given_up" : "pending";
-          if (step.state === "given_up") this.cover(runId, step.provider, "no_data", WHY.missing_evidence);
+          if (step.state === "given_up") {
+            this.cover(runId, stepRef(plan.steps[index]!), "no_data", WHY.missing_evidence);
+          }
         }
         this.event(runId, "step_failed", error.message);
       }
     }
     if (reason !== null) {
-      for (const step of pending()) {
-        this.cover(runId, step.provider, "no_data", `incomplete_coverage: ${WHY[reason]}`);
+      for (const [index, step] of progress.steps.entries()) {
+        if (step.state !== "pending") continue;
+        this.cover(runId, stepRef(plan.steps[index]!), "no_data", `incomplete_coverage: ${WHY[reason]}`);
       }
       progress.stop_reason = reason;
       save();
@@ -442,18 +542,78 @@ export class Orchestrator {
     return this.receipt(runId);
   }
 
+  /**
+   * Everything the start checked, again before each step: approvals, the time
+   * window, the provider binary and the stored plan can all change mid-run.
+   */
+  private async authorizeStep(
+    runId: string,
+    { plan, claim }: Active,
+    providerId: string,
+  ): Promise<{ provider: DiscoveredProvider } | { reason: StopReason; detail: string }> {
+    const { store, providers } = this.options;
+    const targets = await this.options.targetApprovals();
+    const found = (await providers.discover()).providers.find((entry) => entry.descriptor.id === providerId);
+    const intact =
+      found !== undefined && (await fileDigest(found.descriptor.exec.path)) === found.descriptor.exec.sha256;
+    // Read after the waits above, so that nothing changes between this and the start.
+    const record = store.getPlan(runId);
+    const refuse = (reason: StopReason, detail = WHY[reason]) => ({ reason, detail });
+    if (
+      record === null ||
+      record.plan_sha256 !== claim.sha ||
+      record.plan_revision !== claim.revision ||
+      planDigest(plan) !== claim.sha
+    ) {
+      return refuse("plan_mismatch");
+    }
+    if (!targets.has(targetApprovalKey(plan.target_manifest))) {
+      return refuse("approval_revoked", "the approval of the target is gone");
+    }
+    try {
+      requireAuthorizedNow(plan, this.now());
+    } catch {
+      return refuse("deadline", "the authorization of the manifest no longer holds");
+    }
+    if (found === undefined) return refuse("provider_unavailable", "the provider is no longer installed");
+    if (!found.approved) return refuse("approval_revoked", "the approval of the provider is gone");
+    if (!intact) return refuse("provider_unavailable", "the provider binary differs from its descriptor");
+    return { provider: found };
+  }
+
   /** Runs one provider. Returns why the run must stop, or null to go on. */
   private async runStep(
     active: Active,
     runId: string,
-    plan: RunPlan,
-    step: Step,
+    index: number,
+    progress: Progress,
+    provider: DiscoveredProvider,
     context: { monitor: LoopMonitor; deadline: number; token: string | null; save: () => void },
   ): Promise<StopReason | null> {
     const { store, providers } = this.options;
     const { monitor, deadline, token, save } = context;
-    const id = step.provider;
-    const parameters = plan.steps.find((entry) => entry.provider === id)!.parameters;
+    const { plan } = active;
+    const step = progress.steps[index]!;
+    const spec = plan.steps[index]!;
+    const id = spec.provider;
+    const { parameters } = spec;
+    const trusted = (await this.options.trustsReexecution?.(provider.descriptor)) ?? false;
+    const findings = new Set<string>();
+    /** Facts and gaps of the step, kept as they arrive: a crash must not lose them. */
+    const note = (ref: string, status: CoverageStatus) => {
+      const open = status === "no_data" || status === "not_supported";
+      if (ref.startsWith(FACT_REF)) {
+        if (status !== "pass") revoke(plan, progress, ref.slice(FACT_REF.length));
+      } else {
+        const key = sha256Hex(ref).slice(0, 16);
+        const gaps = new Set(step.gaps);
+        if (open) gaps.add(key);
+        else gaps.delete(key);
+        step.gaps = [...gaps].slice(0, MAX_GAPS);
+      }
+      step.reported = true;
+      save();
+    };
     let span: string | null = null;
     // Counted before the start, so that a crash of the host counts as well.
     step.failures += 1;
@@ -463,12 +623,12 @@ export class Orchestrator {
       throw new Error(WHY[reason]);
     };
     const observe = (print: string) => {
-      if (monitor.observe(`${id} ${print}`)) stop("loop_detected");
+      if (monitor.observe(`${stepKey(spec)} ${print}`)) stop("loop_detected");
     };
     // Costs have their own counter: the record limit must never lose one.
     let costs = 0;
     const failed = (message: string) => {
-      this.cover(runId, id, "no_data", `the provider failed: ${message}`);
+      this.cover(runId, stepRef(spec), "no_data", `the provider failed: ${message}`);
       this.event(runId, "step_failed", message, id, span);
       return "provider_failed" as const;
     };
@@ -493,6 +653,8 @@ export class Orchestrator {
             this.notify(true);
           },
           onApplied: (frame) => {
+            if (frame.type === "on_finding") findings.add(frame.finding.finding_id);
+            if (frame.type === "on_coverage") note(frame.coverage.coverage_ref, frame.coverage.status);
             observe(fingerprint(frame));
             this.notify();
           },
@@ -521,12 +683,21 @@ export class Orchestrator {
       if (result.outcome !== "completed") return failed(`it ended with outcome ${result.outcome}`);
       step.failures -= 1;
       step.state = "finished";
-      if (store.coverageEntriesOf(runId, id) === 0) {
-        this.cover(runId, id, "no_data", "the provider reported no coverage");
+      const ref = stepRef(spec);
+      if (step.reported !== true) {
+        step.gaps = [sha256Hex(ref).slice(0, 16)];
+        this.cover(runId, ref, "no_data", "the provider reported no coverage");
       } else {
         // Supersedes the gap that an earlier attempt recorded.
-        const earlier = store.coverageStatus(runId, ORCHESTRATOR_SOURCE, `module:${id}`);
-        if (earlier !== null && earlier !== "pass") this.cover(runId, id, "pass", "the step finished later");
+        const earlier = store.coverageStatus(runId, ORCHESTRATOR_SOURCE, ref);
+        if (earlier !== null && earlier !== "pass") this.cover(runId, ref, "pass", "the step finished later");
+      }
+      // A fact holds only after a step that checked everything it set out to.
+      if ((step.gaps?.length ?? 0) === 0) {
+        for (const fact of spec.produces_facts ?? []) {
+          progress.facts ??= {};
+          progress.facts[fact] ??= "established";
+        }
       }
       this.event(runId, "step_finished", null, id, span);
       return null;
@@ -542,7 +713,8 @@ export class Orchestrator {
       if (error instanceof ProviderPlatformError) {
         step.failures -= 1;
         step.state = "finished";
-        this.cover(runId, id, "not_supported", error.message);
+        step.gaps = [sha256Hex(stepRef(spec)).slice(0, 16)];
+        this.cover(runId, stepRef(spec), "not_supported", error.message);
         this.event(runId, "step_not_supported", error.message, id, span);
         return null;
       }
@@ -557,11 +729,14 @@ export class Orchestrator {
         return "deadline";
       }
       return failed(sanitizeField(error instanceof Error ? error.message : "unknown error", 512));
+    } finally {
+      // Only records that are already stored; a reloaded plugin leaves them alone.
+      if (trusted && store.getRun(runId)?.state === "running") recordCompletions(store, runId, findings);
     }
   }
 
   /** Writes what the host knows about a step into the coverage ledger. */
-  private cover(runId: string, provider: string, status: CoverageStatus, reason: string): void {
+  private cover(runId: string, ref: string, status: CoverageStatus, reason: string): void {
     const { store } = this.options;
     const seq = store.cursor(runId, ORCHESTRATOR_SOURCE) + 1;
     store.applyProviderRecord(runId, ORCHESTRATOR_SOURCE, seq, {
@@ -570,7 +745,7 @@ export class Orchestrator {
         schema_version: SCHEMA_VERSION,
         run_id: runId,
         source: ORCHESTRATOR_SOURCE,
-        coverage_ref: `module:${provider}`,
+        coverage_ref: ref,
         status,
         llm_status: null,
         guarantee_level: "none",

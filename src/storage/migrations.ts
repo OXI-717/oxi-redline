@@ -103,4 +103,6 @@ export const MIGRATIONS: string[] = [
     source TEXT NOT NULL,
     PRIMARY KEY (run_id, evidence_id, source)
   ) STRICT, WITHOUT ROWID`,
+  // Grows whenever the executor of a run changes: an older one must not go on.
+  `ALTER TABLE run_plans ADD COLUMN plan_revision INTEGER NOT NULL DEFAULT 1 CHECK (plan_revision >= 1)`,
 ];

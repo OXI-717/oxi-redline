@@ -71,45 +71,49 @@ export function Coverage({ runId }: { runId: string }) {
       [runId, offset, history],
     ),
   );
+  // The switch stays outside the loaded content: switching it starts a new load,
+  // and it must not vanish or move while that load runs.
   return (
-    <Loaded state={state}>
-      {({ entries, summary }) => (
-        <>
-          <Summary summary={summary} />
-          <label className="mb-3 flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={history}
-              onChange={(event) => {
-                setHistory(event.target.checked);
-                setOffset(0);
-              }}
-            />
-            Show coverage history
-          </label>
-          <ul aria-label={history ? "Coverage history" : "Latest results"} className="space-y-2">
-            {entries.slice(0, PAGE).map((entry, index) => (
-              <li key={offset + index}>
-                <Card>
-                  <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm">
-                    <Badge variant={STATUS[entry.status].variant}>{STATUS[entry.status].label}</Badge>
-                    <span className="min-w-0 break-all font-mono text-xs">{entry.coverage_ref}</span>
-                    <span className="text-muted-foreground">
-                      {entry.source}, {entry.guarantee_level}
-                      {entry.llm_status === null ? "" : `, model ${entry.llm_status}`}
-                    </span>
-                    <Time at={entry.ts} />
-                    {entry.reason === null ? null : (
-                      <span className="w-full break-words text-muted-foreground">{entry.reason}</span>
-                    )}
-                  </CardContent>
-                </Card>
-              </li>
-            ))}
-          </ul>
-          <Pager offset={offset} hasNext={entries.length > PAGE} onChange={setOffset} />
-        </>
-      )}
-    </Loaded>
+    <>
+      <label className="mb-3 flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={history}
+          onChange={(event) => {
+            setHistory(event.target.checked);
+            setOffset(0);
+          }}
+        />
+        Show coverage history
+      </label>
+      <Loaded state={state}>
+        {({ entries, summary }) => (
+          <>
+            <Summary summary={summary} />
+            <ul aria-label={history ? "Coverage history" : "Latest results"} className="space-y-2">
+              {entries.slice(0, PAGE).map((entry, index) => (
+                <li key={offset + index}>
+                  <Card>
+                    <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm">
+                      <Badge variant={STATUS[entry.status].variant}>{STATUS[entry.status].label}</Badge>
+                      <span className="min-w-0 break-all font-mono text-xs">{entry.coverage_ref}</span>
+                      <span className="text-muted-foreground">
+                        {entry.source}, {entry.guarantee_level}
+                        {entry.llm_status === null ? "" : `, model ${entry.llm_status}`}
+                      </span>
+                      <Time at={entry.ts} />
+                      {entry.reason === null ? null : (
+                        <span className="w-full break-words text-muted-foreground">{entry.reason}</span>
+                      )}
+                    </CardContent>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+            <Pager offset={offset} hasNext={entries.length > PAGE} onChange={setOffset} />
+          </>
+        )}
+      </Loaded>
+    </>
   );
 }
