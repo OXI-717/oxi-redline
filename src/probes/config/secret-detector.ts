@@ -30,7 +30,7 @@ const TOKEN_RULES = [
 
 const FORMATS: readonly (readonly [SecretKind, RegExp])[] = [
   // A bare PEM header is how parsers name the format; only a header with key material counts.
-  ["private-key", /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[^-]{0,256}?[A-Za-z0-9+/]{32,}/g],
+  ["private-key", /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----[^-]{0,256}?[A-Za-z0-9+/]{32,}/g],
   ...TOKEN_RULES.map((id) => ["token", new RegExp(ruleSource(id), "g")] as const),
   // `sk-`/`pk_` also start CSS class names: require one long mixed run.
   ["token", /\b(?:sk|rk|pk)[-_](?:[A-Za-z0-9]{1,16}[-_]){0,4}(?=[A-Za-z]{0,64}[0-9])[A-Za-z0-9]{16,}[A-Za-z0-9_-]{0,200}/g],

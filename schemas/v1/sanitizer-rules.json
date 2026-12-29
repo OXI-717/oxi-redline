@@ -11,7 +11,7 @@
   "rules": [
     {
       "id": "private-key",
-      "pattern": "-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[^-]*(?:-[^-]+)*(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----)?",
+      "pattern": "-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----[^-]*(?:-[^-]+)*(?:-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----)?",
       "ignore_case": false,
       "replacement": "[REDACTED:private-key]"
     },

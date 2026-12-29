@@ -247,6 +247,26 @@
       "expected": "[REDACTED:private-key]"
     },
     {
+      "name": "pgp-private-key-block",
+      "input": [
+        "a\n-----BEGIN PGP ",
+        "PRIVATE KEY BLOCK-----\n\nlQOY",
+        "MARKER",
+        "\n=Ab1d\n-----END PGP ",
+        "PRIVATE KEY BLOCK-----\nb"
+      ],
+      "expected": "a\n[REDACTED:private-key]\nb"
+    },
+    {
+      "name": "pgp-private-key-block-truncated",
+      "input": [
+        "-----BEGIN PGP ",
+        "PRIVATE KEY BLOCK-----\nVersion: example\n\nlQOY",
+        "MARKER"
+      ],
+      "expected": "[REDACTED:private-key]"
+    },
+    {
       "name": "non-ascii",
       "input": [
         "пароль password=",
