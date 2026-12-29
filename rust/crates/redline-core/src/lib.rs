@@ -12,6 +12,7 @@ pub mod net;
 pub mod readiness;
 pub mod sanitize;
 pub mod secret;
+pub mod session;
 pub mod time;
 
 pub use contracts::{Contract, ContractError, SCHEMA_VERSION};

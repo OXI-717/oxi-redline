@@ -100,6 +100,11 @@ fn compare(fields: &[&str], now: u64) -> Result<(Status, &'static str)> {
 }
 
 pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
+    let report = evaluate(lines, now)?;
+    Ok((report.to_json()?, report.is_pass()))
+}
+
+pub fn evaluate(lines: &[String], now: u64) -> Result<ModuleReport> {
     let mut seen = BTreeSet::new();
     let mut results = Vec::new();
     for line in lines {
@@ -115,8 +120,7 @@ pub fn check(lines: &[String], now: u64) -> Result<(String, bool)> {
         let (status, reason) = compare(rest, now)?;
         results.push(RuleResult::new(source, status, reason));
     }
-    let report = ModuleReport::from_results("backups", now, results);
-    Ok((report.to_json()?, report.is_pass()))
+    Ok(ModuleReport::from_results("backups", now, results))
 }
 
 /// `pgbackrest verify` is read-only: it checks repositories and backups.
