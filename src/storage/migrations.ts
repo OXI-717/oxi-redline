@@ -129,4 +129,8 @@ export const MIGRATIONS: string[] = [
   `INSERT OR IGNORE INTO step_gaps
     SELECT plans.run_id, COALESCE(step.value ->> 'id', step.value ->> 'provider'), gap.value
     FROM run_plans AS plans, json_each(plans.progress, '$.steps') AS step, json_each(step.value, '$.gaps') AS gap`,
+  // An old gap can have a new qualified reference. Keep the original in history.
+  `CREATE TABLE superseded_coverage (
+    ordinal INTEGER PRIMARY KEY REFERENCES coverage_ledger(ordinal)
+  ) STRICT`,
 ];

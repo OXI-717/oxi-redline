@@ -106,11 +106,15 @@ export class ProviderHost {
             forwarded.onMetric?.(frame);
           },
           onRecord: (frame) => {
+            let legacyRef: string | undefined;
             if (frame.type === "on_coverage" && coverageRef) {
+              if (request.resume_token !== null) legacyRef = frame.coverage.coverage_ref;
               frame = { ...frame, coverage: { ...frame.coverage, coverage_ref: coverageRef(frame.coverage.coverage_ref) } };
             }
             const record = toRecord(frame);
-            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, { frameLimit, stepId, claim });
+            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, {
+              frameLimit, stepId, claim, legacyRef,
+            });
             onApplied?.(frame, applied);
           },
         },

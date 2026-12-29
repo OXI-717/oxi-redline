@@ -1,8 +1,9 @@
 // Network scanners. Fail closed: no proxy, no target in scope or no pinned
 // binary means that nothing is started.
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import {
   DastAdapterError,
@@ -25,7 +26,7 @@ import {
   type ScannerPins,
 } from "../adapters/dast/index";
 import { parseJson, sha256Hex } from "../contracts/index";
-import { optionalString, readInput, requiredString } from "./input";
+import { optionalString, readInput, requiredString, resolveInput } from "./input";
 import { ACTIVE_SCANNERS, type BuiltinOptions } from "./options";
 import { Refusal, type Job } from "./runtime";
 import { requireActiveLevel, requireInScope, requireProxy, requireTraffic } from "./scope";
@@ -92,6 +93,29 @@ async function stagedCopy(path: string, name: string, sha256: string, directory:
   const copy = join(directory, file);
   await writeFile(copy, content, { mode: 0o600 });
   return copy;
+}
+
+/** Give the verified entry its original module URL for relative imports and
+ * package lookup. Node reads the entry only from the private staged copy.
+ * Helpers and packages keep their own normal resolution contexts. */
+async function captureLoader(original: string, staged: string, directory: string): Promise<string> {
+  const loader = join(directory, "capture-loader.mjs");
+  const source = `
+import { registerHooks } from "node:module";
+const original = ${JSON.stringify(pathToFileURL(original).href)};
+const staged = ${JSON.stringify(pathToFileURL(await realpath(staged)).href)};
+registerHooks({
+  resolve(specifier, context, next) {
+    const result = next(specifier, context);
+    return result.url === staged ? { ...result, url: original } : result;
+  },
+  load(url, context, next) {
+    return next(url === original ? staged : url, context);
+  },
+});
+`;
+  await writeFile(loader, source, { flag: "wx", mode: 0o600 });
+  return pathToFileURL(loader).href;
 }
 
 interface Scanner {
@@ -168,9 +192,10 @@ async function run(job: Job, options: BuiltinOptions, tool: DastTool, proxyUrl: 
   if (tool === "playwright") {
     const spec = await readSpec(job, playwrightSpec);
     for (const url of spec.targetUrls) requireInScope(manifest, url, methodsOf);
+    const original = await resolveInput(spec.captureScriptPath, "captureScriptPath", "file");
     const captureScriptPath = await stagedCopy(
-      spec.captureScriptPath, "captureScriptPath", spec.captureScriptSha256, staging,
-      "capture-script" + extname(spec.captureScriptPath),
+      original, "captureScriptPath", spec.captureScriptSha256, staging,
+      "capture-script" + extname(original),
     );
     const scanner = await prepare(job, options, tool, proxyUrl, staging);
     const outputPath = join(staging, "capture.ndjson");
@@ -182,6 +207,8 @@ async function run(job: Job, options: BuiltinOptions, tool: DastTool, proxyUrl: 
       outputPath,
       binaryPath: scanner.binary,
     });
+    const loader = await captureLoader(original, captureScriptPath, staging);
+    command.argv.splice(1, 0, "--import", loader);
     const answer = await scan(command);
     const rawOutput = await readFile(outputPath, "utf8").catch(() => {
       throw new Refusal("no_data", "the capture wrote no output");

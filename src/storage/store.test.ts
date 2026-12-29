@@ -428,3 +428,29 @@ it("migrates recorded gaps and preserves legacy ownership uncertainty", () => {
     legacy.close();
   }
 });
+
+it("retires a shared old reference only after all owning steps replace it", () => {
+  store.startRun(RUN);
+  const legacyRef = pass.coverage_ref;
+  const hash = sha256Hex(legacyRef).slice(0, 16);
+  apply(1, { kind: "coverage", coverage: { ...pass, status: "no_data", reason: "interrupted" } });
+  for (const step of ["first", "second"]) {
+    db.prepare("INSERT INTO step_gaps VALUES (?, ?, ?)").run(RUN, step, hash);
+  }
+  const replace = (stepId: string, seq: number) =>
+    store.applyProviderRecord(
+      RUN,
+      pass.source,
+      seq,
+      { kind: "coverage", coverage: { ...pass, coverage_ref: legacyRef + ` [step ${stepId}]` } },
+      { stepId, legacyRef },
+    );
+  replace("other", 2);
+  replace("first", 3);
+  expect(store.coverageStatus(RUN, pass.source, legacyRef)).toBe("no_data");
+  expect(store.stepGaps(RUN, "second")).toEqual([hash]);
+  replace("second", 4);
+  expect(store.coverageStatus(RUN, pass.source, legacyRef)).toBeNull();
+  expect(store.coverageSummary(RUN).counts).toMatchObject({ no_data: 0, pass: 3 });
+  expect(store.listCoverage(RUN)).toHaveLength(4);
+});

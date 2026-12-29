@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../contracts/index";
 import { scriptedProvider, toToml } from "../providers/testing";
 import { approvalKey, ProviderHost } from "../providers/index";
-import { RedlineStore } from "../storage/index";
+import { MIGRATIONS, RedlineStore } from "../storage/index";
 import { migrateTestDatabase, openTestDatabase } from "../storage/testing";
 import { Orchestrator, readProgress } from "./orchestrator";
 import { PlanError, parsePlan, planDigest, type RunPlan } from "./plan";
@@ -420,4 +420,63 @@ it("does not finalize a run claimed between commit and the last await", async ()
   expect(store.getRun(run_id)?.state).toBe("running");
   expect(readProgress(store, run_id)?.steps).toEqual([]);
   expect(store.listEvents(run_id, 10).map(event => event.type)).not.toContain("step_finished");
+});
+
+it("resumes a pre-upgrade named built-in step and supersedes its unqualified gap", async () => {
+  const provider = "redline-ts-security";
+  const ref = "route:/orders [http_verify 01234567]";
+  install(provider, sends(provider, { coverage: [{ ref, status: "pass" }] }) + commit(0, 0, 1));
+  install("late");
+  const plan = stepsPlan([
+    { provider, id: "check", produces_facts: ["checked"] },
+    { provider: "late", depends_on: ["check"], requires_facts: ["checked"] },
+  ]);
+  const id = "run_00000000legacy";
+  const legacy = openTestDatabase(join(directory, "legacy.db"));
+  try {
+    migrateTestDatabase(legacy, MIGRATIONS.slice(0, 17));
+    const previous = RedlineStore.open(legacy, () => {});
+    const hash = sha256Hex(ref).slice(0, 16);
+    previous.startPlannedRun(
+      { run_id: id, target_id: plan.target_manifest.target_id, code_revision: plan.code_revision, token_budget_usd: 1 },
+      planDigest(plan),
+      {
+        steps: [
+          { provider, id: "check", state: "pending", failures: 1, reported: true, gaps: [hash] },
+          { provider: "late", state: "pending", failures: 0 },
+        ],
+        stop_reason: "provider_failed",
+      },
+      { type: "run_started", source: "orchestrator", span_id: null, detail: null },
+    );
+    previous.applyProviderRecord(id, provider, 1, {
+      kind: "coverage",
+      coverage: {
+        schema_version: "1.0.0",
+        run_id: id,
+        source: provider,
+        coverage_ref: ref,
+        status: "no_data",
+        reason: "interrupted",
+        llm_status: null,
+        guarantee_level: "none",
+        evidence_id: null,
+        ts: new Date().toISOString(),
+      },
+    });
+    const token = previous.crashRun(id).resume_token!;
+    const upgraded = RedlineStore.open(legacy, migrateTestDatabase);
+    expect(upgraded.stepGaps(id, "check")).toEqual([hash]);
+    const executor = new Orchestrator({ store: upgraded, providers: host, targetApprovals: () => targets });
+    const result = await (await executor.resume(id, token, plan)).done;
+    expect(upgraded.stepGaps(id, "check")).toEqual([]);
+    expect(readProgress(upgraded, id)?.steps[1]?.state).toBe("finished");
+    expect(result.outcome).toBe("clean");
+    expect(upgraded.listCoverage(id, { latest: true }).map((c) => c.coverage_ref)).toContain(ref + " [step check]");
+    expect(upgraded.listCoverage(id, { latest: true }).map((c) => c.coverage_ref)).not.toContain(ref);
+    expect(upgraded.listCoverage(id).map((c) => c.coverage_ref)).toContain(ref);
+    await executor.dispose();
+  } finally {
+    legacy.close();
+  }
 });

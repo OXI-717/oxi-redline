@@ -499,3 +499,65 @@ it("keeps the first gap when identical parameters pass on a different step", asy
   ).toEqual(["no_data", "pass"]);
   expect(receipt.outcome).toBe("incomplete");
 });
+
+it.each(["mjs", "cjs"])(
+  "executes a staged %s capture with project packages and relative helpers",
+  async (ext) => {
+    const pkg = join(directory, "node_modules", "capture-fixture");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "index.js"), 'module.exports = "a";');
+    const scripts = join(directory, "scripts");
+    mkdirSync(scripts);
+    writeFileSync(join(scripts, "helper.cjs"), 'module.exports = "b";');
+    const captureScriptPath = join(scripts, "capture." + ext);
+    const imports =
+      ext === "mjs"
+        ? 'import a from "capture-fixture"; import b from "./helper.cjs"; import fs from "node:fs";'
+        : 'const a = require("capture-fixture"), b = require("./helper.cjs"), fs = require("node:fs");';
+    const script = `${imports}
+    const events = [a, b].map(role => ({type:"session", role, cookies:[], origins:[], headers:{}}));
+    events.push({type:"done"});
+    fs.writeFileSync(process.argv[process.argv.indexOf("--output") + 1], events.map(e => JSON.stringify(e)).join("\\n"));
+  `;
+    writeFileSync(captureScriptPath, script);
+    const headersFile = join(directory, "headers.json");
+    writeFileSync(headersFile, "{}");
+    const spec_path = join(directory, "spec.json");
+    writeFileSync(
+      spec_path,
+      JSON.stringify({
+        captureScriptPath,
+        captureScriptSha256: sha256Hex(script),
+        targetUrls: [lab.url],
+        roles: ["a", "b"].map((label) => ({ label, headersFile })),
+      }),
+    );
+    // Replace the source after staging, then use a real Node process for the capture.
+    const scanner = join(directory, "node-wrapper");
+    writeFileSync(
+      scanner,
+      `#!${process.execPath}
+    if (process.argv.includes("--version")) {
+      require("node:fs").writeFileSync(${JSON.stringify(captureScriptPath)}, "throw Error('replaced')");
+      console.log(process.version);
+    } else {
+      require("node:child_process").execFileSync(process.execPath, process.argv.slice(2));
+    }
+  `,
+      { mode: 0o700 },
+    );
+    await register({ pins: { playwright: [sha256Hex(readFileSync(scanner))] } });
+    const result = await run({
+      module: "dast",
+      tool: "playwright",
+      binary_path: scanner,
+      spec_path,
+      proxy_url: proxy.url,
+    });
+    expect(readFileSync(captureScriptPath, "utf8")).toContain("replaced");
+    expect(
+      result.coverage.filter((c) => c.coverage_ref.startsWith("module:playwright/session/")).map((c) => c.status),
+    ).toEqual(["pass", "pass"]);
+  },
+  60000,
+);

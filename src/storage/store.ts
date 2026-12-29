@@ -109,7 +109,7 @@ export interface FindingFilter extends Page {
 const LATEST = `ordinal = (
   SELECT MAX(ordinal) FROM coverage_ledger AS latest
   WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
-)`;
+) AND entry.ordinal NOT IN (SELECT ordinal FROM superseded_coverage)`;
 
 /** Every reference of the run `@run` to evidence that is not stored, with its source. */
 const MISSING_REFS = `WITH refs AS (
@@ -426,7 +426,12 @@ export class RedlineStore {
     source: string,
     seq: number,
     record: ProviderRecord,
-    { frameLimit, stepId, claim }: { claim?: PlanClaim | undefined; frameLimit?: number | undefined; stepId?: string | undefined } = {},
+    { frameLimit, stepId, claim, legacyRef }: {
+      claim?: PlanClaim | undefined;
+      frameLimit?: number | undefined;
+      stepId?: string | undefined;
+      legacyRef?: string | undefined;
+    } = {},
   ): { applied: boolean } {
     const apply = () => this.applyOnce(runId, source, seq, () => {
       if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
@@ -436,6 +441,9 @@ export class RedlineStore {
       if (record.kind === "coverage" && stepId !== undefined) {
         const { coverage_ref: ref, status } = record.coverage;
         if (!ref.startsWith("module:fact:")) {
+          if (legacyRef !== undefined && legacyRef !== ref) {
+            this.replaceLegacyGap(runId, source, stepId, sanitizeField(legacyRef, 2048));
+          }
           // Keep the hash format used by pre-migration progress records.
           const hash = sha256Hex(sanitizeField(ref, 2048)).slice(0, 16);
           const sql = status === "no_data" || status === "not_supported"
@@ -452,6 +460,23 @@ export class RedlineStore {
       }
     });
     return claim ? this.withClaim(runId, claim, apply) : apply();
+  }
+
+  /** Only a migrated gap owned by this step can retire an old reference.
+   * If two legacy steps shared it, wait for the other one to report too. */
+  private replaceLegacyGap(runId: string, source: string, stepId: string, ref: string): void {
+    const hash = sha256Hex(ref).slice(0, 16);
+    const { changes } = this.db.prepare(
+      "DELETE FROM step_gaps WHERE run_id = ? AND step_id = ? AND ref_hash = ?",
+    ).run(runId, stepId, hash);
+    if (!changes) return;
+    this.db.prepare(
+      `INSERT OR IGNORE INTO superseded_coverage (ordinal)
+       SELECT ordinal FROM coverage_ledger AS entry
+       WHERE run_id = ? AND source = ? AND coverage_ref = ? AND status IN ('no_data', 'not_supported')
+         AND ${LATEST}
+         AND NOT EXISTS (SELECT 1 FROM step_gaps WHERE run_id = ? AND ref_hash = ?)`,
+    ).run(runId, source, ref, runId, hash);
   }
 
   /** A single open gap is enough to withhold facts and block dependencies. */
@@ -662,8 +687,8 @@ export class RedlineStore {
   coverageStatus(runId: string, source: string, coverageRef: string): CoverageStatus | null {
     const row = this.db
       .prepare(
-        `SELECT status FROM coverage_ledger WHERE run_id = ? AND source = ? AND coverage_ref = ?
-         ORDER BY ordinal DESC LIMIT 1`,
+        `SELECT status FROM coverage_ledger AS entry WHERE run_id = ? AND source = ? AND coverage_ref = ?
+         AND ${LATEST}`,
       )
       .get(runId, source, coverageRef) as { status: CoverageStatus } | undefined;
     return row?.status ?? null;
