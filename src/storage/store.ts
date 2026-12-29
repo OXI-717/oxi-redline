@@ -26,6 +26,11 @@ import {
 import { inTransaction, type Migrate, type SqlDatabase } from "./database";
 import { MIGRATIONS } from "./migrations";
 
+export interface PlanClaim {
+  sha: string;
+  revision: number;
+}
+
 export class StoreError extends Error {
   override readonly name = "StoreError";
   constructor(
@@ -36,6 +41,7 @@ export class StoreError extends Error {
       | "trust_violation"
       | "conflict"
       | "missing_evidence"
+      | "lost_claim"
       | "record_limit",
     message: string,
     readonly sources: readonly string[] = [],
@@ -103,20 +109,22 @@ export interface FindingFilter extends Page {
 const LATEST = `ordinal = (
   SELECT MAX(ordinal) FROM coverage_ledger AS latest
   WHERE latest.run_id = entry.run_id AND latest.source = entry.source AND latest.coverage_ref = entry.coverage_ref
-)`;
+) AND entry.ordinal NOT IN (SELECT ordinal FROM superseded_coverage)`;
 
 /** Every reference of the run `@run` to evidence that is not stored, with its source. */
 const MISSING_REFS = `WITH refs AS (
-    SELECT item.value AS evidence_id, owners.source AS source
+    SELECT item.value AS evidence_id, owners.source AS source, 'finding' AS kind
     FROM findings JOIN json_each(findings.document, '$.evidence_ids') AS item
     LEFT JOIN finding_evidence_sources AS owners
       ON owners.run_id = findings.run_id AND owners.evidence_id = item.value
     WHERE findings.run_id = @run
     UNION ALL
-    SELECT json_extract(document, '$.evidence_id'), source FROM coverage_ledger WHERE run_id = @run
+    SELECT json_extract(document, '$.evidence_id'), source, 'coverage' FROM coverage_ledger WHERE run_id = @run
   ), missing AS (
-    SELECT source, evidence_id FROM refs
-    WHERE evidence_id IS NOT NULL AND evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
+    SELECT refs.source, refs.evidence_id, NULLIF(steps.step_id, '') AS step_id FROM refs
+    LEFT JOIN evidence_steps AS steps ON steps.run_id = @run AND steps.source = refs.source
+      AND steps.evidence_id = refs.evidence_id AND steps.kind = refs.kind
+    WHERE refs.evidence_id IS NOT NULL AND refs.evidence_id NOT IN (SELECT evidence_id FROM evidence WHERE run_id = @run)
   )`;
 const MAX_LISTED_MISSING = 5;
 
@@ -232,6 +240,32 @@ export class RedlineStore {
     return new RedlineStore(db, clock);
   }
 
+  /** Keep the revision check and all nested writes under the same SQLite lock. */
+  withClaim<T>(runId: string, claim: PlanClaim, write: () => T): T {
+    return inTransaction(this.db, () => {
+      this.requireClaim(runId, claim);
+      return write();
+    });
+  }
+
+  requireClaim(runId: string, claim: PlanClaim): void {
+    const owned = this.db.prepare(
+      `SELECT 1 FROM run_plans JOIN runs USING (run_id)
+       WHERE run_id = ? AND plan_sha256 = ? AND plan_revision = ? AND state = 'running'`,
+    ).get(runId, claim.sha, claim.revision);
+    if (!owned) throw new StoreError("lost_claim", "The executor no longer owns this run");
+  }
+
+  resumePlan(runId: string, token: string, digest: string, progress: unknown, event: Omit<RunEvent, "ts">): number {
+    return inTransaction(this.db, () => {
+      this.resumeRun(runId, token);
+      const revision = this.claimPlan(runId, digest);
+      this.saveProgress(runId, progress);
+      this.appendEvent(runId, event);
+      return revision;
+    });
+  }
+
   // --- runs
 
   startPlannedRun(
@@ -239,12 +273,13 @@ export class RedlineStore {
     digest: string,
     progress: unknown,
     event: Omit<RunEvent, "ts">,
-  ): void {
-    inTransaction(this.db, () => {
+  ): number {
+    return inTransaction(this.db, () => {
       this.createRun(input);
       this.createPlan(input.run_id, digest, progress);
       this.startRun(input.run_id);
       this.appendEvent(input.run_id, event);
+      return this.getPlan(input.run_id)!.plan_revision;
     });
   }
 
@@ -391,14 +426,65 @@ export class RedlineStore {
     source: string,
     seq: number,
     record: ProviderRecord,
-    { frameLimit }: { frameLimit?: number | undefined } = {},
+    { frameLimit, stepId, claim, legacyRef }: {
+      claim?: PlanClaim | undefined;
+      frameLimit?: number | undefined;
+      stepId?: string | undefined;
+      legacyRef?: string | undefined;
+    } = {},
   ): { applied: boolean } {
-    return this.applyOnce(runId, source, seq, () => {
+    const apply = () => this.applyOnce(runId, source, seq, () => {
       if (frameLimit !== undefined && !this.countFrame(runId, frameLimit)) {
         throw new StoreError("record_limit", `Run ${runId} has used its record limit`);
       }
       this.writeProviderRecord(runId, source, record);
+      if (record.kind === "coverage" && stepId !== undefined) {
+        const { coverage_ref: ref, status } = record.coverage;
+        if (!ref.startsWith("module:fact:")) {
+          if (legacyRef !== undefined && legacyRef !== ref) {
+            this.replaceLegacyGap(runId, source, stepId, sanitizeField(legacyRef, 2048));
+          }
+          // Keep the hash format used by pre-migration progress records.
+          const hash = sha256Hex(sanitizeField(ref, 2048)).slice(0, 16);
+          const sql = status === "no_data" || status === "not_supported"
+            ? "INSERT OR IGNORE INTO step_gaps VALUES (?, ?, ?)"
+            : "DELETE FROM step_gaps WHERE run_id = ? AND step_id = ? AND ref_hash = ?";
+          this.db.prepare(sql).run(runId, stepId, hash);
+        }
+      }
+      const ids = record.kind === "finding" ? record.finding.evidence_ids
+        : record.kind === "coverage" && record.coverage.evidence_id !== null ? [record.coverage.evidence_id] : [];
+      for (const id of ids) {
+        this.db.prepare("INSERT INTO evidence_steps VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+          .run(runId, id, source, record.kind, stepId ?? "");
+      }
     });
+    return claim ? this.withClaim(runId, claim, apply) : apply();
+  }
+
+  /** Only a migrated gap owned by this step can retire an old reference.
+   * If two legacy steps shared it, wait for the other one to report too. */
+  private replaceLegacyGap(runId: string, source: string, stepId: string, ref: string): void {
+    const hash = sha256Hex(ref).slice(0, 16);
+    const { changes } = this.db.prepare(
+      "DELETE FROM step_gaps WHERE run_id = ? AND step_id = ? AND ref_hash = ?",
+    ).run(runId, stepId, hash);
+    if (!changes) return;
+    this.db.prepare(
+      `INSERT OR IGNORE INTO superseded_coverage (ordinal)
+       SELECT ordinal FROM coverage_ledger AS entry
+       WHERE run_id = ? AND source = ? AND coverage_ref = ? AND status IN ('no_data', 'not_supported')
+         AND ${LATEST}
+         AND NOT EXISTS (SELECT 1 FROM step_gaps WHERE run_id = ? AND ref_hash = ?)`,
+    ).run(runId, source, ref, runId, hash);
+  }
+
+  /** A single open gap is enough to withhold facts and block dependencies. */
+  stepGaps(runId: string, stepId: string): string[] {
+    const rows = this.db.prepare(
+      "SELECT ref_hash FROM step_gaps WHERE run_id = ? AND step_id = ? LIMIT 1",
+    ).all(runId, stepId) as { ref_hash: string }[];
+    return rows.map(row => row.ref_hash);
   }
 
   private applyOnce(runId: string, source: string, seq: number, write: () => void): { applied: boolean } {
@@ -601,8 +687,8 @@ export class RedlineStore {
   coverageStatus(runId: string, source: string, coverageRef: string): CoverageStatus | null {
     const row = this.db
       .prepare(
-        `SELECT status FROM coverage_ledger WHERE run_id = ? AND source = ? AND coverage_ref = ?
-         ORDER BY ordinal DESC LIMIT 1`,
+        `SELECT status FROM coverage_ledger AS entry WHERE run_id = ? AND source = ? AND coverage_ref = ?
+         AND ${LATEST}`,
       )
       .get(runId, source, coverageRef) as { status: CoverageStatus } | undefined;
     return row?.status ?? null;
@@ -778,10 +864,10 @@ export class RedlineStore {
 
   // Keep the full set of responsible steps even when the diagnostic is abbreviated.
   // Legacy finding references may have no known source.
-  missingEvidence(runId: string): { source: string | null; evidence_id: string }[] {
+  missingEvidence(runId: string): { source: string | null; step_id: string | null; evidence_id: string }[] {
     return this.db.prepare(
-      `${MISSING_REFS} SELECT source, MIN(evidence_id) AS evidence_id FROM missing GROUP BY source ORDER BY evidence_id`,
-    ).all({ run: runId }) as { source: string | null; evidence_id: string }[];
+      `${MISSING_REFS} SELECT source, step_id, MIN(evidence_id) AS evidence_id FROM missing GROUP BY source, step_id ORDER BY evidence_id`,
+    ).all({ run: runId }) as { source: string | null; step_id: string | null; evidence_id: string }[];
   }
 
   private requireEvidence(runId: string): void {

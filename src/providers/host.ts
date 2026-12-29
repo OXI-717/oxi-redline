@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Component, ProviderDescriptor, Welcome } from "../contracts/index";
-import type { ProviderRecord, RedlineStore } from "../storage/index";
+import type { PlanClaim, ProviderRecord, RedlineStore } from "../storage/index";
 import {
   discoverProviders,
   mergeAnnouncements,
@@ -19,6 +19,9 @@ export class ProviderNotInstalled extends Error {
 }
 
 export interface ExecuteHandlers extends Omit<RunHandlers, "onRecord"> {
+  claim?: PlanClaim;
+  stepId?: string;
+  coverageRef?(ref: string): string;
   /** After the handshake: the welcome carries the span of this session. */
   onOpen?(welcome: Welcome): void;
   /** Records and progress frames the run may hold. The store enforces it. */
@@ -85,8 +88,9 @@ export class ProviderHost {
     signal?: AbortSignal,
   ): Promise<RunResult> {
     const { descriptor } = await this.requireApproved(providerId);
-    const session = await this.open(descriptor, runId, signal);
-    const { onOpen, onApplied, frameLimit, ...forwarded } = handlers;
+    if (handlers.claim) store.requireClaim(runId, handlers.claim);
+    const session = await this.open(descriptor, runId, signal, Date.parse(request.deadline_utc));
+    const { onOpen, onApplied, frameLimit, claim, stepId, coverageRef, ...forwarded } = handlers;
     try {
       onOpen?.(session.welcome);
       return await session.run(
@@ -95,14 +99,22 @@ export class ProviderHost {
           ...forwarded,
           onMetric: (frame) => {
             if (frame.name === SPEND_METRIC.name) {
-              const { applied } = store.applySpend(runId, frame.source, frame.seq, frame.value);
+              const spend = () => store.applySpend(runId, frame.source, frame.seq, frame.value);
+              const { applied } = claim ? store.withClaim(runId, claim, spend) : spend();
               if (!applied) return;
             }
             forwarded.onMetric?.(frame);
           },
           onRecord: (frame) => {
+            let legacyRef: string | undefined;
+            if (frame.type === "on_coverage" && coverageRef) {
+              if (request.resume_token !== null) legacyRef = frame.coverage.coverage_ref;
+              frame = { ...frame, coverage: { ...frame.coverage, coverage_ref: coverageRef(frame.coverage.coverage_ref) } };
+            }
             const record = toRecord(frame);
-            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, { frameLimit });
+            const { applied } = store.applyProviderRecord(runId, frame.source, frame.seq, record, {
+              frameLimit, stepId, claim, legacyRef,
+            });
             onApplied?.(frame, applied);
           },
         },
@@ -126,10 +138,10 @@ export class ProviderHost {
     return provider;
   }
 
-  private async open(descriptor: ProviderDescriptor, runId: string, signal?: AbortSignal): Promise<ProviderSession> {
+  private async open(descriptor: ProviderDescriptor, runId: string, signal?: AbortSignal, deadline?: number): Promise<ProviderSession> {
     const combined = signal === undefined ? this.lifetime.signal : AbortSignal.any([signal, this.lifetime.signal]);
     const identity = { run_id: runId, span_id: randomBytes(8).toString("hex"), host: this.options.host };
-    const session = await ProviderSession.open(descriptor, identity, combined);
+    const session = await ProviderSession.open(descriptor, identity, combined, deadline);
     this.sessions.add(session);
     return session;
   }

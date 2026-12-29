@@ -47,12 +47,12 @@ const MAX_TOOL_FINDINGS = 50;
 /** Drops findings from the end until the answer fits the byte limit. */
 function boundedAnswer(head: Record<string, unknown>, findings: FindingView[], more: boolean): string {
   for (let kept = findings.length; ; kept -= 1) {
-    const text = JSON.stringify({
+    const text = neutralizeModelTokens(JSON.stringify({
       notice: UNTRUSTED,
       ...head,
       truncated: more || kept < findings.length,
       findings: findings.slice(0, kept),
-    });
+    }));
     if (kept === 0 || Buffer.byteLength(text) <= MAX_TOOL_BYTES) return text;
   }
 }
@@ -139,7 +139,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     discover: () => providers.discover(),
     register: async (options) => {
       if (installation === null) throw new RegisterError("The installed plugin directory was not found");
-      return registerBuiltinProviders(installation, options);
+      const result = await registerBuiltinProviders(installation, options);
+      bb.realtime.publish(CHANGED, null);
+      return result;
     },
   };
 
@@ -401,7 +403,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       assessment.statement,
       `Coverage: ${coverage.pass} passed, ${coverage.fail} failed, ${coverage.no_data} no data, ${coverage.not_supported} not supported`,
       `Spent: ${detail.spent_usd.toFixed(4)} of ${run.token_budget_usd} USD`,
-      ...detail.steps.map((step) => `  step ${step.provider}: ${step.state}, ${step.failures} failures`),
+      ...detail.steps.map((step) => `  step ${step.provider}${step.id ? ` (${step.id})` : ""}: ${step.state}, ${step.failures} failures`),
       ...detail.events.map(
         (event) => `  ${event.ts} ${event.type} ${event.source}${event.detail === null ? "" : `: ${event.detail}`}`,
       ),
@@ -445,7 +447,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         matching.slice(0, limit).map(toFindingView),
         matching.length > limit,
       );
-      return neutralizeModelTokens(answer);
+      return answer;
     },
   });
 }

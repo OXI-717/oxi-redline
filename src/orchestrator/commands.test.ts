@@ -85,7 +85,7 @@ it.each(["README.md", "PLUGIN_OVERVIEW.md", "skills/oxi-redline/SKILL.md"])("doc
   for (const name of [
     "status", "run", "scan", "register-builtin", "resume", "stop", "report", "providers", "verify-release", "verify-contracts",
     "redline_findings", "oxi_redline_control", "oxi_redline_report", "oxi_redline_status",
-    "Runs", "Findings", "Coverage", "Providers", "hello", "serve --stdio", "Wave 2", "candidate", "reproduced",
+    "Runs", "Findings", "Coverage", "Providers", "hello", "serve --stdio", "ownership_verify", "candidate", "reproduced",
   ]) expect(guide, name).toMatch(new RegExp("\\b" + name + "\\b"));
 });
 
@@ -233,14 +233,15 @@ describe("agent tools", () => {
     expect((await tool("oxi_redline_status", { run_id: "run_missing0" })).isError).toBe(true);
   });
 
-  it("keeps status JSON and counters when multibyte events exceed 20 KiB", async () => {
+  it.each(["🌊".repeat(510), "🌊".repeat(340) + "[INST]".repeat(28)])(
+    "keeps whole events and counters within the status budget after neutralization", async detail => {
     const { path } = await approve(passing("probe"));
     const run_id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id as string;
     const db = store();
     for (let i = 0; i < 10; i++) {
-      db.appendEvent(run_id, { source: "probe", span_id: null, type: "event" + i, detail: "🌊".repeat(510) });
+      db.appendEvent(run_id, { source: "probe", span_id: null, type: "event" + i, detail });
     }
-    expect(Buffer.byteLength(JSON.stringify(db.listEvents(run_id, 10)))).toBeGreaterThan(20 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(db.listEvents(run_id, 10)))).toBeGreaterThan(15 * 1024);
     const { text } = await tool("oxi_redline_status", { run_id });
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16 * 1024);
     const status = JSON.parse(text);
@@ -251,10 +252,13 @@ describe("agent tools", () => {
   });
 
   it("cuts a long report and keeps the verdict", async () => {
-    const many = Array.from({ length: 80 }, (_, index) => candidate(`GET /items/${index}`, "t".repeat(256)));
+    const many = Array.from({ length: 80 }, (_, index) => candidate(`GET /items/${index}`, "[INST]".repeat(42)));
     const { path } = await approve([sends("probe", { evidence: true, findings: many }), commit(1, 80, 0)].join("\n"));
     const id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id as string;
     const { text } = await tool("oxi_redline_report", { run_id: id });
+    const findings = await tool("redline_findings", { run_id: id, limit: 50 });
+    expect(Buffer.byteLength(findings.text)).toBeLessThanOrEqual(16384);
+    expect(JSON.parse(findings.text).truncated).toBe(true);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16 * 1024);
     expect(text).toContain("There are findings or failed checks. Coverage is also incomplete.");
     expect(text).toContain("[truncated");
@@ -400,4 +404,21 @@ describe("refuted findings", () => {
       ["llm", 0],
     ]);
   });
+});
+
+it("projects step ids and states without internal coverage keys", async () => {
+  const { path } = await approve(passing("probe"));
+  const run_id = (await cli("run", "--plan", path, "--wait", "--json")).data().run_id;
+  const steps = Array.from({ length: 16 }, (_, i) => ({
+    provider: "probe",
+    id: "job-" + i,
+    state: i ? "pending" : "finished",
+    failures: 0,
+    gaps: Array(64).fill("a".repeat(16)),
+  }));
+  store().saveProgress(run_id, { steps, stop_reason: null });
+  const { text } = await tool("oxi_redline_status", { run_id });
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16384);
+  expect(text).not.toContain('"gaps"');
+  expect((await cli("status", "--run", run_id)).stdout).toContain("probe (job-1): pending");
 });

@@ -11,6 +11,7 @@ import {
   type EvidenceRecord,
   type Finding,
 } from "../contracts/index";
+import { MIGRATIONS } from "./migrations";
 import { RedlineStore, StoreError } from "./store";
 import { migrateTestDatabase, openTestDatabase } from "./testing";
 
@@ -408,4 +409,48 @@ describe("migrations", () => {
     expect(upgraded.getPlan("run_00000000old0")!.frames).toBe(3);
     old.close();
   });
+});
+
+it("migrates recorded gaps and preserves legacy ownership uncertainty", () => {
+  const legacy = openTestDatabase(":memory:");
+  try {
+    migrateTestDatabase(legacy, MIGRATIONS.slice(0, 17));
+    legacy.prepare(`INSERT INTO runs (run_id,target_id,state,code_revision,token_budget_usd,created_at,updated_at)
+      VALUES (?, 'demo-shop', 'scheduled', '0123456', 1, ?, ?)`).run(RUN, clock(), clock());
+    const progress = { steps: [{ provider: "probe", id: "first", gaps: ["abc"] }] };
+    legacy.prepare("INSERT INTO run_plans (run_id, plan_sha256, progress) VALUES (?, ?, ?)")
+      .run(RUN, "0".repeat(64), JSON.stringify(progress));
+    legacy.prepare("INSERT INTO finding_evidence_sources VALUES (?, ?, ?)").run(RUN, evidence.evidence_id, "probe");
+    const migrated = RedlineStore.open(legacy, migrateTestDatabase, clock);
+    expect(migrated.stepGaps(RUN, "first")).toEqual(["abc"]);
+    expect(legacy.prepare("SELECT source, step_id FROM evidence_steps").get()).toEqual({source:"probe",step_id:""});
+  } finally {
+    legacy.close();
+  }
+});
+
+it("retires a shared old reference only after all owning steps replace it", () => {
+  store.startRun(RUN);
+  const legacyRef = pass.coverage_ref;
+  const hash = sha256Hex(legacyRef).slice(0, 16);
+  apply(1, { kind: "coverage", coverage: { ...pass, status: "no_data", reason: "interrupted" } });
+  for (const step of ["first", "second"]) {
+    db.prepare("INSERT INTO step_gaps VALUES (?, ?, ?)").run(RUN, step, hash);
+  }
+  const replace = (stepId: string, seq: number) =>
+    store.applyProviderRecord(
+      RUN,
+      pass.source,
+      seq,
+      { kind: "coverage", coverage: { ...pass, coverage_ref: legacyRef + ` [step ${stepId}]` } },
+      { stepId, legacyRef },
+    );
+  replace("other", 2);
+  replace("first", 3);
+  expect(store.coverageStatus(RUN, pass.source, legacyRef)).toBe("no_data");
+  expect(store.stepGaps(RUN, "second")).toEqual([hash]);
+  replace("second", 4);
+  expect(store.coverageStatus(RUN, pass.source, legacyRef)).toBeNull();
+  expect(store.coverageSummary(RUN).counts).toMatchObject({ no_data: 0, pass: 3 });
+  expect(store.listCoverage(RUN)).toHaveLength(4);
 });

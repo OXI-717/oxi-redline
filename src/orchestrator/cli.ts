@@ -131,7 +131,7 @@ export function runDetail(store: RedlineStore, orchestrator: Orchestrator, runId
     active: orchestrator.isActive(runId),
     spent_usd: store.spent(runId),
     stop_reason: progress?.stop_reason ?? null,
-    steps: progress?.steps ?? [],
+    steps: progress?.steps.map(({ provider, id, state, failures }) => ({ provider, ...(id ? { id } : {}), state, failures })) ?? [],
     live: orchestrator.live(runId),
     events: store.listEvents(runId, events),
     events_dropped: store.getPlan(runId)?.events_dropped ?? 0,
