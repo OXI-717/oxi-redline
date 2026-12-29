@@ -26,6 +26,8 @@ use crate::{
 /// Most rules one job reports one by one. Failures come first, so a cut can
 /// only drop the rest.
 const MAX_COVERAGE_RULES: usize = 500;
+/// Time the deadline gets to commit before the process is ended.
+const HARD_STOP: Duration = Duration::from_millis(900);
 
 /// A refusal: a protocol code and a fixed text that never quotes the input.
 type Refusal = (&'static str, &'static str);
@@ -304,17 +306,26 @@ pub fn run() -> ExitCode {
     let timed = Arc::clone(&session);
     std::thread::spawn(move || {
         std::thread::sleep(left);
+        // A host that stopped reading blocks every write, this commit included.
+        let stuck = Arc::clone(&timed);
+        std::thread::spawn(move || {
+            std::thread::sleep(HARD_STOP);
+            std::process::exit(i32::from(!stuck.is_committed()));
+        });
         if timed.commit(CommitOutcome::Aborted).is_ok() {
             std::process::exit(0);
         }
     });
     match execute(&session, &run) {
         Ok(()) => ExitCode::SUCCESS,
-        // The deadline thread has committed while the work was going on.
-        Err(_) if session.is_committed() => ExitCode::SUCCESS,
         Err((code, message)) => {
-            let _ = session.fail(code, message, false);
-            ExitCode::FAILURE
+            // Refused when the deadline thread has committed in the meantime;
+            // `fail` waits until that commit is written.
+            if session.fail(code, message, false).is_err() && session.is_committed() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

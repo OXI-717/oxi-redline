@@ -481,6 +481,10 @@ pub struct Totals {
     pub timeouts: u64,
     pub missed_arrivals: u64,
     pub unfinished: u64,
+    /// Timestamped messages received over WebSocket.
+    pub ws_messages: u64,
+    pub ws_errors: u64,
+    pub ws_reconnects: u64,
     /// Highest corrected p99 of one window, in microseconds.
     pub latency_p99_us: f64,
 }
@@ -500,6 +504,9 @@ impl Totals {
         self.timeouts += label("timeouts");
         self.missed_arrivals += label("missed_arrivals");
         self.unfinished += label("unfinished");
+        self.ws_messages += label("ws_messages");
+        self.ws_errors += label("ws_errors");
+        self.ws_reconnects += label("ws_reconnects");
         if sample.name == "latency_p99" {
             self.latency_p99_us = self.latency_p99_us.max(sample.value);
         }

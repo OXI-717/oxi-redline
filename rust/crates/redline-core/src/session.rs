@@ -6,6 +6,7 @@
 //! network code.
 
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::contracts::{
@@ -47,8 +48,6 @@ struct Output {
     seq: u64,
     counts: CommitCounts,
     evidence_number: u64,
-    closed: bool,
-    committed: bool,
 }
 
 /// The writing half of a session. Shared between threads.
@@ -59,6 +58,10 @@ pub struct Session {
     span_id: String,
     resume_from_seq: u64,
     output: Mutex<Output>,
+    /// Set under the output lock and read without it: a host that stops reading
+    /// keeps the lock for good, and the run must still be able to end.
+    closed: AtomicBool,
+    committed: AtomicBool,
 }
 
 /// One coverage statement.
@@ -90,13 +93,15 @@ impl Session {
     }
 
     /// Whether a `commit` or a fatal error has ended the session.
+    /// True once the last frame is being written. Never waits for the output.
     pub fn is_closed(&self) -> bool {
-        self.lock().closed
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Whether the session ended with a `commit`.
+    /// Never waits for the output.
     pub fn is_committed(&self) -> bool {
-        self.lock().committed
+        self.committed.load(Ordering::Acquire)
     }
 
     fn lock(&self) -> MutexGuard<'_, Output> {
@@ -110,7 +115,7 @@ impl Session {
         output: &mut Output,
         build: impl FnOnce(Envelope, &Output) -> Message,
     ) -> Sent {
-        if output.closed {
+        if self.is_closed() {
             return Err("the session is closed".to_owned());
         }
         let envelope = Envelope {
@@ -121,17 +126,23 @@ impl Session {
             seq: output.seq + 1,
         };
         let message = build(envelope, output);
-        write_message(&mut output.sink, &message)?;
+        let last = matches!(message, Message::Commit(_))
+            || matches!(&message, Message::Error(error) if error.fatal);
+        // The host may read the last frame and close the input before the
+        // write returns: the session counts as closed from here on.
+        if last {
+            self.closed.store(true, Ordering::Release);
+        }
+        if let Err(error) = write_message(&mut output.sink, &message) {
+            self.closed.store(false, Ordering::Release);
+            return Err(error);
+        }
         output.seq += 1;
         match message {
             Message::OnEvidence(_) => output.counts.evidence += 1,
             Message::OnFinding(_) => output.counts.findings += 1,
             Message::OnCoverage(_) => output.counts.coverage += 1,
-            Message::Commit(_) => {
-                output.closed = true;
-                output.committed = true;
-            }
-            Message::Error(error) if error.fatal => output.closed = true,
+            Message::Commit(_) => self.committed.store(true, Ordering::Release),
             _ => {}
         }
         Ok(())
@@ -456,9 +467,9 @@ pub fn open<R: BufRead>(
                 coverage: 0,
             },
             evidence_number: 0,
-            closed: false,
-            committed: false,
         }),
+        closed: AtomicBool::new(false),
+        committed: AtomicBool::new(false),
     };
     let ours = |run_id: &str, span_id: &str| run_id == hello.run_id && span_id == hello.span_id;
     let mut host_seq = 0;
@@ -521,5 +532,123 @@ mod tests {
         }
         assert_eq!(clean_text("", 16), "unspecified");
         assert_eq!(clean_text("a\r\nb", 16), "a  b");
+    }
+
+    /// A host that stops reading blocks a write for good.
+    struct Stuck {
+        deaf: Arc<std::sync::atomic::AtomicBool>,
+        entered: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.deaf.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = self.entered.send(());
+                loop {
+                    std::thread::park();
+                }
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A provider and the input of one accepted job.
+    fn job() -> (Provider<'static>, std::io::Cursor<String>) {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../schemas/v1/fixtures/target-manifest.valid.external-l1.json"
+        ))
+        .unwrap();
+        let hello = serde_json::json!({
+            "schema_version": "1.0.0", "type": "hello", "run_id": "run_0000test",
+            "span_id": "00f067aa0ba902b7", "source": "host", "seq": 0,
+            "host": {"name": "test-host", "version": "0.1.0"},
+            "supported_schema_versions": ["1.0.0"], "required_capabilities": ["handshake"],
+            "max_line_bytes": 1_048_576
+        });
+        let run_start = serde_json::json!({
+            "schema_version": "1.0.0", "type": "run_start", "run_id": "run_0000test",
+            "span_id": "00f067aa0ba902b7", "source": "host", "seq": 1,
+            "target_manifest": manifest, "level": "L1", "resume_token": null,
+            "resume_from_seq": 0, "deadline_utc": "2099-01-01T00:00:00Z", "parameters": {}
+        });
+        const PROVIDER: Provider<'static> = Provider {
+            name: "outpost-agent",
+            version: "0.1.0",
+            capabilities: &[(
+                crate::contracts::capability::HANDSHAKE,
+                crate::contracts::CapabilityState::Available,
+            )],
+        };
+        let input = std::io::Cursor::new(format!("{hello}\n{run_start}\n"));
+        (PROVIDER, input)
+    }
+
+    /// The host may act on the last frame before the write of it has returned.
+    #[test]
+    fn the_session_is_closed_while_its_commit_is_on_the_wire() {
+        use std::sync::OnceLock;
+
+        type Seen = Arc<Mutex<Vec<(bool, bool)>>>;
+        struct Watching(Arc<OnceLock<Arc<Session>>>, Seen);
+        impl Write for Watching {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if let Some(session) = self.0.get() {
+                    let state = (session.is_closed(), session.is_committed());
+                    self.1.lock().unwrap().push(state);
+                }
+                Ok(())
+            }
+        }
+
+        let (provider, input) = job();
+        let slot = Arc::new(OnceLock::new());
+        let seen: Seen = Arc::default();
+        let sink = Watching(Arc::clone(&slot), Arc::clone(&seen));
+        let session = open(&provider, input, Box::new(sink))
+            .unwrap()
+            .expect("accepted")
+            .session;
+        assert!(slot.set(Arc::clone(&session)).is_ok());
+        session.progress("run", 0, None, None).unwrap();
+        session.commit(CommitOutcome::Completed).unwrap();
+        // Closed from the moment the commit can be read; committed only after.
+        assert_eq!(*seen.lock().unwrap(), [(false, false), (true, false)]);
+        assert!(session.is_committed());
+    }
+
+    #[test]
+    fn the_state_of_the_session_is_readable_while_a_write_is_stuck() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (provider, input) = job();
+        let deaf = Arc::new(AtomicBool::new(false));
+        let (entered, stuck) = std::sync::mpsc::channel();
+        let sink = Stuck {
+            deaf: Arc::clone(&deaf),
+            entered,
+        };
+        let session = open(&provider, input, Box::new(sink))
+            .unwrap()
+            .expect("accepted")
+            .session;
+
+        deaf.store(true, Ordering::Release);
+        let writer = Arc::clone(&session);
+        std::thread::spawn(move || writer.progress("stuck", 0, None, None));
+        stuck.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send((session.is_committed(), session.is_closed())));
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(1)),
+            Ok((false, false))
+        );
     }
 }

@@ -379,23 +379,21 @@ pub fn run(
         });
     }
 
-    let result = runtime.block_on(run_job(
-        Arc::clone(&session),
-        run,
-        options,
-        cancel,
-        reason,
-        stop,
-    ));
+    let code = runtime.block_on(async {
+        let result = run_job(Arc::clone(&session), run, options, cancel, reason, stop).await;
+        // The last frame is written while signals and the deadline are still
+        // served: a host that does not read it cannot keep the process.
+        match result {
+            Ok(outcome) => u8::from(session.commit(outcome).is_err()),
+            Err(failure) => {
+                let _ = session.fail(failure.code, &failure.message, false);
+                1
+            }
+        }
+    });
     // A blocked lookup must not delay the exit.
     runtime.shutdown_timeout(Duration::from_millis(100));
-    match result {
-        Ok(outcome) => u8::from(session.commit(outcome).is_err()),
-        Err(failure) => {
-            let _ = session.fail(failure.code, &failure.message, false);
-            1
-        }
-    }
+    code
 }
 
 #[cfg(test)]

@@ -245,22 +245,18 @@ async fn a_closed_port_has_no_data_and_never_passes() {
     );
 }
 
-#[tokio::test]
-async fn a_load_run_goes_through_a_proxy_of_its_own() {
-    let rig = lab::Lab::new().await;
+/// A load job through the own proxy against the lab target.
+async fn load_job(rig: &lab::Lab, websocket: bool) -> (u8, Vec<Message>) {
     // What `serve` fills in itself is left out of the scenario.
     let scenario: String = rig
         .yaml
         .lines()
         .filter(|line| {
-            ![
-                "run_id:",
-                "proxy_health:",
-                "proxy_authorization:",
-                "websocket:",
-            ]
-            .iter()
-            .any(|key| line.trim_start().starts_with(key))
+            let line = line.trim_start();
+            !["run_id:", "proxy_health:", "proxy_authorization:"]
+                .iter()
+                .any(|key| line.starts_with(key))
+                && (websocket || !line.starts_with("websocket:"))
         })
         .map(|line| format!("{line}\n"))
         .collect();
@@ -268,8 +264,17 @@ async fn a_load_run_goes_through_a_proxy_of_its_own() {
     let path = directory.path().join("scenario.yaml");
     std::fs::write(&path, scenario).unwrap();
     let parameters = json!({"action": "load", "scenario_path": path, "virtual_users": 1});
-    let (code, frames) =
-        session(vec![rig.certificate.clone()], rig.target.port(), parameters).await;
+    session(vec![rig.certificate.clone()], rig.target.port(), parameters).await
+}
+
+fn summary_of(records: &Records<'_>) -> Value {
+    serde_json::from_str(&records.evidence[0].evidence.verbatim_slice).unwrap()
+}
+
+#[tokio::test]
+async fn a_load_run_goes_through_a_proxy_of_its_own() {
+    let rig = lab::Lab::new().await;
+    let (code, frames) = load_job(&rig, false).await;
     assert_eq!(code, 0, "{frames:?}");
     let records = committed(&frames, CommitOutcome::Completed);
     let metrics = frames
@@ -278,13 +283,59 @@ async fn a_load_run_goes_through_a_proxy_of_its_own() {
         .count();
     assert!(metrics > 0, "{frames:?}");
     assert_eq!(records.evidence.len(), 1);
+    assert_eq!(records.coverage.len(), 1);
     assert_eq!(status_of(&records, "#load"), CoverageStatus::Pass);
-    let summary: Value =
-        serde_json::from_str(&records.evidence[0].evidence.verbatim_slice).unwrap();
+    let summary = summary_of(&records);
     assert_eq!(summary["own_proxy"], true);
     assert!(summary["totals"]["requests"].as_u64().unwrap() > 0);
     assert_eq!(summary["totals"]["target_errors"], 0);
     // Neither the path of the scenario nor its contents are recorded.
     let output = serde_json::to_string(&frames).unwrap();
     assert!(!output.contains("scenario.yaml") && !output.contains(&lab::marker()));
+}
+
+#[tokio::test]
+async fn a_working_websocket_passes_on_its_own() {
+    let rig = lab::Lab::new().await;
+    let (code, frames) = load_job(&rig, true).await;
+    assert_eq!(code, 0, "{frames:?}");
+    let records = committed(&frames, CommitOutcome::Completed);
+    assert_eq!(status_of(&records, "#load"), CoverageStatus::Pass);
+    assert_eq!(status_of(&records, "#load-websocket"), CoverageStatus::Pass);
+    let summary = summary_of(&records);
+    assert!(summary["totals"]["ws_messages"].as_u64().unwrap() > 0);
+    assert_eq!(summary["totals"]["ws_errors"], 0);
+}
+
+#[tokio::test]
+async fn a_refused_websocket_fails_the_load_although_http_succeeds() {
+    let rig = lab::Lab::new().await;
+    rig.state
+        .refuse_ws
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (code, frames) = load_job(&rig, true).await;
+    assert_eq!(code, 0, "{frames:?}");
+    let records = committed(&frames, CommitOutcome::Completed);
+    assert_eq!(status_of(&records, "#load"), CoverageStatus::Fail);
+    assert_eq!(status_of(&records, "#load-websocket"), CoverageStatus::Fail);
+    let summary = summary_of(&records);
+    assert_eq!(summary["totals"]["target_errors"], 0);
+    assert!(summary["totals"]["ws_errors"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn a_websocket_that_never_delivers_has_no_data() {
+    let rig = lab::Lab::new().await;
+    rig.state
+        .silent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (code, frames) = load_job(&rig, true).await;
+    assert_eq!(code, 0, "{frames:?}");
+    let records = committed(&frames, CommitOutcome::Completed);
+    assert_eq!(status_of(&records, "#load"), CoverageStatus::NoData);
+    assert_eq!(
+        status_of(&records, "#load-websocket"),
+        CoverageStatus::NoData
+    );
+    assert_eq!(summary_of(&records)["totals"]["ws_messages"], 0);
 }

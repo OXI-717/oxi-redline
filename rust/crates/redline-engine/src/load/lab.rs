@@ -53,6 +53,7 @@ pub struct State {
     pub hang_every: AtomicUsize,
     pub delay_every: AtomicUsize,
     pub silent: AtomicBool,
+    pub refuse_ws: AtomicBool,
     pub close_ws: AtomicBool,
     pub drift: AtomicUsize,
     pub down: AtomicBool,
@@ -223,6 +224,9 @@ async fn serve(socket: TcpStream, acceptor: TlsAcceptor, state: Arc<State>) {
             });
         }
     } else {
+        if state.refuse_ws.load(Relaxed) {
+            return;
+        }
         let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };

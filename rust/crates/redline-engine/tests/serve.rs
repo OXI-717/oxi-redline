@@ -529,3 +529,71 @@ fn the_unix_socket_applies_the_same_gate_and_is_cleaned_up() {
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "data");
 }
+
+/// A job whose host reads the welcome and nothing after it: the stdout pipe is
+/// full before the run starts, so the first frame of the run blocks.
+fn deaf(parameters: Value, deadline: i64) -> (std::process::Child, std::io::PipeReader) {
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(ENGINE)
+        .args(["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    writeln!(stdin, "{}", hello()).unwrap();
+    // Byte by byte, so that nothing after the welcome is consumed.
+    let mut byte = [0];
+    while byte != *b"\n" {
+        reader.read_exact(&mut byte).unwrap();
+    }
+    let mut filler = writer;
+    // Blocks once the pipe is full and ends when the reader is dropped.
+    std::thread::spawn(move || {
+        let _ = filler.write_all(&vec![b' '; 4 << 20]);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut run_start = run_start(manifest(), parameters);
+    run_start["deadline_utc"] = utc(deadline).into();
+    writeln!(child.stdin.as_mut().unwrap(), "{run_start}").unwrap();
+    (child, reader)
+}
+
+fn exits_within(child: &mut std::process::Child, limit: Duration) -> Option<i32> {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[test]
+fn a_signal_ends_a_run_whose_host_stopped_reading() {
+    // A run in progress, and a refusal that is written after the run.
+    for action in ["ownership_verify", "scan_everything"] {
+        let (mut child, _reader) = deaf(json!({ "action": action }), 60);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "{action}");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        let code = exits_within(&mut child, Duration::from_millis(1500));
+        assert_eq!(code, Some(1), "{action}");
+    }
+}
+
+#[test]
+fn the_deadline_ends_a_run_whose_host_stopped_reading() {
+    for action in ["ownership_verify", "scan_everything"] {
+        let (mut child, _reader) = deaf(json!({ "action": action }), 2);
+        let code = exits_within(&mut child, Duration::from_millis(4000));
+        assert_eq!(code, Some(1), "{action}");
+    }
+}

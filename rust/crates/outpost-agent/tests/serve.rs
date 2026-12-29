@@ -297,3 +297,46 @@ fn a_ping_before_the_run_is_answered() {
     let (_, frames) = provider.finish();
     committed(&frames);
 }
+
+/// A host that reads the welcome and nothing after it cannot hold the agent
+/// past the deadline of the job.
+#[test]
+fn the_deadline_ends_a_job_whose_host_stopped_reading() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_outpost-agent"))
+        .args(["serve", "--stdio"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", hello()).unwrap();
+    // Byte by byte, so that nothing after the welcome is consumed.
+    let mut byte = [0];
+    while byte != *b"\n" {
+        reader.read_exact(&mut byte).unwrap();
+    }
+    let mut filler = writer;
+    // Blocks once the pipe is full and ends when the reader is dropped.
+    std::thread::spawn(move || {
+        let _ = filler.write_all(&vec![b' '; 4 << 20]);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut run_start = run_start(json!({"module": "self-test"}));
+    run_start["deadline_utc"] = utc(2).into();
+    writeln!(stdin, "{run_start}").unwrap();
+
+    let started = Instant::now();
+    let mut status = None;
+    while status.is_none() && started.elapsed() < Duration::from_millis(4000) {
+        status = child.try_wait().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(status.and_then(|status| status.code()), Some(1));
+}

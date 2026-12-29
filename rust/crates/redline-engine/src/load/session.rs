@@ -152,7 +152,9 @@ pub(crate) async fn run(job: &Job) -> Result<CommitOutcome, Failure> {
             Model::ArrivalRate { .. } => "arrival_rate",
         },
         "own_proxy": running.is_some(),
+        "websocket": plan.websocket.is_some(),
     });
+    let websocket = plan.websocket.is_some();
     let target = plan.authority();
     job.session
         .progress(
@@ -196,8 +198,11 @@ pub(crate) async fn run(job: &Job) -> Result<CommitOutcome, Failure> {
         job,
         &target,
         summary,
-        totals,
-        completed,
+        Measured {
+            totals,
+            websocket,
+            completed,
+        },
         dropped.load(std::sync::atomic::Ordering::Relaxed),
     )?;
     job.session
@@ -210,46 +215,70 @@ pub(crate) async fn run(job: &Job) -> Result<CommitOutcome, Failure> {
     })
 }
 
-/// What the run proves about the target. An aborted run is never a pass.
-fn verdict(job: &Job, totals: &Totals, completed: bool) -> (CoverageStatus, Option<String>) {
-    let failures = format!(
-        "{} target errors, {} of them timeouts, in {} requests",
-        totals.target_errors, totals.timeouts, totals.requests
-    );
+/// What a run observed.
+struct Measured {
+    totals: Totals,
+    /// The scenario asks for a WebSocket next to its HTTP steps.
+    websocket: bool,
+    completed: bool,
+}
+
+type Verdict = (CoverageStatus, Option<String>);
+
+/// What the run proves about one part of the scenario. An aborted run is never
+/// a pass, and neither is a part that was not observed.
+fn verdict(job: &Job, run: &Measured, errors: Option<String>, unseen: Option<&str>) -> Verdict {
+    let no_data = |reason: String| (CoverageStatus::NoData, Some(reason));
     if let Some(reason) = job.cancelled_reason() {
-        (
-            CoverageStatus::NoData,
-            Some(format!("the run was cancelled: {reason}")),
-        )
-    } else if totals.proxy_errors > 0 {
-        (
-            CoverageStatus::NoData,
-            Some("the proxy failed or was stopped, so the run was aborted".to_owned()),
-        )
-    } else if totals.target_errors > 0 {
-        (CoverageStatus::Fail, Some(failures))
-    } else if completed {
-        (CoverageStatus::Pass, None)
+        no_data(format!("the run was cancelled: {reason}"))
+    } else if run.totals.proxy_errors > 0 {
+        no_data("the proxy failed or was stopped, so the run was aborted".to_owned())
+    } else if let Some(errors) = errors {
+        (CoverageStatus::Fail, Some(errors))
+    } else if !run.completed {
+        no_data("the run was aborted before its planned end".to_owned())
+    } else if let Some(unseen) = unseen {
+        no_data(unseen.to_owned())
     } else {
-        (
-            CoverageStatus::NoData,
-            Some("the run was aborted before its planned end".to_owned()),
-        )
+        (CoverageStatus::Pass, None)
     }
+}
+
+/// The verdict of the whole scenario and, if it has one, of its WebSocket. A
+/// failed or silent WebSocket never inherits the pass of the HTTP steps.
+fn verdicts(job: &Job, run: &Measured) -> (Verdict, Option<Verdict>) {
+    let totals = &run.totals;
+    let http = (totals.target_errors > 0).then(|| {
+        format!(
+            "{} target errors, {} of them timeouts, in {} requests",
+            totals.target_errors, totals.timeouts, totals.requests
+        )
+    });
+    let socket = (totals.ws_errors > 0).then(|| {
+        format!(
+            "{} WebSocket errors, {} messages received",
+            totals.ws_errors, totals.ws_messages
+        )
+    });
+    let unseen =
+        (run.websocket && totals.ws_messages == 0).then_some("the WebSocket delivered no message");
+    let websocket = run
+        .websocket
+        .then(|| verdict(job, run, socket.clone(), unseen));
+    (verdict(job, run, http.or(socket), unseen), websocket)
 }
 
 fn publish(
     job: &Job,
     target: &str,
     mut summary: serde_json::Value,
-    totals: Totals,
-    completed: bool,
+    run: Measured,
     dropped: u64,
 ) -> Result<(), Failure> {
-    let (status, reason) = verdict(job, &totals, completed);
-    summary["completed"] = completed.into();
+    let (whole, websocket) = verdicts(job, &run);
+    summary["completed"] = run.completed.into();
     summary["metrics_dropped"] = dropped.into();
-    summary["totals"] = json!(totals);
+    summary["totals"] = json!(run.totals);
     let evidence_id = job
         .session
         .evidence(
@@ -257,14 +286,21 @@ fn publish(
             summary.to_string().as_bytes(),
         )
         .map_err(Failure::output)?;
-    job.session
-        .coverage(CoverageInput {
-            coverage_ref: &format!("host:{target}#load"),
-            status,
-            // No sandbox takes part: the load generator goes through the proxy.
-            guarantee_level: GuaranteeLevel::None,
-            reason: reason.as_deref(),
-            evidence_id: Some(&evidence_id),
-        })
-        .map_err(Failure::output)
+    let parts = [("load", Some(whole)), ("load-websocket", websocket)];
+    for (part, verdict) in parts {
+        let Some((status, reason)) = verdict else {
+            continue;
+        };
+        job.session
+            .coverage(CoverageInput {
+                coverage_ref: &format!("host:{target}#{part}"),
+                status,
+                // No sandbox takes part: the load generator uses the proxy.
+                guarantee_level: GuaranteeLevel::None,
+                reason: reason.as_deref(),
+                evidence_id: Some(&evidence_id),
+            })
+            .map_err(Failure::output)?;
+    }
+    Ok(())
 }
