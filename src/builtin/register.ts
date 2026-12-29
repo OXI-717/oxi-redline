@@ -40,15 +40,21 @@ export interface Registration {
   approval: string;
 }
 
+/** A foreign or damaged `package.json` above the plugin must not stop it from loading. */
+function packageName(manifest: string): unknown {
+  try {
+    return (parseJson(manifest) as { name?: unknown } | null)?.name;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The installed plugin that holds this code, or null. */
 export async function findPluginRoot(moduleUrl: string): Promise<string | null> {
   let directory = dirname(fileURLToPath(moduleUrl));
   for (;;) {
     const manifest = await readFile(join(directory, "package.json"), "utf8").catch(() => null);
-    if (manifest !== null) {
-      const document = parseJson(manifest) as { name?: unknown };
-      if (document.name === PACKAGE_NAME) return directory;
-    }
+    if (manifest !== null && packageName(manifest) === PACKAGE_NAME) return directory;
     const parent = dirname(directory);
     if (parent === directory) return null;
     directory = parent;
