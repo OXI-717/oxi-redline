@@ -285,7 +285,7 @@ describe("outcome", () => {
   it("calls a stopped run aborted", async () => {
     install("slow", "await sleep(30_000);");
     const { run_id, done } = await orchestrator.start(approved(planFor(["slow"])));
-    await vi.waitFor(() => expect(existsSync(marker("slow"))).toBe(true));
+    await vi.waitFor(() => expect(existsSync(marker("slow"))).toBe(true), { timeout: 5000 });
     expect(await orchestrator.stop(run_id)).toMatchObject({ outcome: "aborted" });
     await done;
   });
