@@ -619,6 +619,7 @@ export async function runSchemathesisAdapter(
   const resolved = await resolveOpenApiRefs(options.schemaDocument, {
     allowedHosts: options.allowedHosts,
     fetchDocument: options.fetchDocument,
+    proxyUrl: options.proxyUrl,
   });
   const directory = await mkdtemp(join(tmpdir(), "redline-openapi-"));
   try {

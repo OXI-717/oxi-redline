@@ -853,3 +853,34 @@ async fn the_own_proxy_is_watched_and_its_kill_switch_aborts_the_run() {
     assert!(at.elapsed() < Duration::from_secs(1));
     assert!(count(&samples, "proxy_errors") <= 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupt_before_the_first_poll_is_not_lost() {
+    const CHILD: &str = "REDLINE_TEST_EARLY_INTERRUPT";
+    if std::env::var_os(CHILD).is_some() {
+        let interrupt = termination_signals().unwrap();
+        let pid = std::process::id().to_string();
+        let kill = std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status();
+        assert!(kill.unwrap().success());
+        tokio::time::timeout(Duration::from_secs(5), interrupt)
+            .await
+            .unwrap();
+        return;
+    }
+    // In its own process: an unhandled signal would end the whole test run.
+    let module = module_path!().split_once("::").unwrap().1;
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(format!(
+            "{module}::an_interrupt_before_the_first_poll_is_not_lost"
+        ))
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{}: {stdout}", child.status);
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}

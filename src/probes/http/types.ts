@@ -67,6 +67,13 @@ export interface SessionRevocationSpec extends ProbeBase {
   block: { method: HttpMethod; path: string; body?: unknown; headers?: Record<string, string> };
   adminSession?: SessionCredential;
   restore?: { method: HttpMethod; path: string; body?: unknown; headers?: Record<string, string> };
+  /**
+   * How to read, with GET, whether the account is blocked: a JSON object whose
+   * `field` equals `blockedValue` after the block and differs before it. Read
+   * with the admin session when there is one. Without this contract a session
+   * that survives stays unproven.
+   */
+  confirm?: { path: string; field: string; blockedValue: unknown; headers?: Record<string, string> };
   expectRevokedStatuses?: readonly number[];
 }
 

@@ -28,6 +28,15 @@ const SENSITIVE_RATE_LIMIT_PATTERN =
 const PRIVATE_ALLOW_PATTERN =
   /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1|fc|fd|fe80:)/i;
 
+/** The text of `\x`: nginx keeps the backslash in front of anything it does not unescape. */
+function unescaped(next: string): string {
+  if (next === '"' || next === "'" || next === "\\") return next;
+  if (next === "t") return "\t";
+  if (next === "r") return "\r";
+  if (next === "n") return "\n";
+  return `\\${next}`;
+}
+
 function tokenizeNginx(content: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
@@ -71,7 +80,8 @@ function tokenizeNginx(content: string): Token[] {
       while (i < content.length && content[i] !== quote) {
         if (content[i] === "\\" && i + 1 < content.length) {
           i += 1;
-          value += content[i]!;
+          if (content[i] === "\n") line += 1;
+          value += unescaped(content[i]!);
         } else {
           if (content[i] === "\n") line += 1;
           value += content[i]!;
@@ -91,7 +101,8 @@ function tokenizeNginx(content: string): Token[] {
       }
       if (curr === "\\" && i + 1 < content.length) {
         i += 1;
-        value += content[i]!;
+        if (content[i] === "\n") line += 1;
+        value += unescaped(content[i]!);
       } else {
         value += curr;
       }
@@ -184,12 +195,143 @@ function hasLimitReq(directives: readonly NginxDirective[]): boolean {
   return directives.some((d) => d.name === "limit_req" && d.args.length >= 1);
 }
 
-function locationTargetPath(dir: NginxDirective): string {
-  if (dir.args.length === 0) return "";
-  if (dir.args.length >= 2 && (dir.args[0] === "=" || dir.args[0] === "~" || dir.args[0] === "~*" || dir.args[0] === "^~")) {
-    return dir.args[1]!;
+const MAX_REGEX_PATHS = 64;
+const MAX_REGEX_LENGTH = 256;
+const STATIC_EXTENSIONS = new Set(
+  "avif bmp css eot gif ico jpeg jpg js map mjs mp4 otf png svg ttf webm webp woff woff2".split(" "),
+);
+const STATIC_SUFFIX_RE = /\\\.(\([^()]*\)|[a-z0-9?]+)\$$/i;
+const PASS_DIRECTIVE_RE = /_pass$/;
+
+/**
+ * Every string a small regular expression can match, or null when it uses more
+ * than anchors, literals, escaped punctuation, `?` and alternation groups.
+ */
+function enumerateRegex(pattern: string): string[] | null {
+  if (pattern.length > MAX_REGEX_LENGTH) return null;
+  let pos = 0;
+
+  const alternation = (depth: number): string[] | null => {
+    const all: string[] = [];
+    for (;;) {
+      const branch = sequence(depth);
+      if (branch === null) return null;
+      all.push(...branch);
+      if (all.length > MAX_REGEX_PATHS) return null;
+      if (pattern[pos] !== "|") return all;
+      pos += 1;
+    }
+  };
+
+  const sequence = (depth: number): string[] | null => {
+    let paths = [""];
+    if (depth === 0 && pattern[pos] === "^") pos += 1;
+    while (pos < pattern.length && pattern[pos] !== "|" && pattern[pos] !== ")") {
+      const ch = pattern[pos]!;
+      let atom: string[];
+      if (ch === "$") {
+        pos += 1;
+        // Only a `$` that ends its branch is read.
+        return pos === pattern.length || pattern[pos] === "|" || pattern[pos] === ")" ? paths : null;
+      } else if (ch === "(") {
+        pos += 1;
+        if (pattern.startsWith("?:", pos)) pos += 2;
+        const inner = alternation(depth + 1);
+        if (inner === null || pattern[pos] !== ")") return null;
+        pos += 1;
+        atom = inner;
+      } else if (ch === "\\") {
+        const next = pattern[pos + 1];
+        if (next === undefined || /[A-Za-z0-9]/.test(next)) return null;
+        pos += 2;
+        atom = [next];
+      } else if (/[.*+?[\]{}^]/.test(ch)) {
+        return null;
+      } else {
+        pos += 1;
+        atom = [ch];
+      }
+      if (pattern[pos] === "?") {
+        pos += 1;
+        atom = ["", ...atom];
+      }
+      if (paths.length * atom.length > MAX_REGEX_PATHS) return null;
+      paths = paths.flatMap((head) => atom.map((tail) => head + tail));
+    }
+    return paths;
+  };
+
+  const paths = alternation(0);
+  return paths !== null && pos === pattern.length ? paths : null;
+}
+
+/** The branches of the top-level `|` of a regex, or null when its brackets do not balance. */
+function topLevelBranches(pattern: string): string[] | null {
+  const branches: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") i += 1;
+    else if (inClass) inClass = ch !== "]";
+    else if (ch === "[") inClass = true;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === "|" && depth === 0) {
+      branches.push(pattern.slice(start, i));
+      start = i + 1;
+    }
   }
-  return dir.args[0]!;
+  if (depth !== 0 || inClass) return null;
+  branches.push(pattern.slice(start));
+  return branches;
+}
+
+/** A regex whose every branch only matches files by a static extension. */
+function matchesStaticFilesOnly(pattern: string): boolean {
+  return (
+    topLevelBranches(pattern)?.every((branch) => {
+      const suffix = STATIC_SUFFIX_RE.exec(branch);
+      const extensions = suffix === null ? null : enumerateRegex(suffix[1]!);
+      return extensions !== null && extensions.every((extension) => STATIC_EXTENSIONS.has(extension.toLowerCase()));
+    }) ?? false
+  );
+}
+
+function forwardsRequests(directives: readonly NginxDirective[]): boolean {
+  return directives.some((d) => PASS_DIRECTIVE_RE.test(d.name) || forwardsRequests(d.children));
+}
+
+interface LocationTarget {
+  /** The path or regex as written. */
+  path: string;
+  /** Paths the exposure checks run on. */
+  candidates: string[];
+  /** A regex whose matches are unknown: it can fail a check but never pass it. */
+  unread: boolean;
+}
+
+function locationTarget(dir: NginxDirective): LocationTarget {
+  const first = dir.args[0] ?? "";
+  // nginx also accepts the modifier without a space: `~^/path`.
+  const joined = /^(~\*|~(?!\*))(.+)$/.exec(first);
+  const modifier = joined ? joined[1]! : ["=", "~", "~*", "^~"].includes(first) && dir.args.length >= 2 ? first : null;
+  const path = joined ? joined[2]! : modifier === null ? first : dir.args[1]!;
+  if (modifier !== "~" && modifier !== "~*") return { path, candidates: [path], unread: false };
+
+  const paths = enumerateRegex(path);
+  if (paths !== null && paths.every((candidate) => candidate.startsWith("/"))) {
+    return { path, candidates: paths, unread: false };
+  }
+  if (matchesStaticFilesOnly(path) && !forwardsRequests(dir.children)) return { path, candidates: [], unread: false };
+  // The branches that can be listed are still checked next to the text as written.
+  const listed = (topLevelBranches(path) ?? [])
+    .flatMap((branch) => enumerateRegex(branch) ?? [])
+    .filter((candidate) => candidate.startsWith("/"));
+  return { path, candidates: [path.replace(/\\(.)/g, "$1"), ...listed], unread: true };
 }
 
 function isRestrictedLocation(blockDirectives: readonly NginxDirective[], parentDirectives: readonly NginxDirective[]): boolean {
@@ -337,6 +479,8 @@ export function auditNginxConfig(
   const lines = sanitizePreservingLines(content).split(/\r?\n/);
   const ast = parseNginxConfig(content);
   const drafts: FindingDraft[] = [];
+  /** Lines of unrestricted regex locations whose matches could not be listed. */
+  const unreadRegexLines: number[] = [];
 
   const httpBlocks = ast.filter((d) => d.name === "http");
   const topServers = ast.filter((d) => d.name === "server");
@@ -369,7 +513,8 @@ export function auditNginxConfig(
     ): void => {
       for (const dir of directives) {
         if (dir.name === "location") {
-          const targetPath = locationTargetPath(dir);
+          const target = locationTarget(dir);
+          const targetPath = target.path;
           const locLabel = `location ${targetPath || "(empty)"}`;
           const locHeaders = effectiveHeaders(parentHdrs, dir.children);
           const locHasLimit = parentHasLimit || hasLimitReq(dir.children);
@@ -382,8 +527,10 @@ export function auditNginxConfig(
             checkSecurityHeaders(locHeaders, tlsEnabled, normPath, locLabel, dir.line, lines, asset, drafts);
           }
 
+          if (target.unread && !isRestrictedLocation(dir.children, ancestors)) unreadRegexLines.push(dir.line);
+
           // Check exposed OpenAPI / Swagger / docs endpoints
-          if (DOCS_PATH_PATTERN.test(targetPath) && !isRestrictedLocation(dir.children, ancestors)) {
+          if (target.candidates.some((p) => DOCS_PATH_PATTERN.test(p)) && !isRestrictedLocation(dir.children, ancestors)) {
             drafts.push({
               attackClass: "config/exposed-api-docs",
               asset,
@@ -401,7 +548,7 @@ export function auditNginxConfig(
 
           // Check missing limit_req on sensitive auth / OTP routes
           if (
-            SENSITIVE_RATE_LIMIT_PATTERN.test(targetPath) &&
+            target.candidates.some((p) => SENSITIVE_RATE_LIMIT_PATTERN.test(p)) &&
             !locHasLimit &&
             !isRestrictedLocation(dir.children, ancestors)
           ) {
@@ -449,12 +596,14 @@ export function auditNginxConfig(
   const topLocations = ast.filter((d) => d.name === "location");
   if (topLocations.length > 0 && httpBlocks.length === 0 && topServers.length === 0) {
     for (const dir of topLocations) {
-      const targetPath = locationTargetPath(dir);
+      const target = locationTarget(dir);
+      const targetPath = target.path;
       const locLabel = `location ${targetPath || "(empty)"}`;
       const locHeaders = effectiveHeaders(rootHeaders, dir.children);
       const locHasLimit = rootHasLimitReq || hasLimitReq(dir.children);
       checkCorsPair(locHeaders, normPath, locLabel, lines, asset, drafts);
-      if (DOCS_PATH_PATTERN.test(targetPath) && !isRestrictedLocation(dir.children, ast)) {
+      if (target.unread && !isRestrictedLocation(dir.children, ast)) unreadRegexLines.push(dir.line);
+      if (target.candidates.some((p) => DOCS_PATH_PATTERN.test(p)) && !isRestrictedLocation(dir.children, ast)) {
         drafts.push({
           attackClass: "config/exposed-api-docs",
           asset,
@@ -469,7 +618,11 @@ export function auditNginxConfig(
           commandArgv: ["redline-config-nginx", "--file", normPath],
         });
       }
-      if (SENSITIVE_RATE_LIMIT_PATTERN.test(targetPath) && !locHasLimit && !isRestrictedLocation(dir.children, ast)) {
+      if (
+        target.candidates.some((p) => SENSITIVE_RATE_LIMIT_PATTERN.test(p)) &&
+        !locHasLimit &&
+        !isRestrictedLocation(dir.children, ast)
+      ) {
         drafts.push({
           attackClass: "config/missing-rate-limit",
           asset,
@@ -490,15 +643,20 @@ export function auditNginxConfig(
   const findings = built.map((b) => b.finding);
   const evidence = built.map((b) => b.evidence);
 
-  // An included file is never read here, so its directives are unknown.
-  const unread = hasInclude(ast);
-  const status = findings.length > 0 ? "fail" : ast.length === 0 || unread ? "no_data" : "pass";
+  const unchecked = [
+    // An included file is never read here, so its directives are unknown.
+    ...(hasInclude(ast) ? ["nginx configuration uses include directives whose files were not read"] : []),
+    ...(unreadRegexLines.length > 0
+      ? [`the paths of the regex location at line ${unreadRegexLines.join(", ")} were not read`]
+      : []),
+  ];
+  const status = findings.length > 0 ? "fail" : ast.length === 0 || unchecked.length > 0 ? "no_data" : "pass";
   const reason =
     status === "fail"
       ? `detected ${findings.length} nginx configuration issue(s)`
       : ast.length === 0
         ? "nginx configuration file contained no parseable directives"
-        : "nginx configuration uses include directives whose files were not read";
+        : unchecked.join("; ");
 
   const coverage = [
     buildCoverageEntry(

@@ -136,6 +136,8 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
   let afterExchange: HttpExchange | null = null;
   let after: Record<string, unknown> | null = null;
   let confirmed = false;
+  /** The endpoint accepted a write of this session: the positive control of a refusal. */
+  let writeAccepted = false;
   let cleanup: ProbeCleanup = { attempted: false, restored: false, detail: null };
   try {
     mutationExchange = await sendHttp({
@@ -183,6 +185,8 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
       const verifyExchange = await read();
       const verified = parseObject(verifyExchange);
       restored = verified !== null && sameJson(verified[spec.field], original);
+      const status = rollbackExchange.response?.status ?? 0;
+      writeAccepted = restored && isSuccess(status) && status !== 202;
       cleanup = {
         attempted: true,
         restored,
@@ -242,6 +246,17 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
   }
   const response = mutationExchange.response;
   if (response !== null && !response.truncated && REJECTION_STATUSES.includes(response.status)) {
+    // An endpoint that refuses every write says nothing about this field.
+    if (!writeAccepted) {
+      return {
+        kind: "mass-assignment",
+        verdict: "blocked",
+        reason: `status ${mutationStatus} does not show a refusal of the field: no write of the original value was accepted`,
+        exchanges,
+        details,
+        cleanup,
+      };
+    }
     return {
       kind: "mass-assignment",
       verdict: "refuted",

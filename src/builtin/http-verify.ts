@@ -57,6 +57,9 @@ const checkSchema = z.discriminatedUnion("kind", [
     block: step,
     adminSession: session.optional(),
     restore: step.optional(),
+    confirm: z
+      .strictObject({ path: z.string(), field: z.string(), blockedValue: z.unknown(), headers: headers.optional() })
+      .optional(),
     expectRevokedStatuses: statuses,
   }),
   z.strictObject({
@@ -124,6 +127,7 @@ function requestsOf(check: SpecCheck): Requests {
           ["GET", check.checkPath],
           [check.block.method, check.block.path],
           ...(check.restore === undefined ? [] : [[check.restore.method, check.restore.path] as [string, string]]),
+          ...(check.confirm === undefined ? [] : [["GET", check.confirm.path] as [string, string]]),
         ],
         payload: "request with a session after it was blocked",
         title: "A blocked session keeps access",

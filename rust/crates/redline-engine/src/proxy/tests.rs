@@ -1857,3 +1857,45 @@ fn a_load_tunnel_lasts_for_the_rest_of_the_window_without_a_byte_cap() {
     assert_eq!(lifetime, Duration::from_secs(300));
     assert_eq!(bytes, 64 * 1024 * 1024);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_proxy_keeps_an_interrupt_that_arrives_before_it_is_awaited() {
+    const CHILD: &str = "REDLINE_TEST_EARLY_PROXY_INTERRUPT";
+    if std::env::var_os(CHILD).is_some() {
+        let manifest = manifest_ports("dast-passthrough", "lab-web", &[8443], 100, &["GET"]);
+        let proxy = start_proxy(
+            config(manifest, "run_00000001", None),
+            options(
+                "lab-web",
+                vec![IpAddr::from([127, 0, 0, 1])],
+                true,
+                Vec::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        // The proxy command reports `ready` here, before it starts waiting.
+        let pid = std::process::id().to_string();
+        let kill = std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status();
+        assert!(kill.unwrap().success());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), proxy.wait_with_signals())
+            .await
+            .unwrap();
+        assert_eq!(outcome.reason, "signal");
+        return;
+    }
+    // In its own process: an unhandled signal would end the whole test run.
+    let module = module_path!().split_once("::").unwrap().1;
+    let name = format!("{module}::a_proxy_keeps_an_interrupt_that_arrives_before_it_is_awaited");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", &name])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{}: {stdout}", child.status);
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}

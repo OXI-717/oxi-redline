@@ -38,6 +38,8 @@ import type {
 } from "./types";
 
 const DEFAULT_BLOCKING_SEVERITIES: readonly Severity[] = ["critical", "high"];
+/** Format and default-ignorable characters: zero-width, soft hyphen, byte order mark, word joiner. */
+const INVISIBLE_CHARACTERS = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 // A minified line can be far longer than the contract allows for one payload.
 const MAX_LEAD_SNIPPET_CHARACTERS = 4096;
 const MAX_LEAD_MESSAGE_CHARACTERS = 2048;
@@ -455,10 +457,14 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
             .filter(Boolean)
             .join("\n---\n");
 
+          // Invisible characters go first: `[IN\u200bST]` is a control token once they are gone.
+          const visible =
+            `Title: ${finding.title}\nLocation: ${finding.location}\nPayload: ${finding.normalized_payload}\nEvidence:\n${evdTexts}`.replace(
+              INVISIBLE_CHARACTERS,
+              "",
+            );
           const untrustedLead = wrapUntrustedScannerOutput(
-            neutralizeModelTokens(
-              `Title: ${finding.title}\nLocation: ${finding.location}\nPayload: ${finding.normalized_payload}\nEvidence:\n${evdTexts}`,
-            ),
+            neutralizeModelTokens(visible),
             `finding:${finding.attack_class}`,
           );
 

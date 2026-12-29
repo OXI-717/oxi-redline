@@ -305,6 +305,17 @@ mod tests {
     }
 
     #[test]
+    fn pgp_private_key_blocks_are_redacted() {
+        // Assembled in parts so that no key header is stored in the repository.
+        let begin = ["-----BEGIN PGP", "PRIVATE KEY BLOCK-----"].join(" ");
+        let end = ["-----END PGP", "PRIVATE KEY BLOCK-----"].join(" ");
+        let input = format!("before\n{begin}\n\n{MARKER}\n=Ab1d\n{end}\nafter");
+        let output = sanitize_before_hash(&input);
+        assert_eq!(output, "before\n[REDACTED:private-key]\nafter");
+        assert_eq!(sanitize_before_hash(&output), output);
+    }
+
+    #[test]
     fn base64_round_trips_and_is_strict() {
         for length in 0..70u8 {
             let bytes: Vec<u8> = (0..length).map(|value| value.wrapping_mul(37)).collect();

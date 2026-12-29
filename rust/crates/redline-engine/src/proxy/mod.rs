@@ -375,6 +375,7 @@ pub struct RunningProxy {
     pub run_id: String,
     state: Arc<ControlState>,
     task: tokio::task::JoinHandle<ProxyOutcome>,
+    signals: ShutdownSignals,
 }
 
 impl RunningProxy {
@@ -402,14 +403,17 @@ impl RunningProxy {
     /// gracefully.
     pub async fn wait_with_signals(self) -> ProxyOutcome {
         let Self {
-            state, mut task, ..
+            state,
+            mut task,
+            signals,
+            ..
         } = self;
         tokio::select! {
             result = &mut task => result.unwrap_or(ProxyOutcome {
                 aborted: true,
                 reason: "proxy task failed".to_owned(),
             }),
-            _ = shutdown_signal() => {
+            _ = signals.received() => {
                 state.stop("signal");
                 task.await.unwrap_or(ProxyOutcome {
                     aborted: true,
@@ -469,6 +473,9 @@ pub async fn start_proxy(
             .verify_ownership_pinned(verifier, now_instant())
             .map_err(|error| error.to_string())?;
     }
+    // Installed here so that a signal is held from before `ready` is reported,
+    // and after the ownership check so that an interrupt still ends a slow one.
+    let signals = ShutdownSignals::install()?;
     // B3: verified addresses are the only ones the proxy will dial.
     let resolver: Arc<dyn HostResolver> = Arc::new(PinnedResolver::for_gate(
         &gate,
@@ -716,6 +723,7 @@ pub async fn start_proxy(
         run_id: config.run_id,
         state: control,
         task,
+        signals,
     })
 }
 
@@ -1522,25 +1530,43 @@ pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-#[cfg(unix)]
-async fn shutdown_signal() {
-    let mut terminate =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = async {
-            if let Some(signal) = terminate.as_mut() {
-                signal.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {}
-    }
+/// The handlers of the signals that stop a proxy. They are installed when the
+/// value is made, not on the first wait, so a signal in between is kept.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
 }
 
-#[cfg(not(unix))]
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+impl ShutdownSignals {
+    #[cfg(unix)]
+    fn install() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let install = |kind| signal(kind).map_err(|error| format!("signal handler: {error}"));
+        Ok(Self {
+            terminate: install(SignalKind::terminate())?,
+            interrupt: install(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn install() -> Result<Self, String> {
+        Ok(Self {})
+    }
+
+    #[cfg(unix)]
+    async fn received(mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn received(self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Relays bytes in both directions with a hard byte cap, a lifetime deadline

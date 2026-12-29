@@ -1,13 +1,14 @@
 import { mergeHeaders, normalizeHeaders, sendHttp, validateBaseUrl, validatePath } from "../client";
 import type { HttpExchange, ProbeOutcome, WebhookSignatureSpec } from "../types";
 import { ProbeError } from "../types";
-import { isSuccess, jsonBody, nonexistentPathControl, statusList } from "./shared";
+import { isSuccess, jsonBody, nonexistentPathControl, siblingPath, statusList } from "./shared";
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 /**
  * An unsigned webhook event must be rejected with 401. Signature-like headers
- * are stripped from the request so the event is provably unsigned.
+ * are stripped from the request so the event is provably unsigned. A gateway
+ * that rejects every path alike says nothing about the signature check.
  */
 export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Promise<ProbeOutcome> {
   validateBaseUrl(spec.baseUrl, spec.allowedHosts);
@@ -63,6 +64,20 @@ export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Prom
     };
   }
   if (rejectStatuses.includes(status)) {
+    const elsewhere = await sendHttp({ ...unsigned, path: siblingPath(spec.path) });
+    exchanges.push(elsewhere);
+    if (elsewhere.response === null || elsewhere.response.status === status) {
+      return {
+        kind: "webhook-signature",
+        verdict: "blocked",
+        reason:
+          elsewhere.response === null
+            ? "the request to a nonexistent path got no answer"
+            : `a nonexistent path was rejected with status ${status} too, so the signature check was not reached`,
+        exchanges,
+        details,
+      };
+    }
     return {
       kind: "webhook-signature",
       verdict: "refuted",

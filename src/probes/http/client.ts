@@ -109,6 +109,21 @@ export function buildTargetUrl(baseUrl: string, allowedHosts: readonly string[],
 
 /** Refusals the scope proxy answers itself. They say nothing about the target. */
 const PROXY_RATE_LIMIT_BODY = /^429 (?:connection|request) rate limit exceeded\n$/;
+const ONE_LINE = /^[^\r\n]+\n$/;
+
+/**
+ * Whether the scope proxy, not the target, wrote this answer. It refuses in two
+ * shapes: `<status> <reason>` in plain text, and inside an intercepted tunnel a
+ * bare `<reason>` line with its run header and no content type. A 429 is left to
+ * the exact rate-limit text: targets send that status themselves.
+ */
+function refusedByProxy(status: number, body: string, headers: Record<string, string>): boolean {
+  if (status === 407) return true;
+  if (status < 400 || !ONE_LINE.test(body)) return false;
+  const contentType = headers["content-type"];
+  if (contentType === undefined) return headers["x-oxi-redline-run"] !== undefined;
+  return status !== 429 && contentType === "text/plain; charset=utf-8" && body.startsWith(`${status} `);
+}
 
 /** The verifier never talks to a target directly: without a proxy it does not start. */
 export function validateProxyUrl(value: string | undefined | null): URL {
@@ -225,6 +240,10 @@ export async function sendHttp(options: SendOptions): Promise<HttpExchange> {
         const text = Buffer.concat(chunks).toString("utf8");
         if (status === 429 && PROXY_RATE_LIMIT_BODY.test(text)) {
           finish(null, "proxy_rate_limited");
+          return;
+        }
+        if (refusedByProxy(status, text, responseHeaders)) {
+          finish(null, "proxy_refused");
           return;
         }
         finish({ status, headers: responseHeaders, body: text, truncated }, null);

@@ -481,6 +481,11 @@ async function runGitleaksWithTrustedPaths(
     return gitleaksFailure(options, "no_data", `gitleaks output could not be parsed: ${error instanceof Error ? error.message : "invalid JSON"}`, null, capturedAt);
   }
 
+  // Exit code 1 means leaks OR an error. Without a leak in the report it was an error.
+  if (res.exitCode === 1 && matches.length === 0) {
+    return gitleaksFailure(options, "no_data", `gitleaks exited with code 1 but reported no leak: ${sanitizeField(res.stderr, 256)}`, null, capturedAt);
+  }
+
   // Normalize host-specific argv values before recording evidence: the scan
   // root, the trusted config and the ignore dir are all machine-local.
   const sanitizedCommandArgv = argv.map((arg) => {

@@ -29,7 +29,7 @@ const binary = () => join(directory, "nuclei");
 describe("scanner binary pin", () => {
   it("runs a private copy of exactly the pinned bytes", async () => {
     const pinned = await pinScannerBinary("nuclei", binary(), { nuclei: ["0".repeat(64), sha] }, staging);
-    expect(pinned).toEqual({ path: join(staging, "nuclei"), sha256: sha });
+    expect(pinned).toEqual({ path: join(staging, "nuclei"), sha256: sha, covers: "entry-point" });
     writeFileSync(binary(), "#!/bin/sh\necho swapped\n");
     expect(readFileSync(pinned.path, "utf8")).toBe(content);
     expect(statSync(pinned.path).mode & 0o777).toBe(0o500);

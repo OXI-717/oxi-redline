@@ -206,13 +206,8 @@ rules:
           @$APP.$METHOD($PATH, ...)
           def $FUNC(..., $USER=Security(require_role, ...), ...):
               ...
-      - pattern-not: |
-          @login_required
-          @$APP.$METHOD($PATH, ...)
-          def $FUNC(...):
-              ...
-      - pattern-not: |
-          @$APP.$METHOD($PATH, ...)
-          @login_required
-          def $FUNC(...):
-              ...
+      # A guard decorator counts only BELOW the route decorator: the framework
+      # registers the function as wrapped by the decorators under it. Opengrep
+      # matches decorators in any order, so the order is checked on the text:
+      # between the two only further decorators, comments and blank lines.
+      - pattern-not-regex: '@[A-Za-z_][\w.]*\.(?:post|put|patch|delete)\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\)[ \t]*(?:#[^\n]*)?\r?\n(?:[ \t]*(?:(?:#|@)[^\n]*)?\r?\n)*?[ \t]*@login_required\b'

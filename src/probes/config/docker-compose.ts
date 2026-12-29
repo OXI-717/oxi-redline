@@ -67,7 +67,10 @@ const SENSITIVE_DB_PORTS = new Map<number, string>([
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
 const PORT_RANGE_RE = /^(\d+)-(\d+)$/;
-const MAX_RANGE_EXPANSION = 4096;
+const MAX_PORT = 65535;
+/** Boolean spellings of YAML 1.1, which compose still reads. */
+const YAML_TRUE = new Set(["true", "yes", "on", "y"]);
+const YAML_FALSE = new Set(["false", "no", "off", "n"]);
 
 function stripYamlComment(line: string): string {
   let inSingle = false;
@@ -138,13 +141,11 @@ function parsePortPart(rawPart: string): PortPart {
   if (rangeMatch) {
     const start = Number(rangeMatch[1]);
     const end = Number(rangeMatch[2]);
-    if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= MAX_RANGE_EXPANSION) {
-      return { port: start, range: { start, end } };
-    }
+    if (start >= 1 && end >= start && end <= MAX_PORT) return { port: start, range: { start, end } };
     return { port: null, range: null };
   }
-  const single = Number(part);
-  return { port: Number.isFinite(single) ? single : null, range: null };
+  const single = /^\d+$/.test(part) ? Number(part) : null;
+  return { port: single !== null && single <= MAX_PORT ? single : null, range: null };
 }
 
 function parsePortShortSyntax(rawValue: string, line: number): ComposePortBinding {
@@ -342,6 +343,16 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     }
   };
 
+  const setPrivileged = (service: ComposeService, value: string, lineNum: number): void => {
+    const word = value.toLowerCase();
+    service.privileged = YAML_TRUE.has(word);
+    service.privilegedValue = value;
+    service.privilegedLine = lineNum;
+    if (!YAML_TRUE.has(word) && !YAML_FALSE.has(word)) {
+      unsupportedConstructs.push(`unrecognized privileged value at line ${lineNum}`);
+    }
+  };
+
   const checkLongPortValue = (key: string, value: string, lineNum: number): void => {
     if (["host_ip", "published", "target"].includes(key) && hasUnresolvedVariable(value)) {
       unsupportedConstructs.push(`unresolved variable in ports entry at line ${lineNum}`);
@@ -395,9 +406,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       } else if (key === "image") {
         service.image = val;
       } else if (key === "privileged") {
-        service.privileged = val.toLowerCase() === "true";
-        service.privilegedValue = val;
-        service.privilegedLine = lineNum;
+        setPrivileged(service, val, lineNum);
       } else if (key === "network_mode") {
         service.networkMode = val;
         service.networkModeLine = lineNum;
@@ -664,9 +673,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       } else if (key === "image") {
         currentService.image = val;
       } else if (key === "privileged") {
-        currentService.privileged = val.toLowerCase() === "true";
-        currentService.privilegedValue = val;
-        currentService.privilegedLine = lineNum;
+        setPrivileged(currentService, val, lineNum);
       } else if (key === "network_mode") {
         currentService.networkMode = val;
         currentService.networkModeLine = lineNum;
@@ -682,6 +689,10 @@ export function parseDockerCompose(content: string): ComposeParseResult {
 
   // Settings that decide exposure must be fully known.
   for (const service of services) {
+    for (const port of service.ports) {
+      const readable = port.containerPortRange !== undefined || (port.containerPort !== null && port.containerPort > 0);
+      if (!readable && !hasUnresolvedVariable(port.raw)) unsupportedConstructs.push(`unreadable port at line ${port.line}`);
+    }
     const settings = [
       ...service.ports.map((port) => [port.raw, port.line] as const),
       ...service.volumes.map((volume) => [volume.raw, volume.line] as const),
@@ -710,16 +721,14 @@ function isPrivateNonLoopbackIp(hostIp: string | null): boolean {
   return /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(hostIp);
 }
 
-function expandContainerPorts(binding: ComposePortBinding): number[] {
-  if (binding.containerPortRange) {
-    const ports: number[] = [];
-    for (let p = binding.containerPortRange.start; p <= binding.containerPortRange.end && ports.length < MAX_RANGE_EXPANSION; p += 1) {
-      ports.push(p);
-    }
-    return ports;
+/** Sensitive ports a binding covers. A range is intersected, never expanded. */
+function sensitiveContainerPorts(binding: ComposePortBinding): number[] {
+  const range = binding.containerPortRange;
+  if (range) {
+    return [...SENSITIVE_DB_PORTS.keys()].filter((port) => port >= range.start && port <= range.end).sort((a, b) => a - b);
   }
   const port = binding.containerPort ?? binding.hostPort;
-  return port === null ? [] : [port];
+  return port !== null && SENSITIVE_DB_PORTS.has(port) ? [port] : [];
 }
 
 function snippet(lines: readonly string[], lineNumber: number): string {
@@ -746,10 +755,7 @@ export function auditDockerCompose(
 
   for (const service of services) {
     for (const binding of service.ports) {
-      const portsToCheck = expandContainerPorts(binding);
-      const sensitiveHits = portsToCheck
-        .map((port) => ({ port, name: SENSITIVE_DB_PORTS.get(port) ?? null }))
-        .filter((hit) => hit.name !== null);
+      const sensitiveHits = sensitiveContainerPorts(binding).map((port) => ({ port, name: SENSITIVE_DB_PORTS.get(port)! }));
       if (sensitiveHits.length > 0 && isWildcardOrPublicHostIp(binding.hostIp) && !isPrivateNonLoopbackIp(binding.hostIp)) {
         const hit = sensitiveHits[0]!;
         // A variable that may hold the host IP or the container port leaves the binding open.
