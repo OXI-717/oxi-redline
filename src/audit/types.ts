@@ -163,10 +163,11 @@ export interface SarifResult {
     };
   }[];
   partialFingerprints: {
-    redlineFindingId: string;
-    redlineDedupKey: string;
+    "redlineFindingId/v1": string;
+    "redlineDedupKey/v1": string;
   };
-  suppressions?: {
+  /** Empty when the result is not suppressed. */
+  suppressions: {
     kind: "inSource" | "external";
     status?: "accepted" | "underReview";
     justification: string;
@@ -175,7 +176,9 @@ export interface SarifResult {
     severity: Severity;
     status: Finding["status"];
     evidence_ids: string[];
+    refutedBy: NonNullable<Finding["refuted_by"]>["kind"] | null;
     llmDisputed: boolean;
+    baselined: boolean;
     llmRefutationReason: string | null;
   };
 }

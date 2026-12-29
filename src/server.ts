@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { CHANGED } from "./changed";
 import { outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { neutralizeModelTokens } from "./orchestrator/neutralize";
 import { Orchestrator, OrchestratorError } from "./orchestrator/orchestrator";
 import { parseTargetApprovals } from "./orchestrator/plan";
 import { verifyOfficialArtifact } from "./orchestrator/release";
@@ -413,7 +414,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       const { items, hidden: closed } = store.listFindings(run.run_id, { limit: limit + 1, includeHidden: true });
       const minimum = SEVERITIES.indexOf(min_severity);
       const matching = items.filter((finding) => SEVERITIES.indexOf(finding.severity) >= minimum);
-      return boundedAnswer(
+      const answer = boundedAnswer(
         {
           run_id: run.run_id,
           target_id: run.target_id,
@@ -425,6 +426,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         matching.slice(0, limit).map(toFindingView),
         matching.length > limit,
       );
+      return neutralizeModelTokens(answer);
     },
   });
 }

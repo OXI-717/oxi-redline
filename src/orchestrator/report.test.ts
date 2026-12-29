@@ -113,7 +113,7 @@ describe("exporters", () => {
     store.completeRun(RUN);
   });
 
-  it("writes SARIF 2.1.0 that suppresses nothing, whoever refuted it", () => {
+  it("writes SARIF 2.1.0 that never suppresses what only a model disputed", () => {
     const run = sarif();
     expect(run.tool.driver).toMatchObject({ name: "OXI Redline", rules: [{ id: "idor" }] });
     const byLocation = Object.fromEntries(
@@ -129,7 +129,7 @@ describe("exporters", () => {
     expect(disputed).toMatchObject({ suppressions: [], properties: { status: "refuted", refutedBy: "llm" } });
     expect(byLocation["shop.example.com GET /closed"]).toMatchObject({
       level: "note",
-      suppressions: [],
+      suppressions: [{ kind: "external", status: "accepted", justification: "human (reviewer): Test account" }],
       properties: { refutedBy: "human", refutedActor: "reviewer", refutedReason: "Test account" },
     });
     expect(run.properties).toMatchObject({ verdict: "findings", modelOutcomes: { REFUSE: 1 } });
