@@ -273,9 +273,18 @@ fn execute(session: &Session, run: &RunStart) -> Result<(), Refusal> {
     session.commit(CommitOutcome::Completed).map_err(gone)
 }
 
+/// Ends the process if a refusal is still being written after the hard stop.
+fn bound_refusal() {
+    std::thread::spawn(|| {
+        std::thread::sleep(HARD_STOP);
+        std::process::exit(1);
+    });
+}
+
 pub fn run() -> ExitCode {
     let output = Box::new(std::io::stdout());
-    let started = session::open(&PROVIDER, BufReader::new(std::io::stdin()), output);
+    let input = BufReader::new(std::io::stdin());
+    let started = session::open(&PROVIDER, input, output, bound_refusal);
     let Started {
         session,
         run,

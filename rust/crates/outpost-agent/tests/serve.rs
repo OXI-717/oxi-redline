@@ -298,12 +298,10 @@ fn a_ping_before_the_run_is_answered() {
     committed(&frames);
 }
 
-/// A host that reads the welcome and nothing after it cannot hold the agent
-/// past the deadline of the job.
-#[test]
-fn the_deadline_ends_a_job_whose_host_stopped_reading() {
+/// The agent with a stdout pipe that is full once `read_lines` frames were
+/// read, as with a host that stopped reading. Its stdin stays open.
+fn deaf_after(read_lines: usize, first: &Value) -> (Child, std::io::PipeReader) {
     use std::io::Read;
-    use std::time::{Duration, Instant};
 
     let (mut reader, writer) = std::io::pipe().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_outpost-agent"))
@@ -313,30 +311,86 @@ fn the_deadline_ends_a_job_whose_host_stopped_reading() {
         .stdout(writer.try_clone().unwrap())
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    writeln!(stdin, "{}", hello()).unwrap();
-    // Byte by byte, so that nothing after the welcome is consumed.
-    let mut byte = [0];
-    while byte != *b"\n" {
-        reader.read_exact(&mut byte).unwrap();
+    if read_lines > 0 {
+        writeln!(child.stdin.as_mut().unwrap(), "{first}").unwrap();
+    }
+    // Byte by byte, so that nothing after these lines is consumed.
+    for _ in 0..read_lines {
+        let mut byte = [0];
+        while byte != *b"\n" {
+            reader.read_exact(&mut byte).unwrap();
+        }
     }
     let mut filler = writer;
     // Blocks once the pipe is full and ends when the reader is dropped.
     std::thread::spawn(move || {
         let _ = filler.write_all(&vec![b' '; 4 << 20]);
     });
-    std::thread::sleep(Duration::from_millis(300));
-    let mut run_start = run_start(json!({"module": "self-test"}));
-    run_start["deadline_utc"] = utc(2).into();
-    writeln!(stdin, "{run_start}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if read_lines == 0 {
+        writeln!(child.stdin.as_mut().unwrap(), "{first}").unwrap();
+    }
+    (child, reader)
+}
 
-    let started = Instant::now();
+fn deaf(job: &Value) -> (Child, std::io::PipeReader) {
+    let (mut child, reader) = deaf_after(1, &hello());
+    writeln!(child.stdin.as_mut().unwrap(), "{job}").unwrap();
+    (child, reader)
+}
+
+fn job(deadline: i64) -> Value {
+    let mut job = run_start(json!({"module": "self-test"}));
+    job["deadline_utc"] = utc(deadline).into();
+    job
+}
+
+fn exits_within(child: &mut Child, millis: u64) -> Option<i32> {
+    let started = std::time::Instant::now();
     let mut status = None;
-    while status.is_none() && started.elapsed() < Duration::from_millis(4000) {
+    while status.is_none() && started.elapsed().as_millis() < u128::from(millis) {
         status = child.try_wait().unwrap();
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(status.and_then(|status| status.code()), Some(1));
+    status.and_then(|status| status.code())
+}
+
+/// A host that reads the welcome and nothing after it cannot hold the agent
+/// past the deadline of the job.
+#[test]
+fn the_deadline_ends_a_job_whose_host_stopped_reading() {
+    let (mut child, _reader) = deaf(&job(2));
+    assert_eq!(exits_within(&mut child, 4000), Some(1));
+}
+
+/// A refusal that comes before the deadline thread is bounded on its own.
+#[test]
+fn an_early_refusal_ends_although_the_host_stopped_reading() {
+    let mut closed_window = job(60);
+    closed_window["target_manifest"]["window_utc"]["end"] = utc(-30).into();
+    let mut invalid = job(60);
+    invalid["level"] = "L4".into();
+    for (case, job) in [
+        ("window", closed_window),
+        ("deadline", job(-5)),
+        ("run-start", invalid),
+    ] {
+        let (mut child, _reader) = deaf(&job);
+        assert_eq!(exits_within(&mut child, 3000), Some(1), "{case}");
+    }
+    // The refusal of the handshake takes the place of the welcome.
+    let mut incompatible = hello();
+    incompatible["required_capabilities"] = json!(["proxy-load"]);
+    let (mut child, _reader) = deaf_after(0, &incompatible);
+    assert_eq!(exits_within(&mut child, 3000), Some(1), "handshake");
+}
+
+#[test]
+fn a_violation_during_a_stuck_write_ends_the_job() {
+    let (mut child, _reader) = deaf(&job(60));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    writeln!(child.stdin.as_mut().unwrap(), "{}", hello()).unwrap();
+    assert_eq!(exits_within(&mut child, 3000), Some(1));
 }

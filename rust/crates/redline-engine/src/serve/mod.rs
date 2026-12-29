@@ -321,6 +321,14 @@ async fn run_job(
     execute(&job).await
 }
 
+/// Ends the process if a refusal is still being written after the hard stop.
+fn bound_refusal() {
+    std::thread::spawn(|| {
+        std::thread::sleep(HARD_STOP);
+        std::process::exit(1);
+    });
+}
+
 /// Serves one session and returns the exit code: 0 after a commit, 1 after a
 /// refusal or a fault.
 pub fn run(
@@ -328,11 +336,17 @@ pub fn run(
     output: Box<dyn Write + Send>,
     options: Options,
 ) -> u8 {
+    let hard_stop = options.hard_stop;
+    let before_refusal = move || {
+        if hard_stop {
+            bound_refusal();
+        }
+    };
     let Started {
         session,
         run,
         inbound,
-    } = match session::open(&PROVIDER, input, output) {
+    } = match session::open(&PROVIDER, input, output, before_refusal) {
         Ok(Some(started)) => started,
         Ok(None) => return 1,
         Err(error) => {
@@ -355,7 +369,6 @@ pub fn run(
     let reason = Arc::new(OnceLock::new());
     let stop = {
         let (cancel, reason, session) = (cancel.clone(), Arc::clone(&reason), Arc::clone(&session));
-        let hard_stop = options.hard_stop;
         move |why: &'static str| {
             if reason.set(why).is_err() {
                 return;

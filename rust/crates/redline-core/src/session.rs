@@ -62,7 +62,10 @@ pub struct Session {
     /// keeps the lock for good, and the run must still be able to end.
     closed: AtomicBool,
     committed: AtomicBool,
+    before_refusal: BeforeRefusal,
 }
+
+type BeforeRefusal = Box<dyn Fn() + Send + Sync>;
 
 /// One coverage statement.
 pub struct CoverageInput<'a> {
@@ -332,6 +335,10 @@ impl Session {
 
     /// Ends the session with a fatal error.
     pub fn fail(&self, code: &str, message: &str, retryable: bool) -> Sent {
+        // Before the lock: a stuck write may hold it for good.
+        if !self.is_closed() {
+            (self.before_refusal)();
+        }
         let message = clean_text(message, 1024);
         self.send(|e, _| {
             Message::Error(ErrorMessage {
@@ -428,10 +435,15 @@ pub struct Started<R> {
 
 /// Performs the handshake and waits for `run_start`. `Ok(None)` means that the
 /// provider refused and has already said why.
+///
+/// `before_refusal` runs before any refusal or fatal error of the session is
+/// written. Such a write never returns if the host has stopped reading, and it
+/// may come before any timer of the run: the caller bounds it there.
 pub fn open<R: BufRead>(
     provider: &Provider<'_>,
     input: R,
     mut sink: Box<dyn Write + Send>,
+    before_refusal: impl Fn() + Send + Sync + 'static,
 ) -> Result<Option<Started<R>>, String> {
     let mut reader = FrameReader::new(input);
     let mut next = || {
@@ -448,8 +460,12 @@ pub fn open<R: BufRead>(
         return Err("the first message must be hello".to_owned());
     };
     let answer = provider.respond(&hello);
+    let refused = !matches!(answer, Message::Welcome(_));
+    if refused {
+        before_refusal();
+    }
     write_message(&mut sink, &answer)?;
-    if !matches!(answer, Message::Welcome(_)) {
+    if refused {
         return Ok(None);
     }
     let session = |sink, resume_from_seq| Session {
@@ -470,6 +486,7 @@ pub fn open<R: BufRead>(
         }),
         closed: AtomicBool::new(false),
         committed: AtomicBool::new(false),
+        before_refusal: Box::new(before_refusal),
     };
     let ours = |run_id: &str, span_id: &str| run_id == hello.run_id && span_id == hello.span_id;
     let mut host_seq = 0;
@@ -610,7 +627,7 @@ mod tests {
         let slot = Arc::new(OnceLock::new());
         let seen: Seen = Arc::default();
         let sink = Watching(Arc::clone(&slot), Arc::clone(&seen));
-        let session = open(&provider, input, Box::new(sink))
+        let session = open(&provider, input, Box::new(sink), || {})
             .unwrap()
             .expect("accepted")
             .session;
@@ -634,7 +651,7 @@ mod tests {
             deaf: Arc::clone(&deaf),
             entered,
         };
-        let session = open(&provider, input, Box::new(sink))
+        let session = open(&provider, input, Box::new(sink), || {})
             .unwrap()
             .expect("accepted")
             .session;

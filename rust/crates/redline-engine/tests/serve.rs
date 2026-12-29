@@ -530,9 +530,9 @@ fn the_unix_socket_applies_the_same_gate_and_is_cleaned_up() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "data");
 }
 
-/// A job whose host reads the welcome and nothing after it: the stdout pipe is
-/// full before the run starts, so the first frame of the run blocks.
-fn deaf(parameters: Value, deadline: i64) -> (std::process::Child, std::io::PipeReader) {
+/// A provider whose stdout pipe is full once `read_lines` frames were read, as
+/// with a host that stopped reading.
+fn deaf_after(read_lines: usize, first: &Value) -> (std::process::Child, std::io::PipeReader) {
     let (mut reader, writer) = std::io::pipe().unwrap();
     let mut child = Command::new(ENGINE)
         .args(["serve", "--stdio"])
@@ -540,12 +540,15 @@ fn deaf(parameters: Value, deadline: i64) -> (std::process::Child, std::io::Pipe
         .stdout(writer.try_clone().unwrap())
         .spawn()
         .unwrap();
-    let stdin = child.stdin.as_mut().unwrap();
-    writeln!(stdin, "{}", hello()).unwrap();
-    // Byte by byte, so that nothing after the welcome is consumed.
-    let mut byte = [0];
-    while byte != *b"\n" {
-        reader.read_exact(&mut byte).unwrap();
+    if read_lines > 0 {
+        writeln!(child.stdin.as_mut().unwrap(), "{first}").unwrap();
+    }
+    // Byte by byte, so that nothing after these lines is consumed.
+    for _ in 0..read_lines {
+        let mut byte = [0];
+        while byte != *b"\n" {
+            reader.read_exact(&mut byte).unwrap();
+        }
     }
     let mut filler = writer;
     // Blocks once the pipe is full and ends when the reader is dropped.
@@ -553,10 +556,24 @@ fn deaf(parameters: Value, deadline: i64) -> (std::process::Child, std::io::Pipe
         let _ = filler.write_all(&vec![b' '; 4 << 20]);
     });
     std::thread::sleep(Duration::from_millis(300));
-    let mut run_start = run_start(manifest(), parameters);
-    run_start["deadline_utc"] = utc(deadline).into();
-    writeln!(child.stdin.as_mut().unwrap(), "{run_start}").unwrap();
+    if read_lines == 0 {
+        writeln!(child.stdin.as_mut().unwrap(), "{first}").unwrap();
+    }
     (child, reader)
+}
+
+/// The job of a host that reads the welcome and nothing after it. Its stdin
+/// stays open.
+fn deaf(job: &Value) -> (std::process::Child, std::io::PipeReader) {
+    let (mut child, reader) = deaf_after(1, &hello());
+    writeln!(child.stdin.as_mut().unwrap(), "{job}").unwrap();
+    (child, reader)
+}
+
+fn job(parameters: Value, deadline: i64) -> Value {
+    let mut job = run_start(manifest(), parameters);
+    job["deadline_utc"] = utc(deadline).into();
+    job
 }
 
 fn exits_within(child: &mut std::process::Child, limit: Duration) -> Option<i32> {
@@ -576,7 +593,7 @@ fn exits_within(child: &mut std::process::Child, limit: Duration) -> Option<i32>
 fn a_signal_ends_a_run_whose_host_stopped_reading() {
     // A run in progress, and a refusal that is written after the run.
     for action in ["ownership_verify", "scan_everything"] {
-        let (mut child, _reader) = deaf(json!({ "action": action }), 60);
+        let (mut child, _reader) = deaf(&job(json!({ "action": action }), 60));
         std::thread::sleep(Duration::from_millis(500));
         assert!(child.try_wait().unwrap().is_none(), "{action}");
         nix::sys::signal::kill(
@@ -592,8 +609,42 @@ fn a_signal_ends_a_run_whose_host_stopped_reading() {
 #[test]
 fn the_deadline_ends_a_run_whose_host_stopped_reading() {
     for action in ["ownership_verify", "scan_everything"] {
-        let (mut child, _reader) = deaf(json!({ "action": action }), 2);
+        let (mut child, _reader) = deaf(&job(json!({ "action": action }), 2));
         let code = exits_within(&mut child, Duration::from_millis(4000));
         assert_eq!(code, Some(1), "{action}");
     }
+}
+
+/// A refusal that comes before any timer of the run is bounded on its own.
+#[test]
+fn an_early_refusal_ends_although_the_host_stopped_reading() {
+    let action = json!({"action": "ownership_verify"});
+    let mut closed_window = job(action.clone(), 60);
+    closed_window["target_manifest"]["window_utc"]["end"] = utc(-30).into();
+    let mut invalid = job(action.clone(), 60);
+    invalid["level"] = "L4".into();
+    for (case, job) in [
+        ("window", closed_window),
+        ("deadline", job(action, -5)),
+        ("run-start", invalid),
+    ] {
+        let (mut child, _reader) = deaf(&job);
+        let code = exits_within(&mut child, Duration::from_millis(3000));
+        assert_eq!(code, Some(1), "{case}");
+    }
+    // The refusal of the handshake takes the place of the welcome.
+    let mut incompatible = hello();
+    incompatible["required_capabilities"] = json!(["outpost-check"]);
+    let (mut child, _reader) = deaf_after(0, &incompatible);
+    let code = exits_within(&mut child, Duration::from_millis(3000));
+    assert_eq!(code, Some(1), "handshake");
+}
+
+#[test]
+fn a_violation_during_a_stuck_write_ends_the_run() {
+    let (mut child, _reader) = deaf(&job(json!({"action": "ownership_verify"}), 60));
+    std::thread::sleep(Duration::from_millis(500));
+    writeln!(child.stdin.as_mut().unwrap(), "{}", hello()).unwrap();
+    let code = exits_within(&mut child, Duration::from_millis(3000));
+    assert_eq!(code, Some(1));
 }
