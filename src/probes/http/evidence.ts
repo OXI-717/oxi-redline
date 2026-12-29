@@ -51,6 +51,7 @@ export function collectProbeSecrets(check: ProbeCheck): string[] {
       addHeaders(secrets, check.adminSession?.headers, true);
       addHeaders(secrets, check.block.headers, false);
       addHeaders(secrets, check.restore?.headers, false);
+      addHeaders(secrets, check.confirm?.headers, false);
       break;
     case "rate-limit-xff":
       addHeaders(secrets, check.session?.headers, true);

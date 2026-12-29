@@ -2,6 +2,7 @@ import { nowUtc, parseJson, sanitizeBeforeHash } from "../../contracts/index";
 import { asFiniteNumber, asRecord, asString, parseNdjsonLines } from "./ndjson";
 import { validateArgv, verifyPinnedFile } from "./process";
 import { proxyEnvironment, requireProxyUrl } from "./proxy";
+import { answeredByTarget } from "./reach";
 import { buildCoverageEntry, buildEvidenceRecord, routeRef } from "./records";
 import { assertUrlInScope } from "./scope";
 import {
@@ -268,6 +269,15 @@ export interface PlaywrightCapture {
   errors: string[];
 }
 
+/** Statuses the scope proxy also refuses with. A capture keeps no body to tell them apart. */
+const PROXY_REFUSAL_STATUSES: readonly number[] = [400, 403, 405, 408, 413, 431];
+
+/** Why a status is no proof that the target answered, or null. */
+function unanswered(status: number | null): string | null {
+  if (answeredByTarget(status) && !PROXY_REFUSAL_STATUSES.includes(status!)) return null;
+  return status === null ? "XHR got no status" : `XHR status ${status} does not show an answer of the target`;
+}
+
 export interface PlaywrightConversionOptions extends DastConversionOptions {
   expectedRoles?: readonly string[];
   command?: Pick<DastCommand, "argv">;
@@ -337,9 +347,10 @@ export function convertPlaywrightOutput(options: PlaywrightConversionOptions): P
   const routes = new Map<string, { ok: boolean; error: string | null }>();
   for (const xhr of capture.xhr) {
     const ref = routeRef(xhr.method, xhr.path);
-    const ok = xhr.error === null;
+    const error = xhr.error ?? unanswered(xhr.status);
+    const ok = error === null;
     const previous = routes.get(ref);
-    if (previous === undefined || (!previous.ok && ok)) routes.set(ref, { ok, error: xhr.error });
+    if (previous === undefined || (!previous.ok && ok)) routes.set(ref, { ok, error });
   }
   for (const [ref, route] of routes) {
     coverage.push(
@@ -420,6 +431,19 @@ export function convertPlaywrightOutput(options: PlaywrightConversionOptions): P
         coverageRef: "module:playwright",
         status: "no_data",
         reason: "no session or XHR was captured",
+        evidenceId: evidence.evidence_id,
+        guaranteeLevel,
+        ts: capturedAt,
+      }),
+    );
+  } else if (routes.size > 0 && [...routes.values()].every((route) => !route.ok)) {
+    coverage.push(
+      buildCoverageEntry({
+        runId: options.runId,
+        source: "playwright",
+        coverageRef: "module:playwright",
+        status: "no_data",
+        reason: "no XHR was answered by the target",
         evidenceId: evidence.evidence_id,
         guaranteeLevel,
         ts: capturedAt,

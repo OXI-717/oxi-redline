@@ -95,8 +95,8 @@ const DEFAULT_PUBLIC_PATHS = [/^\/healthz?$/i, /^\/readyz?$/i, /^\/livez?$/i, /^
 const SENSITIVE_ROUTE_PATTERN =
   /(^|\/)(admin|internal|billing|users?|roles?|settings|export|delete|transfer|payments?|keys?|tokens?|secrets?|webhooks?|audit|config|purge|reset|flush)(\/|$)/i;
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-/** Verbs that accept every method: treated as mutating because they can change state. */
-const WILDCARD_METHODS = new Set(["ALL", "ANY"]);
+/** Verbs that accept every method or a two-way channel: treated as mutating because they can change state. */
+const WILDCARD_METHODS = new Set(["ALL", "ANY", "WS", "WEBSOCKET"]);
 
 function authGuardSet(threatModel: ThreatModelDocument | null): Set<string> {
   const names = new Set(AUTH_GUARD_NAMES);
@@ -370,6 +370,18 @@ function stringLiteralSpan(arg: string, argOffset: number): { start: number; end
   return null;
 }
 
+/** The span of an argument that is one string literal and nothing else. */
+function wholeLiteralSpan(arg: string, argOffset: number): { start: number; end: number } | null {
+  const span = stringLiteralSpan(arg, argOffset);
+  return span !== null && span.end - argOffset === arg.length - 1 ? span : null;
+}
+
+/** The trimmed top-level arguments of a call, with the offset of the first one. */
+function callArguments(scrubbed: string, region: { start: number; end: number }) {
+  const text = scrubbed.slice(region.start, region.end);
+  return { args: splitTopLevelArgs(text), firstOffset: region.start + text.length - text.trimStart().length };
+}
+
 /**
  * Extracts the mount path(s) from a `.use()` first argument: a single string
  * literal, or an array of string literals. Returns null for dynamic
@@ -534,14 +546,19 @@ function maskAnonymousStrategies(original: string, scrubbed: string): string {
 const CONVENTIONAL_SERVER_NAME = /^(?:app|router|routes|server|fastify|r)$|(?:Router|App|_router|_app)$/;
 const INLINE_HANDLER_RE = /=>|\bfunction\b/;
 
-function createdAsServer(scrubbed: string, receiver: string): boolean {
+const SERVER_FACTORIES =
+  "express(?:\\s*\\.\\s*Router)?|Router|fastify|Fastify|Hono|OpenAPIHono|Koa|KoaRouter|Elysia|createRouter|PromiseRouter";
+const REQUIRED_MODULE = "require\\s*\\([^()]*\\)(?:\\s*\\.\\s*Router)?";
+
+function assignedFrom(scrubbed: string, receiver: string, factories: string): boolean {
   const word = receiver.replaceAll("$", "\\$");
   return new RegExp(
-    `(?<![.\\w$])${word}\\s*(?::[^=;]+)?=\\s*(?:await\\s+)?(?:new\\s+)?` +
-      `(?:express(?:\\s*\\.\\s*Router)?|Router|fastify|Fastify|Hono|OpenAPIHono|Koa|KoaRouter|Elysia|createRouter|PromiseRouter|require\\s*\\([^()]*\\)(?:\\s*\\.\\s*Router)?)` +
-      `\\s*(?:<[^>()]*>)?\\s*\\(`,
+    `(?<![.\\w$])${word}\\s*(?::[^=;]+)?=\\s*(?:await\\s+)?(?:new\\s+)?(?:${factories})\\s*(?:<[^>()]*>)?\\s*\\(`,
   ).test(scrubbed);
 }
+
+const createdAsServer = (scrubbed: string, receiver: string): boolean =>
+  assignedFrom(scrubbed, receiver, `${SERVER_FACTORIES}|${REQUIRED_MODULE}`);
 
 /**
  * `axios.post("/admin/users", body)` looks like a route. It is one only on a
@@ -559,6 +576,24 @@ function isServerRegistration(
   if (rest.some((arg) => INLINE_HANDLER_RE.test(arg) || isAuthMiddlewareArg(arg, guards) !== null)) return true;
   const last = rest[rest.length - 1];
   return last !== undefined && CONVENTIONAL_SERVER_NAME.test(receiver) && !/^[{\["'`\d]/.test(last);
+}
+
+/**
+ * `app.delete(PATHS.reset, handler)` registers a route the analyzer cannot
+ * name; `cache.delete(key)` does not. Only a call with a handler on something
+ * that serves requests counts.
+ */
+function registersUnknownPath(
+  scrubbed: string,
+  receiver: string,
+  args: readonly string[],
+  guards: ReadonlySet<string>,
+): boolean {
+  if (args.length < 2) return false;
+  const rest = args.slice(1);
+  if (assignedFrom(scrubbed, receiver, SERVER_FACTORIES)) return true;
+  if (rest.some((arg) => REQUEST_HANDLER_RE.test(arg) || isAuthMiddlewareArg(arg, guards) !== null)) return true;
+  return CONVENTIONAL_SERVER_NAME.test(receiver) && !/^[{\["'`\d]/.test(rest[rest.length - 1]!);
 }
 
 function isProtectedByThreatModel(routePath: string, threatModel: ThreatModelDocument | null): boolean {
@@ -593,11 +628,19 @@ function makeEntry(
   };
 }
 
-const TS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
+const TS_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options", "ws"]);
 const TS_ROUTE_RE = /\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
 const TS_USE_RE = /\b([A-Za-z_$][\w$]*)\s*\.\s*use\s*\(/g;
 /** Sticky: the next `.member(` of a `route()` chain. */
 const TS_CHAIN_MEMBER_RE = /\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/y;
+/** A verb call on the result of another call: `….delete(`. */
+const TS_CHAINED_VERB_RE = /\)\s*\.\s*(get|post|put|patch|delete|all|head|options|ws)\s*\(/g;
+/** Calls that create an app or router, whose chain registers routes on it. */
+const TS_FACTORY_RE =
+  /(?<![.\w$])(?:new\s+(Elysia|Hono|OpenAPIHono|KoaRouter|Router)|(express(?:\s*\.\s*Router)?|Router|fastify|Fastify|createRouter|PromiseRouter))\s*(?:<[^>()]*>)?\s*\(/g;
+/** An inline handler whose first parameter names a request or a context. */
+const REQUEST_HANDLER_RE =
+  /^(?:async\s*)?(?:function\s*[\w$]*\s*)?\(?\s*_?(?:req|request|res|reply|ctx|c)\b[\s\S]*?(?:=>|\{)/;
 /** NestJS route/controller/guard decorators. */
 const TS_DECORATOR_RE = /@([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(\()?/g;
 const TS_CLASS_RE = /(?<![.\w$])class(?=\s+[A-Za-z_$]|\s*\{)/g;
@@ -670,34 +713,112 @@ function extractTsJsRoutes(
   }
 
   // Pass 2: route registrations.
+  /** Offsets of the chain members already read. */
+  const walked = new Set<number>();
+
+  const addRoute = (receiver: string, method: string, routePath: string, offset: number, guard: string | null) => {
+    const authGuardName = guard ?? registry.guardFor(receiver, routePath, offset);
+    entries.push(makeEntry(file, original, offset, "express-like", method, routePath, authGuardName, threatModel));
+  };
+
+  /**
+   * One `receiver.verb(…)` call. `chained` marks a member of a chain that is
+   * known to start at an app or router. False when the call registers nothing.
+   */
+  const register = (receiver: string, verb: string, args: string[], firstOffset: number, offset: number, chained: boolean) => {
+    const span = args.length === 0 ? null : wholeLiteralSpan(args[0]!, firstOffset);
+    const text = span === null ? null : sanitizeBeforeHash(original.slice(span.start, span.end));
+    if (text === null || text.startsWith("*") || text.startsWith("${")) {
+      // A path that is computed, or one that matches everything.
+      const unknown = chained ? args.length > 1 : registersUnknownPath(scrubbed, receiver, args, guards);
+      if (unknown) unparsed += 1;
+      return unknown;
+    }
+    if (!text.startsWith("/")) return false; // an ordinary call: Map.get("key")
+    // `@app.post("/x")` above a method is a registration without a handler argument.
+    const decorator = scrubbed[offset - 1] === "@";
+    if (!chained && !decorator && !isServerRegistration(scrubbed, receiver, args, guards)) {
+      // Probably an HTTP client call: neither a route nor a checked file.
+      unparsed += 1;
+      return false;
+    }
+    candidates += 1;
+    // Auth guards: ONLY middleware arguments between the path and the final
+    // handler. The handler's own name never counts (a handler named
+    // `authorize` performs no route-level authorization by itself).
+    let inlineGuard: string | null = null;
+    for (const mw of args.length > 1 ? args.slice(1, -1) : []) {
+      inlineGuard = isAuthMiddlewareArg(mw, guards);
+      if (inlineGuard !== null) break;
+    }
+    addRoute(receiver, verb.toUpperCase(), text, offset, inlineGuard);
+    return true;
+  };
+
+  /** The chain member at `pos`, or null at the end of the chain. */
+  const chainMember = (pos: number) => {
+    TS_CHAIN_MEMBER_RE.lastIndex = pos;
+    const member = TS_CHAIN_MEMBER_RE.exec(scrubbed);
+    if (member === null) return null;
+    const name = member[1]!;
+    const offset = pos + member[0].lastIndexOf(name);
+    const region = collectArgRegion(scrubbed, TS_CHAIN_MEMBER_RE.lastIndex - 1);
+    return { name, offset, region };
+  };
+
+  /** `app.get(…).delete("/x", h)` registers two routes on the same app. */
+  const walkChain = (receiver: string, from: number): void => {
+    for (let pos = from; ; ) {
+      const member = chainMember(pos);
+      if (member === null) return;
+      if (member.region === null) {
+        unparsed += 1;
+        return;
+      }
+      walked.add(member.offset);
+      pos = member.region.end + 1;
+      const { args, firstOffset } = callArguments(scrubbed, member.region);
+      if (member.name === "route" && args.length === 1) unparsed += 1;
+      else if (TS_ROUTE_VERBS.has(member.name)) register(receiver, member.name, args, firstOffset, member.offset, true);
+    }
+  };
+
+  const servesRequests = (receiver: string): boolean =>
+    createdAsServer(scrubbed, receiver) || CONVENTIONAL_SERVER_NAME.test(receiver);
+
   TS_ROUTE_RE.lastIndex = 0;
   let routeMatch: RegExpExecArray | null;
   while ((routeMatch = TS_ROUTE_RE.exec(scrubbed)) !== null) {
     const receiver = routeMatch[1]!;
     const verb = routeMatch[2]!.toLowerCase();
+    if (verb !== "route" && verb !== "use" && !TS_ROUTE_VERBS.has(verb)) continue;
+
+    const region = collectArgRegion(scrubbed, routeMatch.index + routeMatch[0].length - 1);
+    if (region === null) {
+      unparsed += 1;
+      continue;
+    }
+    const { args, firstOffset } = callArguments(scrubbed, region);
+
+    if (verb === "use") {
+      if (servesRequests(receiver)) walkChain(receiver, region.end + 1);
+      continue;
+    }
 
     if (verb === "route") {
       // Express router.route(path).get(...)-style chains.
-      const openParenOffset = routeMatch.index + routeMatch[0].length - 1;
-      const region = collectArgRegion(scrubbed, openParenOffset);
-      if (region === null) {
-        unparsed += 1;
-        continue;
-      }
-      const regionText = scrubbed.slice(region.start, region.end);
-      const args = splitTopLevelArgs(regionText);
-      if (args.length === 0) {
-        continue;
-      }
-      const leading = regionText.length - regionText.trimStart().length;
-      const pathSpan = stringLiteralSpan(args[0]!, region.start + leading);
+      if (args.length === 0) continue;
+      const pathSpan = wholeLiteralSpan(args[0]!, firstOffset);
       if (pathSpan === null) {
-        continue; // dynamic path: indistinguishable from an ordinary call
+        // A computed path, or `route({ method, url })`, when a route hangs on it.
+        const first = chainMember(region.end + 1);
+        const described =
+          args[0]!.startsWith("{") && /\b(?:url|path)\b/.test(args[0]!) && /\bmethod\b/.test(args[0]!);
+        if ((first !== null && TS_ROUTE_VERBS.has(first.name)) || described) unparsed += 1;
+        continue;
       }
       const routePath = sanitizeBeforeHash(original.slice(pathSpan.start, pathSpan.end));
-      if (!routePath.startsWith("/")) {
-        continue;
-      }
+      if (!routePath.startsWith("/")) continue;
       candidates += 1;
 
       // Walk the whole chain: every verb is its own entry point.
@@ -706,25 +827,21 @@ function extractTsJsRoutes(
       let chainGuard: string | null = null;
       let members = 0;
       for (;;) {
-        TS_CHAIN_MEMBER_RE.lastIndex = pos;
-        const member = TS_CHAIN_MEMBER_RE.exec(scrubbed);
+        const member = chainMember(pos);
         if (member === null) break;
         members += 1;
-        const name = member[1]!;
-        const chainOpen = TS_CHAIN_MEMBER_RE.lastIndex - 1;
-        const chainRegion = collectArgRegion(scrubbed, chainOpen);
-        if (chainRegion === null) {
+        if (member.region === null) {
           unparsed += 1;
           break;
         }
-        const verbOffset = pos + member[0].lastIndexOf(name);
-        pos = chainRegion.end + 1;
+        walked.add(member.offset);
+        pos = member.region.end + 1;
+        const { name } = member;
         if (!TS_ROUTE_VERBS.has(name)) {
           unparsed += 1;
           continue;
         }
-        const chainArgs = splitTopLevelArgs(scrubbed.slice(chainRegion.start, chainRegion.end));
-        const argGuards = chainArgs.map((arg) => isAuthMiddlewareArg(arg, guards));
+        const argGuards = callArguments(scrubbed, member.region).args.map((arg) => isAuthMiddlewareArg(arg, guards));
         if (name === "all") {
           // `.all(guard)` runs for every verb declared after it.
           chainGuard ??= argGuards.find((g) => g !== null) ?? null;
@@ -733,64 +850,36 @@ function extractTsJsRoutes(
         const inline = name === "all" ? argGuards : argGuards.slice(0, -1);
         const authGuardName =
           inline.find((g) => g !== null) ?? chainGuard ?? registry.guardFor(receiver, routePath, mountOffset);
-        entries.push(makeEntry(file, original, verbOffset, "express-like", name.toUpperCase(), routePath, authGuardName, threatModel));
+        entries.push(makeEntry(file, original, member.offset, "express-like", name.toUpperCase(), routePath, authGuardName, threatModel));
       }
-      if (members === 0) {
-        const authGuardName = registry.guardFor(receiver, routePath, mountOffset);
-        entries.push(makeEntry(file, original, mountOffset, "express-like", "ANY", routePath, authGuardName, threatModel));
-      }
+      if (members === 0) addRoute(receiver, "ANY", routePath, mountOffset, null);
       continue;
     }
 
-    if (!TS_ROUTE_VERBS.has(verb)) continue;
-
-    const openParenOffset = routeMatch.index + routeMatch[0].length - 1;
-    const region = collectArgRegion(scrubbed, openParenOffset);
-    if (region === null) {
-      unparsed += 1;
-      continue;
-    }
-    const regionText = scrubbed.slice(region.start, region.end);
-    const args = splitTopLevelArgs(regionText);
     if (args.length === 0) {
       unparsed += 1;
       continue;
     }
-    const leading = regionText.length - regionText.trimStart().length;
-    const firstArgOffset = region.start + leading;
-    const pathSpan = stringLiteralSpan(args[0]!, firstArgOffset);
-    if (pathSpan === null) {
-      // Non-literal first argument (dynamic path or an ordinary call like
-      // Map.get(key)): indistinguishable, skip silently.
-      continue;
-    }
-    const routePath = sanitizeBeforeHash(original.slice(pathSpan.start, pathSpan.end));
-    if (routePath.length === 0 || !routePath.startsWith("/")) {
-      // Literal that is not a route path: an ordinary call (Map.get("key")).
-      continue;
-    }
-    // `@app.post("/x")` above a method is a registration without a handler argument.
-    const decorator = scrubbed[routeMatch.index - 1] === "@";
-    if (!decorator && !isServerRegistration(scrubbed, receiver, args, guards)) {
-      // Probably an HTTP client call: neither a route nor a checked file.
+    if (register(receiver, verb, args, firstOffset, routeMatch.index, false)) walkChain(receiver, region.end + 1);
+  }
+
+  // Chains that start at a factory: `new Elysia().get(…).delete(…)`.
+  for (const factory of scrubbed.matchAll(TS_FACTORY_RE)) {
+    const region = collectArgRegion(scrubbed, factory.index + factory[0].length - 1);
+    if (region !== null) walkChain(factory[1] ?? factory[2]!, region.end + 1);
+  }
+
+  // A chain from something else that still looks like a registration.
+  for (const chained of scrubbed.matchAll(TS_CHAINED_VERB_RE)) {
+    if (walked.has(chained.index + chained[0].lastIndexOf(chained[1]!))) continue;
+    const region = collectArgRegion(scrubbed, chained.index + chained[0].length - 1);
+    if (region === null) continue;
+    const { args, firstOffset } = callArguments(scrubbed, region);
+    const span = args.length < 2 ? null : wholeLiteralSpan(args[0]!, firstOffset);
+    if (span === null || !/^[/*]/.test(original.slice(span.start, span.end))) continue;
+    if (args.slice(1).some((arg) => REQUEST_HANDLER_RE.test(arg) || isAuthMiddlewareArg(arg, guards) !== null)) {
       unparsed += 1;
-      continue;
     }
-    candidates += 1;
-
-    const method = verb.toUpperCase();
-    // Auth guards: ONLY middleware arguments between the path and the final
-    // handler. The handler's own name never counts (a handler named
-    // `authorize` performs no route-level authorization by itself).
-    const middlewareArgs = args.length > 1 ? args.slice(1, -1) : [];
-    let inlineGuard: string | null = null;
-    for (const mw of middlewareArgs) {
-      inlineGuard = isAuthMiddlewareArg(mw, guards);
-      if (inlineGuard !== null) break;
-    }
-    const authGuardName = inlineGuard ?? registry.guardFor(receiver, routePath, routeMatch.index);
-
-    entries.push(makeEntry(file, original, routeMatch.index, "express-like", method, routePath, authGuardName, threatModel));
   }
 
   // Pass 3: NestJS-style decorators (@Controller/@Get/@UseGuards).
@@ -978,11 +1067,15 @@ function extractNestJsRoutes(
   count({ unparsed, candidates });
 }
 
-const PY_ROUTE_VERBS = new Set(["get", "post", "put", "patch", "delete", "route", "api_route"]);
+const PY_ROUTE_VERBS = new Set([
+  "get", "post", "put", "patch", "delete", "head", "options", "trace", "websocket", "route", "api_route",
+]);
+/** Registrations by call rather than by decorator: their routes are not read. */
+const PY_IMPERATIVE_ROUTE_RE = /\.\s*(?:add_url_rule|add_api_route|add_api_websocket_route|add_websocket_route|add_route)\s*\(/g;
 const PY_DECORATOR_LINE_RE = /^(\s*)@([A-Za-z_][\w.]*)\s*(\(?)(.*)$/;
 const PY_DEPENDS_RE = /Depends\s*\(\s*([A-Za-z_][\w.]*)\s*\)/g;
 const PY_HINT_RE =
-  /@\s*(?:[A-Za-z_][\w.]*\.)?(?:get|post|put|patch|delete|route|api_route)\s*\(\s*["']\//;
+  /@\s*(?:[A-Za-z_][\w.]*\.)?(?:get|post|put|patch|delete|websocket|route|api_route)\s*\(\s*["']\//;
 
 /**
  * The def signature region: from the `def` line through the line where the
@@ -1083,90 +1176,73 @@ function extractPythonRoutes(
     const following = nextCodeLine(consumed + 1);
     const defLineIdx = /^\s*(?:async\s+)?def\s/.test(lines[following] ?? "") ? following : -1;
 
-    // find the route decorator among the stack
-    let routeDec: (typeof decoratorStack)[number] | null = null;
-    let verb = "";
-    for (const dec of decoratorStack) {
-      const segments = dec.expr.split(".");
-      const candidateVerb = (segments[segments.length - 1] ?? "").toLowerCase();
-      if (PY_ROUTE_VERBS.has(candidateVerb) && dec.argsRegion !== null) {
-        routeDec = dec;
-        verb = candidateVerb;
-        break;
-      }
-    }
-
-    if (routeDec !== null && routeDec.argsRegion !== null) {
+    // Every route decorator of the stack is its own registration. Python applies
+    // decorators from the bottom up, so the framework registers the function
+    // wrapped by those BELOW the route decorator only: a guard above it guards
+    // nothing.
+    for (const [position, routeDec] of decoratorStack.entries()) {
+      const verb = (routeDec.expr.split(".").pop() ?? "").toLowerCase();
+      if (!PY_ROUTE_VERBS.has(verb) || routeDec.argsRegion === null) continue;
       candidates += 1;
-      const argsText = scrubbed.slice(routeDec.argsRegion.start, routeDec.argsRegion.end);
-      const args = splitTopLevelArgs(argsText);
-      if (args.length === 0) {
+      const { args, firstOffset } = callArguments(scrubbed, routeDec.argsRegion);
+      const span = args.length === 0 ? null : wholeLiteralSpan(args[0]!, firstOffset);
+      if (span === null) {
         unparsed += 1;
+        continue;
+      }
+      const routePath = sanitizeBeforeHash(original.slice(span.start, span.end));
+      if (!routePath.startsWith("/")) continue; // an ordinary decorated call
+
+      // methods: parse from the ORIGINAL region text (literals intact)
+      let methods: string[] = [];
+      const originalArgs = original.slice(routeDec.argsRegion.start, routeDec.argsRegion.end);
+      const methodsMatch = /methods\s*=\s*[\[(]([^\])]*)[\])]/.exec(originalArgs);
+      if (methodsMatch) {
+        methods = [...methodsMatch[1]!.matchAll(/["']([A-Za-z]+)["']/g)].map((x) => x[1]!.toUpperCase());
+      }
+      let method: string;
+      if (verb === "route" || verb === "api_route") {
+        method = methods.length > 0 ? [...new Set(methods)].join("|") : "GET";
       } else {
-        const leading = argsText.length - argsText.trimStart().length;
-        const argOffsetInScrubbed = routeDec.argsRegion.start + leading;
-        const span = stringLiteralSpan(args[0]!, argOffsetInScrubbed);
-        if (span === null) {
-          unparsed += 1;
-        } else {
-          const routePath = sanitizeBeforeHash(original.slice(span.start, span.end));
-          if (!routePath.startsWith("/")) {
-            // Not a route path: an ordinary decorated call.
-          } else {
-            // methods: parse from the ORIGINAL region text (literals intact)
-            let methods: string[] = [];
-            const originalArgs = original.slice(routeDec.argsRegion.start, routeDec.argsRegion.end);
-            const methodsMatch = /methods\s*=\s*[\[(]([^\])]*)[\])]/.exec(originalArgs);
-            if (methodsMatch) {
-              methods = [...methodsMatch[1]!.matchAll(/["']([A-Za-z]+)["']/g)].map((x) => x[1]!.toUpperCase());
-            }
-            let method: string;
-            if (verb === "route" || verb === "api_route") {
-              method = methods.length > 0 ? [...new Set(methods)].join("|") : "GET";
-            } else {
-              method = verb.toUpperCase();
-            }
+        method = verb.toUpperCase();
+      }
 
-            // Auth guards: stacked decorators + Depends(...) in the route
-            // decorator args or the def SIGNATURE (never the body).
-            let authGuardName: string | null = null;
-            for (const dec of decoratorStack) {
-              if (dec === routeDec) continue;
-              const lastSegment = (dec.expr.split(".").pop() ?? "").trim();
-              if (guards.has(lastSegment)) authGuardName = lastSegment;
-            }
-            if (authGuardName === null && defLineIdx !== -1) {
-              const signature = pythonSignatureRegion(lines, defLineIdx);
-              const searchRegion = [argsText, signature.text].join("\n");
-              PY_DEPENDS_RE.lastIndex = 0;
-              let depMatch: RegExpExecArray | null;
-              while ((depMatch = PY_DEPENDS_RE.exec(searchRegion)) !== null) {
-                const depName = (depMatch[1]!.split(".").pop() ?? "").trim();
-                if (guards.has(depName)) {
-                  authGuardName = depName;
-                  break;
-                }
-              }
-            }
-
-            entries.push({
-              file: file.path,
-              line: routeDec.lineIdx + 1,
-              framework: "fastapi-flask",
-              method,
-              routePath,
-              hasAuthGuard: authGuardName !== null,
-              authGuardName,
-              isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
-              rawSnippet: sanitizeBeforeHash(
-                originalLines
-                  .slice(Math.max(0, routeDec.lineIdx - 1), Math.min(originalLines.length, (defLineIdx === -1 ? routeDec.lineIdx : defLineIdx) + 2))
-                  .join("\n"),
-              ),
-            });
+      // Auth guards: decorators below this one + Depends(...) in the route
+      // decorator args or the def SIGNATURE (never the body).
+      let authGuardName: string | null = null;
+      for (const dec of decoratorStack.slice(position + 1)) {
+        const lastSegment = (dec.expr.split(".").pop() ?? "").trim();
+        if (guards.has(lastSegment)) authGuardName = lastSegment;
+      }
+      if (authGuardName === null && defLineIdx !== -1) {
+        const argsText = scrubbed.slice(routeDec.argsRegion.start, routeDec.argsRegion.end);
+        const searchRegion = [argsText, pythonSignatureRegion(lines, defLineIdx).text].join("\n");
+        PY_DEPENDS_RE.lastIndex = 0;
+        let depMatch: RegExpExecArray | null;
+        while ((depMatch = PY_DEPENDS_RE.exec(searchRegion)) !== null) {
+          const depName = (depMatch[1]!.split(".").pop() ?? "").trim();
+          if (guards.has(depName)) {
+            authGuardName = depName;
+            break;
           }
         }
       }
+
+      entries.push({
+        file: file.path,
+        line: routeDec.lineIdx + 1,
+        framework: "fastapi-flask",
+        method,
+        routePath,
+        hasAuthGuard: authGuardName !== null,
+        authGuardName,
+        isPublicByThreatModel: routeMatchesAllowlist(routePath, threatModel?.allowedPublicRoutes ?? []),
+        rawSnippet: sanitizeBeforeHash(
+          originalLines
+            .slice(Math.max(0, routeDec.lineIdx - 1), Math.min(originalLines.length, (defLineIdx === -1 ? routeDec.lineIdx : defLineIdx) + 2))
+            .join("\n"),
+        ),
+      });
     }
 
     // Advance past the whole block (decorators + signature).
@@ -1176,6 +1252,8 @@ function extractPythonRoutes(
       idx = consumed + 1;
     }
   }
+
+  unparsed += [...scrubbed.matchAll(PY_IMPERATIVE_ROUTE_RE)].length;
 
   return { entries, unparsedRouteConstructs: unparsed };
 }
@@ -1189,6 +1267,20 @@ const GO_ROUTE_RE = /\b([A-Za-z_][\w]*)\.([A-Z][A-Za-z]*)\s*\(/g;
 const GO_HINT_RE =
   /\.\s*(?:Handle|HandleFunc|Get|Post|Put|Patch|Delete|Any|Use|GET|POST|PUT|PATCH|DELETE)\s*\(\s*"/;
 
+/** A verb call on the result of another call: `….Delete("/`. */
+const GO_CHAINED_VERB_RE = /\)\s*\.\s*(GET|POST|PUT|PATCH|DELETE|ANY|Get|Post|Put|Patch|Delete|Any|Handle|HandleFunc)\s*\(/g;
+/** Route builders whose end is a handler: `r.Methods("GET").Path("/x").HandlerFunc(h)`. */
+const GO_BUILDER_RE = /\)\s*\.\s*(?:HandlerFunc|Handler)\s*\(/g;
+/** Sticky: the next `.Member(` of a chain. */
+const GO_CHAIN_MEMBER_RE = /\s*\.\s*([A-Za-z_]\w*)\s*\(/y;
+const GO_SERVER_NAME = /^(?:r|router|mux|app|e|g|rg|api|admin|srv|engine|group|v\d+)$|(?:[Rr]outer|[Gg]roup|[Mm]ux)$/;
+
+function createdAsGoRouter(scrubbed: string, receiver: string): boolean {
+  return new RegExp(
+    `(?<![.\\w])${receiver}\\s*:?=\\s*(?:(?:chi|mux)\\.NewRouter|http\\.NewServeMux|gin\\.(?:New|Default)|(?:echo|fiber|httprouter)\\.New|[\\w.]+\\.Group)\\s*\\(`,
+  ).test(scrubbed);
+}
+
 function extractGoRoutes(
   file: AuditSourceFile,
   threatModel: ThreatModelDocument | null,
@@ -1196,45 +1288,38 @@ function extractGoRoutes(
 ): FileExtraction {
   const original = file.content;
   const scrubbed = scrubStringsAndComments(original, "go");
+  const scopes = lexicalScopes(scrubbed);
   const registry = new GuardRegistry();
   const entries: EntryPointRecord[] = [];
+  /** Offsets of the chain members already read. */
+  const walked = new Set<number>();
   let unparsed = 0;
   let candidates = 0;
 
-  let match: RegExpExecArray | null;
-  GO_ROUTE_RE.lastIndex = 0;
-  while ((match = GO_ROUTE_RE.exec(scrubbed)) !== null) {
-    const receiver = match[1]!;
-    const fn = match[2]!;
-    if (!GO_VERBS.has(fn)) continue;
-    const openParenOffset = match.index + match[0].length - 1;
-    const region = collectArgRegion(scrubbed, openParenOffset);
-    if (region === null) {
-      unparsed += 1;
-      continue;
+  const guardAmong = (args: readonly string[]): string | null => {
+    for (const arg of args) {
+      const name = isAuthMiddlewareArg(arg, guards);
+      if (name !== null) return name;
     }
-    const regionText = scrubbed.slice(region.start, region.end);
-    const args = splitTopLevelArgs(regionText);
+    return null;
+  };
+
+  /** One `receiver.Verb(…)` call, with the guard of the chain it stands in. */
+  const register = (receiver: string, fn: string, region: { start: number; end: number }, offset: number, chainGuard: string | null) => {
+    const { args, firstOffset } = callArguments(scrubbed, region);
     if (args.length === 0) {
       unparsed += 1;
-      continue;
+      return;
     }
-    const leading = regionText.length - regionText.trimStart().length;
-    const firstArgOffset = region.start + leading;
-    const span = stringLiteralSpan(args[0]!, firstArgOffset);
-
-    if (fn === "Use") {
-      for (const mw of args) {
-        const guardName = isAuthMiddlewareArg(mw, guards);
-        if (guardName !== null) registry.add(receiver, { prefixes: null, name: guardName, offset: match.index });
-      }
-      continue;
-    }
-
+    const span = wholeLiteralSpan(args[0]!, firstOffset);
     if (span === null) {
-      // Non-literal first argument: skip silently (indistinguishable from an
-      // ordinary call).
-      continue;
+      // `cache.Get(key)` is an ordinary call; `r.Delete(paths.Reset, h)` is a route.
+      const handles = fn === "Handle" || fn === "HandleFunc";
+      const serves = GO_SERVER_NAME.test(receiver) || createdAsGoRouter(scrubbed, receiver);
+      if (args.length > 1 && (handles || chainGuard !== null || (serves && !/^["`]/.test(args[args.length - 1]!)))) {
+        unparsed += 1;
+      }
+      return;
     }
     candidates += 1;
     let routePath = sanitizeBeforeHash(original.slice(span.start, span.end));
@@ -1256,21 +1341,78 @@ function extractGoRoutes(
     }
     if (routePath.length === 0) {
       unparsed += 1;
-      continue;
+      return;
     }
 
     // Auth guards: ONLY middleware arguments between the path and the final
     // handler (the handler's own name never counts).
-    const middlewareArgs = args.length > 1 ? args.slice(1, -1) : [];
-    let inlineGuard: string | null = null;
-    for (const mw of middlewareArgs) {
-      inlineGuard = isAuthMiddlewareArg(mw, guards);
-      if (inlineGuard !== null) break;
-    }
-    const authGuardName = inlineGuard ?? registry.guardFor(receiver, routePath, match.index);
+    const authGuardName =
+      guardAmong(args.length > 1 ? args.slice(1, -1) : []) ?? chainGuard ?? registry.guardFor(receiver, routePath, offset);
+    entries.push(makeEntry(file, original, offset, "go-http", method, routePath, authGuardName, threatModel));
+  };
 
-    entries.push(makeEntry(file, original, match.index, "go-http", method, routePath, authGuardName, threatModel));
+  /** `r.With(mw).Delete("/x", h)`: the middleware of the chain covers its routes. */
+  const walkChain = (receiver: string, from: number, guard: string | null): void => {
+    let chainGuard = guard;
+    for (let pos = from; ; ) {
+      GO_CHAIN_MEMBER_RE.lastIndex = pos;
+      const member = GO_CHAIN_MEMBER_RE.exec(scrubbed);
+      if (member === null) return;
+      const fn = member[1]!;
+      const offset = pos + member[0].lastIndexOf(fn);
+      const region = collectArgRegion(scrubbed, GO_CHAIN_MEMBER_RE.lastIndex - 1);
+      if (region === null) {
+        unparsed += 1;
+        return;
+      }
+      pos = region.end + 1;
+      walked.add(offset);
+      if (fn === "With" || fn === "Group") chainGuard ??= guardAmong(callArguments(scrubbed, region).args);
+      else if (fn !== "Use" && GO_VERBS.has(fn)) register(receiver, fn, region, offset, chainGuard);
+    }
+  };
+
+  let match: RegExpExecArray | null;
+  GO_ROUTE_RE.lastIndex = 0;
+  while ((match = GO_ROUTE_RE.exec(scrubbed)) !== null) {
+    const receiver = match[1]!;
+    const fn = match[2]!;
+    const scoped = fn === "With" || fn === "Group";
+    const byMethod = fn === "Method" || fn === "MethodFunc" || fn === "Match";
+    if (!GO_VERBS.has(fn) && !scoped && !byMethod) continue;
+    const region = collectArgRegion(scrubbed, match.index + match[0].length - 1);
+    if (region === null) {
+      unparsed += 1;
+      continue;
+    }
+    const { args } = callArguments(scrubbed, region);
+
+    if (byMethod) {
+      // `r.Method("DELETE", "/x", h)` is a route this analyzer does not read.
+      if (args.length >= 3) unparsed += 1;
+    } else if (scoped) {
+      walkChain(receiver, region.end + 1, guardAmong(args));
+    } else if (fn === "Use") {
+      if (args.length === 0) unparsed += 1;
+      const name = guardAmong(args);
+      // A `.Use()` covers only the block it stands in.
+      const appliesAt = scopes.covers(receiver, match.index);
+      if (name !== null) registry.add(receiver, { prefixes: null, name, offset: match.index, appliesAt });
+    } else {
+      register(receiver, fn, region, match.index, null);
+      walkChain(receiver, region.end + 1, null);
+    }
   }
+
+  for (const chained of scrubbed.matchAll(GO_CHAINED_VERB_RE)) {
+    if (walked.has(chained.index + chained[0].lastIndexOf(chained[1]!))) continue;
+    const region = collectArgRegion(scrubbed, chained.index + chained[0].length - 1);
+    if (region === null) continue;
+    const { args, firstOffset } = callArguments(scrubbed, region);
+    const span = args.length < 2 ? null : wholeLiteralSpan(args[0]!, firstOffset);
+    if (span !== null && original[span.start] === "/") unparsed += 1;
+  }
+  unparsed += [...scrubbed.matchAll(GO_BUILDER_RE)].length;
 
   return { entries, unparsedRouteConstructs: unparsed };
 }

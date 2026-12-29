@@ -9,6 +9,37 @@ function deniesAccess(exchange: HttpExchange): boolean {
   return response !== null && !response.truncated && (response.status === 403 || response.status === 404);
 }
 
+const decoded = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+/**
+ * A marker proves ownership only if a server cannot produce it by echoing the
+ * request: it must be absent from the URL and the headers, and each owner's
+ * marker must be told apart from the other's.
+ */
+function requireDistinctMarkers(spec: BolaSpec, headers: readonly Record<string, string>[]): void {
+  const { a, b } = spec.resources;
+  const sent = [
+    spec.baseUrl,
+    ...[a.id, b.id].flatMap((id) => [id, `${spec.baseUrl.replace(/\/$/, "")}${spec.pathTemplate.replaceAll("{id}", id)}`]),
+    ...headers.flatMap((record) => Object.values(record)),
+  ].flatMap((value) => [value.toLowerCase(), decoded(value).toLowerCase()]);
+  for (const marker of [a.marker, b.marker]) {
+    if (sent.some((value) => value.includes(marker.toLowerCase()))) {
+      throw new ProbeError("invalid_config", "a marker must not be part of the resource id, the URL or a request header");
+    }
+  }
+  const [first, second] = [a.marker.toLowerCase(), b.marker.toLowerCase()];
+  if (first.includes(second) || second.includes(first)) {
+    throw new ProbeError("invalid_config", "the two markers must differ and must not contain each other");
+  }
+}
+
 function matchesOwner(exchange: HttpExchange, marker: string): boolean {
   return (
     exchange.response !== null &&
@@ -41,6 +72,7 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
   requireNonEmptyHeaders(headersA, "session A");
   requireNonEmptyHeaders(headersB, "session B");
   const extraHeaders = normalizeHeaders(spec.headers);
+  requireDistinctMarkers(spec, [extraHeaders, headersA, headersB]);
   const exchanges: HttpExchange[] = [];
 
   const request = async (actor: "a" | "b", id: string): Promise<HttpExchange> => {

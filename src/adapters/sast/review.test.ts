@@ -1,6 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runGitleaksAdapter } from "./gitleaks";
 import { buildOpengrepArgv, runOpengrepAdapter } from "./opengrep";
@@ -131,5 +132,52 @@ describe("F17: one long line does not lose the run", () => {
     expect(result.findings).toHaveLength(1);
     expect(result.coverage.map((c) => c.status)).toEqual(["fail"]);
     expect(result.sarifLeads[0]!.snippet.length).toBeLessThanOrEqual(4_096);
+  });
+});
+
+describe("R13: gitleaks exit code 1 without findings is not a clean run", () => {
+  const exiting = (exitCode: number, stdout: string): CommandRunner => ({
+    async run(request) {
+      const version = request.argv[0] === "version";
+      return { exitCode: version ? 0 : exitCode, signal: null, stdout: version ? "8.30.1\n" : stdout, stderr: "", timedOut: false, durationMs: 1 };
+    },
+  });
+
+  it("records exit code 1 with an empty report as no_data", async () => {
+    const result = await gitleaks(undefined, exiting(1, "[]"));
+    expect(result.coverage.map((c) => c.status)).toEqual(["no_data"]);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("passes exit code 0 with an empty report", async () => {
+    const result = await gitleaks(undefined, exiting(0, "[]"));
+    expect(result.coverage.map((c) => c.status)).toEqual(["pass"]);
+  });
+});
+
+// Needs a real binary: REDLINE_OPENGREP_BIN=/path/to/opengrep.
+describe.skipIf(!process.env.REDLINE_OPENGREP_BIN)("R1 live: opengrep and a guard above the route decorator", () => {
+  const routes = [
+    ["above", '@login_required\n' + '@app.delete("/admin/above")\ndef above():\n    pass\n'],
+    ["above-multiline", '@login_required\n' + '@app.delete(\n    "/admin/above-multiline",\n)\ndef above_multiline():\n    pass\n'],
+    ["below", '@app.delete("/admin/below")\n@login_required\ndef below():\n    pass\n'],
+    ["below-multiline", '@app.post(\n    "/admin/below-multiline",\n    tags=["a"],\n)\n# why\n@audit("x")\n\n@login_required\nasync def below_multiline():\n    pass\n'],
+    ["neighbor", '@app.delete("/admin/neighbor")\ndef neighbor():\n    pass\n'],
+    ["next", '@login_required\n' + '@app.get("/me")\ndef me():\n    pass\n'],
+  ] as const;
+
+  it("reports exactly the routes without a guard below them", () => {
+    const file = join(target, "routes.py");
+    writeFileSync(file, routes.map(([, code]) => code).join("\n"));
+    const output = execFileSync(
+      process.env.REDLINE_OPENGREP_BIN!,
+      ["scan", "--config", resolve("rules/opengrep/unauthenticated-route.yaml"), "--json", file],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const lines = routes.map(([, code]) => code).join("\n").split("\n");
+    const reported = (JSON.parse(output) as { results: { start: { line: number }; end: { line: number } }[] }).results.map(
+      (result) => /\/admin\/[a-z-]+/.exec(lines.slice(result.start.line - 1, result.end.line).join("\n"))![0],
+    );
+    expect(reported).toEqual(["/admin/above", "/admin/above-multiline", "/admin/neighbor"]);
   });
 });

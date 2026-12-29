@@ -16,9 +16,12 @@ const MAX_REQUESTS = 200;
 
 /**
  * Rate limiting must hold when a client rotates `X-Forwarded-For`. The limit
- * is first reached without spoofing. If any spoofed request is then limited,
- * the control held; if all are accepted while unspoofed requests are still
- * limited, spoofing bypassed it.
+ * is first reached without spoofing, which also shows how many requests one
+ * client gets. No spoofed address is used more often than that, so a server
+ * that counts per address cannot limit a spoofed request by its own count. If
+ * every spoofed request is then limited, the control held; if all are accepted
+ * while unspoofed requests are still limited, spoofing bypassed it. A mix
+ * proves neither.
  */
 export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<ProbeOutcome> {
   validateBaseUrl(spec.baseUrl, spec.allowedHosts);
@@ -83,26 +86,32 @@ export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<
     return blocked(`no rate limit was observed within ${spec.maxRequests} requests without spoofing`);
   }
 
-  for (let index = 0; index < spec.maxRequests; index += 1) {
-    const status = await send(spec.spoofAddresses[index % spec.spoofAddresses.length]!);
+  const threshold = controlStatuses.filter(isSuccess).length;
+  if (threshold === 0) {
+    return blocked("the first request without spoofing was already limited, so the threshold is unknown");
+  }
+  const addresses = [...new Set(spec.spoofAddresses)];
+  const spoofedRequests = Math.min(spec.maxRequests, addresses.length * threshold);
+  for (let index = 0; index < spoofedRequests; index += 1) {
+    const status = await send(addresses[index % addresses.length]!);
     if (status === null) return blocked("network error during the rate-limit check");
     statuses.push(status);
   }
 
-  const limited = statuses.find((status) => rateLimitedStatuses.includes(status));
   const details = {
     requests: exchanges.length,
     controlStatuses,
     statuses,
     spoofedHeader: spoofHeader,
-    distinctAddresses: new Set(spec.spoofAddresses).size,
+    distinctAddresses: addresses.length,
+    threshold,
     rateLimitedStatuses,
   };
-  if (limited !== undefined) {
+  if (statuses.every((status) => rateLimitedStatuses.includes(status))) {
     return {
       kind: "rate-limit-xff",
       verdict: "refuted",
-      reason: `the rate limit held under ${spoofHeader} spoofing (status ${limited})`,
+      reason: `the rate limit held under ${spoofHeader} spoofing (status ${statuses[0]})`,
       exchanges,
       details,
     };
@@ -118,6 +127,15 @@ export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<
       kind: "rate-limit-xff",
       verdict: "reproduced",
       reason: `the limit applied without spoofing and every request passed while ${spoofHeader} was spoofed`,
+      exchanges,
+      details,
+    };
+  }
+  if (statuses.some((status) => rateLimitedStatuses.includes(status))) {
+    return {
+      kind: "rate-limit-xff",
+      verdict: "blocked",
+      reason: "only some spoofed requests were limited, which shows neither a bypass nor a limit that holds",
       exchanges,
       details,
     };

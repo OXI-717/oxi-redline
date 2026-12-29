@@ -10,8 +10,14 @@ def register_routes(app, Depends, require_admin, login_required):
     def audit_records():
         return {"status": "ok"}
 
-    # ok: oxi-redline.py.unauthenticated-sensitive-route
+    # ruleid: oxi-redline.py.unauthenticated-sensitive-route
     @login_required
     @app.delete("/billing/invoice")
     def delete_invoice():
+        return {"status": "deleted"}
+
+    # ok: oxi-redline.py.unauthenticated-sensitive-route
+    @app.delete("/billing/card")
+    @login_required
+    def delete_card():
         return {"status": "deleted"}

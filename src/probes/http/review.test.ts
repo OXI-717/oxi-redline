@@ -287,7 +287,7 @@ describe("F10: refuted needs an explicit denial", () => {
     expect(result.finding.status).toBe("refuted");
   });
 
-  const writeAnswers = (status: number, readbackStatus = 200) => {
+  const writeAnswers = (status: number, readbackStatus = 200, rollbackStatus = status) => {
     let writes = 0;
     return target((req, res) => {
       if (req.method === "GET") {
@@ -296,7 +296,7 @@ describe("F10: refuted needs an explicit denial", () => {
         return;
       }
       writes += 1;
-      res.statusCode = status;
+      res.statusCode = writes === 1 ? status : rollbackStatus;
       res.end("{}");
     });
   };
@@ -313,10 +313,16 @@ describe("F10: refuted needs an explicit denial", () => {
     expect(result.finding.status).toBe("blocked");
   });
 
-  it.each([400, 403, 422])("mass assignment is refuted by status %i", async (status) => {
-    const t = await writeAnswers(status);
+  it.each([400, 403, 422])("mass assignment is refuted by status %i when the rollback is accepted", async (status) => {
+    const t = await writeAnswers(status, 200, 200);
     const result = await runner.verify(RUN, candidate("mass-assignment", "PATCH /me"), massAssignment(t));
     expect(result.finding.status).toBe("refuted");
+  });
+
+  it.each([400, 403, 422])("mass assignment stays undecided when every write gets %i", async (status) => {
+    const t = await writeAnswers(status);
+    const result = await runner.verify(RUN, candidate("mass-assignment", "PATCH /me"), massAssignment(t));
+    expect(result.finding.status).toBe("blocked");
   });
 });
 

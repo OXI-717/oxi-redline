@@ -123,6 +123,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return respond(res, 200, { ok: true });
   }
 
+  if (url.pathname === "/api/admin/account" && method === "GET") {
+    if (role !== "admin") return respond(res, 403, { error: "admin only" });
+    return respond(res, 200, { blocked: state.blocked.has(TOKEN_A) });
+  }
+
   if ((url.pathname === "/api/admin/block" || url.pathname === "/api/admin/unblock") && method === "POST") {
     if (role !== "admin") return respond(res, 403, { error: "admin only" });
     if (url.pathname === "/api/admin/block") state.blocked.add(TOKEN_A);
@@ -248,6 +253,7 @@ function revocationSpec(): SessionRevocationSpec {
     adminSession: session(TOKEN_ADMIN),
     block: { method: "POST", path: "/api/admin/block" },
     restore: { method: "POST", path: "/api/admin/unblock" },
+    confirm: { path: "/api/admin/account", field: "blocked", blockedValue: true },
   };
 }
 

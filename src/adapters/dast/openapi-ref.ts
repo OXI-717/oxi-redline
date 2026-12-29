@@ -2,6 +2,7 @@
 // Playwright sees it. `file://` and local relative references are refused
 // outright; an external reference is allowed only on an allowlisted host.
 import { parseJson } from "../../contracts/index";
+import { sendHttp } from "../../probes/http/client";
 import { hostMatchesAllowed } from "./scope";
 import { DastAdapterError } from "./types";
 
@@ -186,6 +187,8 @@ function resolveJsonPointer(document: unknown, fragment: string): unknown {
 export interface ResolveOpenApiOptions extends OpenApiRefOptions {
   /** Injected transport for tests or an offline sandbox. */
   fetchDocument?: (url: string) => Promise<string>;
+  /** The scope proxy external references are read through. Without it they are refused. */
+  proxyUrl?: string;
 }
 
 export interface ResolvedOpenApi {
@@ -193,21 +196,39 @@ export interface ResolvedOpenApi {
   externalRefs: number;
 }
 
-async function defaultFetchDocument(url: string): Promise<string> {
-  const response = await fetch(url, {
-    redirect: "manual",
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (response.status >= 300 && response.status < 400) {
-    throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref redirected to another location");
-  }
-  if (!response.ok) throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref could not be fetched");
-  const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_DOCUMENT_BYTES) {
-    throw new OpenApiRefError("too_large", "an external OpenAPI document is too large");
-  }
-  return text;
+/**
+ * Reads an external document through the scope proxy, which applies the ports,
+ * excluded paths, testing window and address rules of the manifest. The body is
+ * cut off at the size limit while it arrives, and redirects are not followed.
+ * Without a proxy there is no way to read it: a direct request would bypass all
+ * of those rules.
+ */
+function proxiedFetch(options: ResolveOpenApiOptions): (url: string) => Promise<string> {
+  return async (href) => {
+    const { proxyUrl } = options;
+    if (proxyUrl === undefined) {
+      throw new OpenApiRefError("fetch_failed", "an external OpenAPI $ref cannot be read without a scope proxy");
+    }
+    const url = new URL(href);
+    const { response } = await sendHttp({
+      baseUrl: url.origin,
+      allowedHosts: options.allowedHosts,
+      proxyUrl,
+      method: "GET",
+      path: `${url.pathname}${url.search}`,
+      headers: { accept: "application/json" },
+      timeoutMs: FETCH_TIMEOUT_MS,
+      maxResponseBytes: MAX_DOCUMENT_BYTES,
+    });
+    if (response !== null && response.status >= 300 && response.status < 400) {
+      throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref redirected to another location");
+    }
+    if (response === null || response.status < 200 || response.status >= 300) {
+      throw new OpenApiRefError("fetch_failed", "an OpenAPI $ref could not be fetched");
+    }
+    if (response.truncated) throw new OpenApiRefError("too_large", "an external OpenAPI document is too large");
+    return response.body;
+  };
 }
 
 /**
@@ -219,7 +240,7 @@ export async function resolveOpenApiRefs(
   options: ResolveOpenApiOptions,
 ): Promise<ResolvedOpenApi> {
   validateOpenApiRefs(document, options);
-  const fetchDocument = options.fetchDocument ?? defaultFetchDocument;
+  const fetchDocument = options.fetchDocument ?? proxiedFetch(options);
   const cache = new Map<string, unknown>();
   const state = { externalRefs: 0, fetches: 0 };
 
