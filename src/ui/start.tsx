@@ -1,15 +1,19 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { RunStartInput, TargetView, panelContract } from "../api";
 import { LEVELS, type Level } from "../contracts/types";
 import { LAUNCH_MODULES, type LaunchField } from "../launch";
 import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
+import { externalPlan, externalProviders } from "./external";
 import { Choice, Field, Json } from "./fields";
 import type { StartedRun } from "./launch";
-import { Failure, useAction } from "./shared";
+import { Failure, useAction, useLoad, type Rpc } from "./shared";
 
 const CUSTOM = "plan";
+const EXTERNAL = "external";
+/** No capability or typed action is called like this. */
+const TYPED = "*";
 
 function parametersOf(fields: readonly LaunchField[], values: Record<string, string>) {
   const parameters: Record<string, string | number> = {};
@@ -38,18 +42,52 @@ export function StartCheck({ targets, onStarted }: { targets: TargetView[]; onSt
   const [budget, setBudget] = useState("");
   const [revision, setRevision] = useState("");
   const [plan, setPlan] = useState("");
+  const [providerId, setProviderId] = useState("");
+  const [action, setAction] = useState("");
+  const [actionName, setActionName] = useState("");
+  const [parameterText, setParameterText] = useState("");
 
   const saved = targets.filter((entry) => entry.manifest !== null);
   const target = saved.find((entry) => entry.target_id === targetId);
   const custom = module === CUSTOM;
-  const known = custom ? undefined : LAUNCH_MODULES[module];
-  const ready = custom ? plan.trim() !== "" : target?.approved === true;
+  const external = module === EXTERNAL;
+  const known = custom || external ? undefined : LAUNCH_MODULES[module];
+
+  const found = useLoad(
+    useCallback((client: Rpc) => (external ? client.call("providers_list", null) : Promise.resolve(null)), [external]),
+  );
+  const providers = externalProviders(found.data?.providers ?? []);
+  // A revoked provider leaves the list and with it the selection.
+  const provider = providers.find((entry) => entry.id === providerId);
+  const chosenAction = (action === TYPED ? actionName : action).trim();
+  const manifest = target?.manifest ?? null;
+  const levels = !external || manifest === null ? LEVELS : LEVELS.slice(0, LEVELS.indexOf(manifest.max_level) + 1);
+  const chosenLevel = levels.find((entry) => entry === level);
+  // The same default as for a built-in module that works from L0.
+  const automatic = manifest === null ? null : manifest.network_profile === "dast-passthrough" ? "L0" : manifest.max_level;
+  const ready = custom
+    ? plan.trim() !== ""
+    : target?.approved === true && (!external || (provider !== undefined && chosenAction !== ""));
 
   const request = (): RunStartInput => {
-    if (known === undefined) return { mode: "plan", plan };
-    const parameters = parametersOf(known.fields, values);
+    if (custom) return { mode: "plan", plan };
+    const parameters = known === undefined ? {} : parametersOf(known.fields, values);
     const usd = budget.trim() === "" ? null : Number(budget);
     if (usd !== null && !(usd >= 0)) throw new Error("Token budget: enter a number of US dollars");
+    if (external) {
+      return {
+        mode: "plan",
+        plan: externalPlan({
+          manifest: manifest!,
+          provider: provider!.id,
+          action: chosenAction,
+          parameters: parameterText,
+          level: chosenLevel ?? automatic!,
+          revision: revision.trim(),
+          budget: usd,
+        }),
+      };
+    }
     return {
       mode: "scan",
       target_id: targetId,
@@ -80,6 +118,7 @@ export function StartCheck({ targets, onStarted }: { targets: TargetView[]; onSt
                 ...Object.entries(LAUNCH_MODULES).map(
                   ([id, entry]) => [id, `${id} (${entry.provider})`] as const,
                 ),
+                [EXTERNAL, "External provider"],
                 [CUSTOM, "Custom RunPlan JSON"],
               ]}
               {...(known === undefined ? {} : { hint: `Needs the provider ${known.provider} approved under Providers.` })}
@@ -113,7 +152,52 @@ export function StartCheck({ targets, onStarted }: { targets: TargetView[]; onSt
               </Button>
             </p>
           )}
-          {known === undefined ? (
+          {!external ? null : found.error !== null ? (
+            <Failure>{found.error}</Failure>
+          ) : found.data === null ? (
+            <p className="text-muted-foreground">Loading providers…</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Choice
+                  label="External provider"
+                  value={provider?.id ?? ""}
+                  onChange={(value) => {
+                    setProviderId(value);
+                    setAction("");
+                    fail(null);
+                  }}
+                  options={[
+                    ["", "Choose a provider"],
+                    ...providers.map((entry) => [entry.id, `${entry.name} (${entry.id})`] as const),
+                  ]}
+                />
+                <Choice
+                  label="Action"
+                  value={action}
+                  onChange={setAction}
+                  options={[
+                    ["", "Choose an action"],
+                    ...(provider?.capabilities ?? []),
+                    [TYPED, "Type an action name"],
+                  ]}
+                />
+                {action === TYPED ? <Field label="Action name" value={actionName} onChange={setActionName} /> : null}
+              </div>
+              {providers.length > 0 ? null : (
+                <p className="text-muted-foreground">
+                  No external provider is approved. Install one and approve it under Providers.
+                </p>
+              )}
+              <Json
+                label="Parameters (JSON object, optional)"
+                value={parameterText}
+                onChange={setParameterText}
+                hint="Values are text, numbers or true/false."
+              />
+            </>
+          )}
+          {custom ? (
             <Json
               label="RunPlan JSON"
               value={plan}
@@ -122,7 +206,7 @@ export function StartCheck({ targets, onStarted }: { targets: TargetView[]; onSt
             />
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {known.fields.map((field) => (
+              {known?.fields.map((field) => (
                 <Field
                   key={field.name}
                   label={field.label}
@@ -132,9 +216,9 @@ export function StartCheck({ targets, onStarted }: { targets: TargetView[]; onSt
               ))}
               <Choice
                 label="Level"
-                value={level}
+                value={chosenLevel ?? ""}
                 onChange={setLevel}
-                options={[["", "Automatic"], ...LEVELS]}
+                options={[["", external && automatic !== null ? `Automatic (${automatic})` : "Automatic"], ...levels]}
               />
               <Field label="Token budget (USD)" value={budget} onChange={setBudget} placeholder="0" />
               <Field label="Code revision (hex, optional)" value={revision} onChange={setRevision} />

@@ -2,8 +2,9 @@
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { RunView, TargetView } from "../api";
+import type { ProviderView, RunView, TargetView } from "../api";
 import type { TargetManifest } from "../contracts/types";
+import { parsePlan } from "../orchestrator/plan";
 import { currentManifest } from "../orchestrator/testing";
 
 const AT = "2026-01-15T11:07:49Z";
@@ -214,5 +215,124 @@ describe("start check", () => {
     fill("RunPlan JSON", '{"plan_version":1}');
     click("Start check");
     await waitFor(() => expect(calls("run_start")[0]!.input).toEqual({ mode: "plan", plan: '{"plan_version":1}' }));
+  });
+});
+
+const provider = (id: string, approved: boolean, capabilities: string[] = ["handshake"]): ProviderView => ({
+  id,
+  name: `Provider ${id}`,
+  version: "1.0.0",
+  origin: "plugin demo",
+  approved,
+  approval: `${id}@${"c".repeat(64)}`,
+  capabilities,
+});
+
+describe("external provider", () => {
+  const options = (label: string) =>
+    [...(slot!.getByLabelText(label) as HTMLSelectElement).options].map((option) => option.value);
+
+  async function external(providers: ProviderView[], targets: TargetView[] = [target("trusted", true)]) {
+    const view = await open({
+      targets_list: () => ({ targets }),
+      providers_list: () => ({ providers, problems: [], truncated_count: 0 }),
+      run_start: () => ({ run_id: run.run_id, target_id: "trusted", state: "running" }),
+      run_get: () => new Promise(() => {}),
+    });
+    await view.findByLabelText("Module");
+    fill("Module", "external");
+    await view.findByLabelText("External provider");
+    return view;
+  }
+
+  it("offers only approved providers this project does not ship", async () => {
+    await external([
+      provider("redline-ts-security", true),
+      provider("redline-engine", true),
+      provider("outpost-agent", true),
+      provider("demo-approved", true),
+      provider("demo-waiting", false),
+    ]);
+    expect(options("External provider")).toEqual(["", "demo-approved"]);
+  });
+
+  it("explains how to get one when none is approved", async () => {
+    const view = await external([provider("demo-waiting", false), provider("redline-engine", true)]);
+    view.getByText(/No external provider is approved/);
+    expect(options("External provider")).toEqual([""]);
+    expect(start().disabled).toBe(true);
+  });
+
+  it("needs an approved target, a provider and an action", async () => {
+    await external([provider("demo-scanner", true)], [target("fresh", false), target("trusted", true)]);
+    fill("Target", "fresh");
+    fill("External provider", "demo-scanner");
+    fill("Action", "handshake");
+    expect(start().disabled).toBe(true);
+    fill("Target", "trusted");
+    expect(start().disabled).toBe(false);
+    fill("Action", "");
+    expect(start().disabled).toBe(true);
+  });
+
+  it("offers no level above max_level of the target", async () => {
+    const manifest = { ...currentManifest(), target_id: "trusted", max_level: "L1" as const };
+    await external([provider("demo-scanner", true)], [target("trusted", true, manifest)]);
+    fill("Target", "trusted");
+    expect(options("Level")).toEqual(["", "L0", "L1"]);
+  });
+
+  it.each([
+    ["{", /valid JSON/],
+    ['{"a":1,"a":2}', /valid JSON/],
+    ["[1]", /JSON object/],
+    ['"text"', /JSON object/],
+    ['{"a":{"b":1}}', /text, a number or true\/false/],
+    ['{"a":null}', /text, a number or true\/false/],
+    ['{"action":"other"}', /set by the Action field/],
+  ])("refuses the parameters %s before anything is sent", async (text, message) => {
+    const view = await external([provider("demo-scanner", true)]);
+    fill("Target", "trusted");
+    fill("External provider", "demo-scanner");
+    fill("Action", "handshake");
+    fill("Parameters (JSON object, optional)", text);
+    click("Start check");
+    expect((await view.findByRole("alert")).textContent).toMatch(message);
+    expect(calls("run_start")).toHaveLength(0);
+  });
+
+  it("sends a plan the core accepts", async () => {
+    const view = await external([provider("demo-scanner", true, ["handshake", "x-demo-crawl"])]);
+    fill("Target", "trusted");
+    fill("External provider", "demo-scanner");
+    fill("Action", "x-demo-crawl");
+    fill("Level", "L1");
+    fill("Token budget (USD)", "2.5");
+    fill("Code revision (hex, optional)", "abcdef1");
+    fill("Parameters (JSON object, optional)", '{"depth":3,"follow":true,"start_path":"/"}');
+    click("Start check");
+    await view.findByRole("tab", { name: "Runs", selected: true });
+    const input = calls("run_start")[0]!.input as { mode: string; plan: string };
+    expect(input.mode).toBe("plan");
+    const plan = parsePlan(input.plan);
+    expect(plan).toMatchObject({ level: "L1", token_budget_usd: 2.5, code_revision: "abcdef1" });
+    expect(plan.target_manifest.target_id).toBe("trusted");
+    expect(plan.steps).toEqual([
+      { provider: "demo-scanner", parameters: { depth: 3, follow: true, start_path: "/", action: "x-demo-crawl" } },
+    ]);
+  });
+
+  it("takes a typed action name and defaults to the lowest level", async () => {
+    await external([provider("demo-scanner", true)]);
+    fill("Target", "trusted");
+    fill("External provider", "demo-scanner");
+    fill("Action", "*");
+    expect(start().disabled).toBe(true);
+    fill("Action name", " inventory ");
+    click("Start check");
+    await waitFor(() => expect(calls("run_start")).toHaveLength(1));
+    const plan = parsePlan((calls("run_start")[0]!.input as { plan: string }).plan);
+    expect(plan).toMatchObject({ level: "L0", code_revision: "0000000", token_budget_usd: 0 });
+    expect(plan.steps[0]!.parameters).toEqual({ action: "inventory" });
   });
 });

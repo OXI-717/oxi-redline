@@ -33,6 +33,10 @@ export interface ComposeService {
   volumes: { raw: string; line: number }[];
   /** Long-syntax volume mounts (`- type: bind` with `source:`/`target:`). */
   longVolumes: { source: string | null; target: string | null; line: number }[];
+  /** Capability names of `cap_add`, after interpolation defaults. */
+  capAdd: { value: string; line: number }[];
+  /** `environment` entries as written; an entry without a value is left out. */
+  environment: { key: string; value: string; line: number }[];
 }
 
 export interface ComposeParseResult {
@@ -48,6 +52,8 @@ export interface ComposeParseResult {
    * other than the default the parser reads, so they can fail but never pass.
    */
   interpolatedSettings: string[];
+  /** Lines (from 1, inclusive) holding a value that no excerpt may show. */
+  redactions: { from: number; to: number; values: string[] }[];
 }
 
 const SENSITIVE_DB_PORTS = new Map<number, string>([
@@ -63,6 +69,15 @@ const SENSITIVE_DB_PORTS = new Map<number, string>([
   [5984, "CouchDB"],
   [2379, "etcd"],
   [9042, "Cassandra"],
+]);
+
+const DANGEROUS_CAPABILITIES = new Set([
+  "SYS_ADMIN",
+  "NET_ADMIN",
+  "SYS_PTRACE",
+  "SYS_MODULE",
+  "DAC_OVERRIDE",
+  "ALL",
 ]);
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
@@ -301,11 +316,198 @@ function parseFlowMapping(item: string): Map<string, string> | null {
   return map;
 }
 
+const SECRET_KEY = /PASSWORD|SECRET|TOKEN|API_KEY|PRIVATE_KEY/i;
+/** Names a setting about a secret: where it is, or how long it lives. */
+const SECRET_SETTING_KEY =
+  /_(FILE|PATH|DIR|URL|URI|ENDPOINT|TTL|EXPIRY|EXPIRES_IN|LIFETIME|TIMEOUT|LENGTH|MIN|MAX|NAME|HEADER|ALGORITHM|POLICY|ENABLED|REQUIRED)$/i;
+/** `$VAR`, `${VAR}` or `${VAR<op>word}` with no reference left inside the word. */
+const REFERENCE = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:(:?[-+?])([^${}]*))?\}|\$[A-Za-z_][A-Za-z0-9_]*/g;
+/** A reference without braces: inside single quotes it may as well be meant literally. */
+const BARE_NAME = /^\$[A-Za-z_][A-Za-z0-9_]*$/;
+const BLOCK_SCALAR = /^[|>][0-9+-]*$/;
+
+type SecretState = "literal" | "default" | "none";
+
+function secretState(key: string, value: string): SecretState {
+  if (!SECRET_KEY.test(key) || SECRET_SETTING_KEY.test(key)) return "none";
+  if (/^(|~|null|true|false|yes|no|on|off)$/i.test(value) || value.startsWith("/run/secrets/")) return "none";
+  // `$$` is a literal dollar. References are removed innermost first: what
+  // remains is text that the file itself holds.
+  let rest = value.replaceAll("$$", "\0");
+  let fallback = false;
+  for (let before = ""; before !== rest; ) {
+    before = rest;
+    rest = rest.replace(REFERENCE, (_match, operator: string | undefined, word: string | undefined) => {
+      if (word && !operator!.endsWith("?")) fallback = true;
+      return "";
+    });
+  }
+  if (rest !== "") return "literal";
+  return fallback ? "default" : "none";
+}
+
+/** A block scalar or an unclosed quote: the lines below belong to the value, `#` included. */
+function opensRawValue(opener: string): boolean {
+  const value = opener.replace(/^(?:[!&]\S*\s+)+/, "");
+  if (BLOCK_SCALAR.test(value)) return true;
+  if (value.startsWith('"')) return !/^"(?:[^"\\]|\\.)*"/.test(value);
+  return value.startsWith("'") && !/^'(?:[^']|'')*'/.test(value);
+}
+
+interface ServiceBlock {
+  service: ComposeService;
+  key: "cap_add" | "environment";
+  /** Index of the line with the key, and the indent of that line. */
+  start: number;
+  indent: number;
+}
+
+/**
+ * Reads one `cap_add` or `environment` property: a block list, a block map or a
+ * flow collection. What cannot be read is reported and hidden from excerpts.
+ */
+function readServiceBlock(block: ServiceBlock, lines: readonly string[], result: ComposeParseResult): void {
+  const { service, key, start, indent } = block;
+  // Only the lines of this block are read: a file may hold very many blocks.
+  const code = (i: number): string => stripYamlComment(lines[i] ?? "");
+  let end = start;
+  // Deeper lines count as written: a `#` there may be part of a value.
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const depth = lines[i]!.search(/\S/);
+    if (depth === -1) continue;
+    if (depth <= indent) {
+      const text = code(i).trim();
+      if (text === "") continue;
+      if (depth !== indent || !/^[-\]}]/.test(text)) break;
+    }
+    end = i;
+  }
+
+  const unreadable = (what: string, line: number): void => {
+    result.unsupportedConstructs.push(`${what} in ${key} at line ${line}`);
+    if (key === "environment") result.redactions.push({ from: start + 1, to: end + 1, values: [] });
+  };
+
+  const add = (name: string, raw: string, from: number, to: number, quoted = false): void => {
+    const value = stripAnchor(raw);
+    if (value.startsWith("*")) {
+      unreadable("alias reference", from);
+      return;
+    }
+    const text = unquote(value);
+    service.environment.push({ key: name, value: text, line: from });
+    const state = secretState(name, text);
+    const ambiguous =
+      state === "none" && SECRET_KEY.test(name) && (quoted || value.startsWith("'")) && BARE_NAME.test(text);
+    if (state === "none" && !ambiguous) return;
+    result.redactions.push({ from, to, values: [text] });
+    if (state === "default") {
+      result.unsupportedConstructs.push(`the literal default of a secret variable at line ${from} was not judged`);
+    } else if (ambiguous) {
+      result.unsupportedConstructs.push(`a single-quoted secret that looks like a variable at line ${from} was not judged`);
+    }
+  };
+
+  /** One item of a list: a capability, or `KEY=value`. */
+  const item = (raw: string, from: number, to: number): void => {
+    const entry = stripAnchor(raw);
+    if (entry.startsWith("*")) unreadable("alias reference", from);
+    else if (entry.startsWith("{")) unreadable("unreadable entry", from);
+    else if (key === "cap_add") {
+      service.capAdd.push({ value: unquote(applyInterpolationDefaults(entry)), line: from });
+    } else {
+      const text = unquote(entry);
+      const at = text.indexOf("=");
+      if (at !== -1) add(text.slice(0, at).trim(), text.slice(at + 1), from, to, entry.startsWith("'"));
+    }
+  };
+
+  const flow = (text: string, line: number): void => {
+    const scan = scanFlow(text.slice(1));
+    if (scan.end === -1) {
+      unreadable("unterminated collection", line);
+    } else if (text.startsWith("[")) {
+      for (const entry of scanFlow(text.slice(1, scan.end + 1)).items) item(entry, start + 1, end + 1);
+    } else if (key === "environment") {
+      const map = parseFlowMapping(text.slice(0, scan.end + 2));
+      if (map === null) unreadable("unreadable mapping", line);
+      else for (const [name, value] of map) add(name, value, start + 1, end + 1);
+    } else {
+      unreadable("unreadable value", line);
+    }
+  };
+
+  const children: number[] = [];
+  for (let i = start + 1; i <= end; i += 1) if (code(i).trim() !== "") children.push(i);
+  const head = code(start);
+  const inline = stripAnchor(head.slice(head.indexOf(":") + 1));
+  const first = inline !== "" ? inline : stripAnchor(code(children[0] ?? -1).trim());
+
+  if (/^[[{]/.test(first)) {
+    const written = [inline, ...children.map((i) => code(i).trim())].join(" ").trim();
+    flow(stripAnchor(written), start + 1);
+    return;
+  }
+  if (inline !== "") {
+    if (inline.startsWith("*")) unreadable("alias reference", start + 1);
+    else if (!/^(~|null)$/i.test(inline)) unreadable("unreadable value", start + 1);
+    return;
+  }
+
+  const childIndent = children.length > 0 ? code(children[0]!).search(/\S/) : -1;
+  const depthOf = (i: number): number => lines[i]!.search(/\S/);
+  for (let at = 0; at < children.length; ) {
+    const i = children[at]!;
+    const text = code(i).trim();
+    const listed = text.startsWith("-");
+    const pair = listed ? null : /^("[^"]*"|'[^']*'|<<|[^\s:'"*&[{][^:]*?)\s*:(?:\s+(.*))?$/.exec(text);
+    const head = listed ? text.slice(1).trim() : stripAnchor(pair?.[2] ?? "");
+    // The value may start on the line below its key or dash.
+    const below = head === "" && at + 1 < children.length ? code(children[at + 1]!).trim() : "";
+    const opener = head || below;
+    const raw = opensRawValue(opener);
+    const rest: number[] = [];
+    if (raw) {
+      // Deeper and blank lines are the value, whatever they look like.
+      for (let line = i + 1; line <= end && (depthOf(line) === -1 || depthOf(line) > childIndent); line += 1) {
+        rest.push(line);
+      }
+    }
+    at += 1;
+    // Deeper lines continue the entry: a folded value.
+    while (at < children.length && (children[at]! <= (rest.at(-1) ?? i) || depthOf(children[at]!) > childIndent)) {
+      if (!raw) rest.push(children[at]!);
+      at += 1;
+    }
+    const last = (rest.findLast((line) => depthOf(line) !== -1) ?? i) + 1;
+    const read = (line: number): string => (raw ? lines[line]! : code(line)).trim();
+
+    if (listed) {
+      let parts = [head, ...rest.map(read)];
+      // A block scalar item: its indicator is not part of the text.
+      if (BLOCK_SCALAR.test(head)) parts = parts.slice(1);
+      item(parts.join(" ").trim(), i + 1, last);
+      continue;
+    }
+    if (pair === null || key === "cap_add") {
+      unreadable(text.startsWith("*") ? "alias reference" : "unrecognized content", i + 1);
+      continue;
+    }
+    // The main pass already reports a merge key.
+    if (pair[1] === "<<") continue;
+    const parts = [head, ...rest.map(read)].filter((part) => part !== "");
+    if (raw && BLOCK_SCALAR.test(opener.replace(/^(?:[!&]\S*\s+)+/, ""))) parts.shift();
+    add(unquote(pair[1]!), parts.join(" "), i + 1, last);
+  }
+}
+
 export function parseDockerCompose(content: string): ComposeParseResult {
   const lines = content.split(/\r?\n/);
   const services: ComposeService[] = [];
   const unsupportedConstructs: string[] = [];
   const interpolatedSettings: string[] = [];
+  const result: ComposeParseResult = { services, unsupportedConstructs, interpolatedSettings, redactions: [] };
+  const blocks: ServiceBlock[] = [];
   /** Key of the service property the current line belongs to. */
   let openProperty: string | null = null;
 
@@ -502,6 +704,8 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         ports: [],
         volumes: [],
         longVolumes: [],
+        capAdd: [],
+        environment: [],
       };
       services.push(currentService);
       propertyIndent = -1;
@@ -510,7 +714,15 @@ export function parseDockerCompose(content: string): ComposeParseResult {
         applyFlowService(currentService, value, lineNum);
         const written = literal.trim();
         const flow = parseFlowMapping(stripAnchor(written.slice(written.indexOf(":") + 1).trim()));
-        for (const [key, text] of flow ?? []) noteVariable(key, text, lineNum);
+        for (const [key, text] of flow ?? []) {
+          noteVariable(key, text, lineNum);
+          if (key !== "cap_add" && key !== "environment") continue;
+          // Read as a block of this one line, from the text before defaults.
+          const alone: string[] = [];
+          alone[idx] = `${key}: ${text}`;
+          readServiceBlock({ service: currentService, key, start: idx, indent: 0 }, alone, result);
+        }
+        if (flow === null) result.redactions.push({ from: lineNum, to: lineNum, values: [] });
       }
       continue;
     }
@@ -519,6 +731,9 @@ export function parseDockerCompose(content: string): ComposeParseResult {
     if (propertyIndent === -1) propertyIndent = indent;
     if (indent === propertyIndent && !trimmed.startsWith("-")) {
       openProperty = unquote(/^("[^"]*"|'[^']*'|[a-zA-Z0-9_-]+)\s*:/.exec(trimmed)?.[1] ?? "");
+      if (openProperty === "cap_add" || openProperty === "environment") {
+        blocks.push({ service: currentService, key: openProperty, start: idx, indent });
+      }
     }
     noteVariable(openProperty, literal, lineNum);
 
@@ -685,6 +900,7 @@ export function parseDockerCompose(content: string): ComposeParseResult {
 
   flushLongPort();
   flushLongVolume();
+  for (const block of blocks) readServiceBlock(block, lines, result);
   if (flowArray.key !== null) unsupportedConstructs.push(`unterminated ${flowArray.key} list`);
 
   // Settings that decide exposure must be fully known.
@@ -706,7 +922,27 @@ export function parseDockerCompose(content: string): ComposeParseResult {
       unsupportedConstructs.push(`unresolved variable at line ${service.privilegedLine}`);
     }
   }
-  return { services, unsupportedConstructs, interpolatedSettings };
+  return result;
+}
+
+const REDACTED = "[REDACTED:secret]";
+/** A shorter value is hidden only where it is written, not wherever it recurs. */
+const MIN_REPEATED_VALUE = 4;
+
+/** Hides secret values in the text that excerpts are cut from. Lines keep their place. */
+function redactValues(lines: readonly string[], redactions: ComposeParseResult["redactions"]): string[] {
+  const clean = [...lines];
+  for (const { from, to } of redactions) {
+    for (let i = from - 1; i < to && i < clean.length; i += 1) {
+      // Only the first line names a key; a later one may be nothing but the value.
+      const key = i === from - 1 ? /^\s*(?:-\s*)?["']?[A-Za-z0-9_.-]+["']?\s*[:=]/.exec(clean[i]!)?.[0] : undefined;
+      clean[i] = `${key ?? /^\s*/.exec(clean[i]!)![0]} ${REDACTED}`;
+    }
+  }
+  const values = redactions.flatMap((entry) => entry.values).filter((value) => value.length >= MIN_REPEATED_VALUE);
+  // Longest first, so that a value inside another one leaves no remainder.
+  values.sort((a, b) => b.length - a.length);
+  return clean.map((line) => values.reduce((text, value) => text.replaceAll(value, REDACTED), line));
 }
 
 function isWildcardOrPublicHostIp(hostIp: string | null): boolean {
@@ -747,8 +983,8 @@ export function auditDockerCompose(
 ): ConfigAuditResult {
   const normPath = normalizeAssetPath(filePath);
   const asset = options.asset ?? normPath;
-  const lines = sanitizePreservingLines(content).split(/\r?\n/);
-  const { services, unsupportedConstructs, interpolatedSettings } = parseDockerCompose(content);
+  const { services, unsupportedConstructs, interpolatedSettings, redactions } = parseDockerCompose(content);
+  const lines = redactValues(sanitizePreservingLines(content).split(/\r?\n/), redactions);
   const drafts: FindingDraft[] = [];
   /** Findings that a variable could turn into something else. */
   let unconfirmed = 0;
@@ -809,6 +1045,40 @@ export function auditDockerCompose(
         severity: "high",
         remediation: `Remove \`network_mode: host\` from service ${service.name}; publish only the required ports bound to loopback and enforce DOCKER-USER firewall rules.`,
         rawEvidence: snippet(lines, service.networkModeLine),
+        sourceTool: "redline-config-compose",
+        commandArgv: ["redline-config-compose", "--file", normPath],
+      });
+    }
+
+    for (const { value, line } of service.capAdd) {
+      const name = value.toUpperCase().replace(/^CAP_/, "");
+      if (!DANGEROUS_CAPABILITIES.has(name)) continue;
+      drafts.push({
+        attackClass: "config/compose-dangerous-cap",
+        asset,
+        location: `${normPath}:${line}`,
+        payload: `service=${service.name} cap_add=${name}`,
+        title: `Dangerous Linux capability ${name} added to service ${service.name}`,
+        severity: "high",
+        remediation: "Drop all capabilities with `cap_drop: [ALL]` and add back only the narrow ones the service needs.",
+        rawEvidence: snippet(lines, line),
+        sourceTool: "redline-config-compose",
+        commandArgv: ["redline-config-compose", "--file", normPath],
+      });
+    }
+
+    for (const { key, value, line } of service.environment) {
+      if (secretState(key, value) !== "literal") continue;
+      drafts.push({
+        attackClass: "config/compose-hardcoded-secret",
+        asset,
+        location: `${normPath}:${line}`,
+        payload: `service=${service.name} environment=${key}`,
+        title: `Hardcoded secret ${key} in the environment of service ${service.name}`,
+        severity: "high",
+        remediation:
+          "Remove the value from the compose file and rotate it. Pass it as a Docker secret or set it from a variable outside the repository.",
+        rawEvidence: snippet(lines, line),
         sourceTool: "redline-config-compose",
         commandArgv: ["redline-config-compose", "--file", normPath],
       });
