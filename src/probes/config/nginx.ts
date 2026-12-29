@@ -469,6 +469,71 @@ function checkSecurityHeaders(
   }
 }
 
+const WEAK_TLS_PROTOCOLS = new Set(["sslv2", "sslv3", "tlsv1", "tlsv1.1"]);
+const CLIENT_XFF_VALUES = new Set(["$http_x_forwarded_for", "${http_x_forwarded_for}"]);
+
+/** Rules that hold for a directive wherever it stands, snippets included. */
+function checkDirectives(
+  directives: readonly NginxDirective[],
+  filePath: string,
+  lines: readonly string[],
+  asset: string,
+  drafts: FindingDraft[],
+): void {
+  const report = (
+    dir: NginxDirective,
+    rule: Pick<FindingDraft, "attackClass" | "payload" | "title" | "severity" | "remediation">,
+  ): void => {
+    drafts.push({
+      ...rule,
+      asset,
+      location: `${filePath}:${dir.line}`,
+      rawEvidence: snippetLines(lines, dir.line, 2),
+      sourceTool: "redline-config-nginx",
+      commandArgv: ["redline-config-nginx", "--file", filePath],
+    });
+  };
+
+  for (const dir of directives) {
+    if (dir.name === "autoindex" && dir.args[0]?.toLowerCase() === "on") {
+      report(dir, {
+        attackClass: "config/nginx-autoindex",
+        payload: "autoindex on",
+        title: "Directory listing is enabled (autoindex on)",
+        severity: "medium",
+        remediation: "Remove `autoindex on;` or set `autoindex off;` so that directory contents are not listed.",
+      });
+    }
+    if (dir.name === "ssl_protocols") {
+      const weak = dir.args.filter((arg) => WEAK_TLS_PROTOCOLS.has(arg.toLowerCase()));
+      if (weak.length > 0) {
+        report(dir, {
+          attackClass: "config/nginx-weak-tls",
+          payload: `ssl_protocols enables ${weak.join(" ")}`,
+          title: `Obsolete TLS protocols are enabled (${weak.join(", ")})`,
+          severity: "high",
+          remediation: "Allow only `ssl_protocols TLSv1.2 TLSv1.3;`.",
+        });
+      }
+    }
+    if (
+      dir.name === "proxy_set_header" &&
+      dir.args[0]?.toLowerCase() === "x-forwarded-for" &&
+      CLIENT_XFF_VALUES.has(dir.args[1]?.toLowerCase() ?? "")
+    ) {
+      report(dir, {
+        attackClass: "config/nginx-untrusted-xff",
+        payload: "X-Forwarded-For is taken from the client header",
+        title: "Client-supplied X-Forwarded-For is passed to the upstream",
+        severity: "medium",
+        remediation:
+          "Set X-Forwarded-For to `$remote_addr`, or to `$proxy_add_x_forwarded_for` when the upstream trusts only the last hop.",
+      });
+    }
+    checkDirectives(dir.children, filePath, lines, asset, drafts);
+  }
+}
+
 export function auditNginxConfig(
   filePath: string,
   content: string,
@@ -486,6 +551,7 @@ export function auditNginxConfig(
   const topServers = ast.filter((d) => d.name === "server");
   const rootHeaders = extractAddHeaders(ast);
   const rootHasLimitReq = hasLimitReq(ast);
+  checkDirectives(ast, normPath, lines, asset, drafts);
 
   const inspectServer = (
     server: NginxDirective,
