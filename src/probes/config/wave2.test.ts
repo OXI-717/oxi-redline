@@ -85,6 +85,27 @@ describe("R18: a regex location never passes unread", () => {
     expect(status(nginx("~ ^/v[0-9]+/login"))).toBe("fail");
   });
 
+  describe("a static suffix on one branch of a regex says nothing about the others", () => {
+    const files = (location: string) => nginx(location, "expires 30d;");
+
+    it.each(["~ ^/docs/|\\.css$", "~ ^/docs|\\.css$", "~* \\.css$|^/redoc$"])("keeps the docs finding of %s", (location) => {
+      const result = files(location);
+      expect(classes(result)).toContain("config/exposed-api-docs");
+      expect(status(result)).toBe("fail");
+    });
+
+    it.each(["~ ^/api/|\\.css$", "~ \\.css$|^/files", "~ (\\.js)$|x"])("does not pass %s", (location) => {
+      expect(status(files(location))).toBe("no_data");
+    });
+
+    it.each(["~ \\.css$|\\.js$", "~* \\.(png|jpg)$|\\.(css|js)$", "~ ^/a(b|c)/.*\\.css$"])(
+      "passes %s, where every branch is static",
+      (location) => {
+        expect(status(files(location))).toBe("pass");
+      },
+    );
+  });
+
   it("reads a modifier written without a space", () => {
     expect(classes(nginx("~^/(auth|login)"))).toContain("config/missing-rate-limit");
   });

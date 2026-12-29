@@ -1,5 +1,7 @@
 // The built-in provider, started by the real host as a child process.
 import { mkdirSync, appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -157,6 +159,33 @@ describe("registration", () => {
     expect(findings).toEqual([]);
   }, 60_000);
 });
+
+/** A lab whose block endpoint marks the account and leaves its session working. */
+async function startRevocationTarget(): Promise<LabTarget> {
+  const seen: string[] = [];
+  let state = "active";
+  const server = createServer((request, response) => {
+    seen.push(`${request.method} ${request.url}`);
+    const answer = (status: number, body: object) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+    };
+    if (request.headers["x-test-session"] === undefined) return answer(401, { error: "no session" });
+    if (request.method === "PATCH" && request.url === "/api/block") state = "blocked";
+    answer(200, { state });
+  });
+  await new Promise<void>((done) => server.listen(0, LOOPBACK, done));
+  const { port } = server.address() as AddressInfo;
+  return {
+    port,
+    url: `http://${LOOPBACK}:${port}`,
+    seen,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    },
+  };
+}
 
 describe("modules", () => {
   it("audits a configuration directory", async () => {
@@ -375,6 +404,64 @@ describe("modules", () => {
     for (const { gaps } of [unproxied, outside]) {
       expect(gaps).toContainEqual(expect.objectContaining({ status: "not_supported" }));
     }
+  });
+
+  it("reads an external schema reference of a schema test through the scope proxy", async () => {
+    const marker = join(directory, "started");
+    const scanner = writeFakeScanner(directory, marker);
+    await register({ pins: { schemathesis: [sha256Hex(readFileSync(scanner))] } });
+    const schemaPath = join(directory, "openapi.json");
+    const info = { title: "lab", version: "1" };
+    const content = { "application/json": { schema: { $ref: `https://${LOOPBACK}:${lab.port}/schemas.json#/A` } } };
+    const paths = { "/api/profile": { get: { responses: { "200": { description: "ok", content } } } } };
+    writeFileSync(schemaPath, JSON.stringify({ openapi: "3.0.3", info, paths }));
+    const role = (label: string) => ({ label, headers: { "x-test-session": label } });
+    const specPath = join(directory, "spec.json");
+    writeFileSync(specPath, JSON.stringify({ schemaPath, baseUrl: lab.url, roles: [role("a"), role("b")] }));
+    const { gaps } = await run({
+      module: "dast",
+      tool: "schemathesis",
+      binary_path: scanner,
+      spec_path: specPath,
+      proxy_url: proxy.url,
+    });
+    expect(proxy.seen).toEqual([`CONNECT ${LOOPBACK}:${lab.port}`]);
+    // The lab speaks no TLS: the reference stays unread and nothing is scanned.
+    expect(existsSync(marker)).toBe(false);
+    expect(gaps).toContainEqual(expect.objectContaining({ reason: expect.stringContaining("could not be fetched") }));
+  }, 60_000);
+
+  /** A session that outlives the block, and an account state that shows the block. */
+  const revocation = async (confirmPath: string) => {
+    await lab.close();
+    lab = await startRevocationTarget();
+    const path = join(directory, "revocation.json");
+    const check = {
+      kind: "session-revocation",
+      baseUrl: lab.url,
+      checkPath: "/api/profile",
+      session: { headers: { "x-test-session": "synthetic" } },
+      block: { method: "PATCH", path: "/api/block" },
+      confirm: { path: confirmPath, field: "state", blockedValue: "blocked" },
+    };
+    writeFileSync(path, JSON.stringify({ checks: [check] }));
+    await register();
+    return run({ module: "http_verify", check_path: path, proxy_url: proxy.url });
+  };
+
+  it("reproduces a surviving session when the check confirms the block", async () => {
+    const { findings } = await revocation("/api/account");
+    expect(findings).toMatchObject([{ attack_class: "session-revocation", status: "reproduced" }]);
+    expect(lab.seen).toContain("GET /api/account");
+  });
+
+  it("holds the confirmation path against the manifest before any request", async () => {
+    const { gaps } = await revocation("/admin/account");
+    expect(lab.seen).toEqual([]);
+    expect(proxy.seen).toEqual([]);
+    expect(gaps).toContainEqual(
+      expect.objectContaining({ status: "not_supported", reason: expect.stringContaining("outside the manifest scope") }),
+    );
   });
 
   it.each([

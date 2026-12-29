@@ -265,11 +265,40 @@ function enumerateRegex(pattern: string): string[] | null {
   return paths !== null && pos === pattern.length ? paths : null;
 }
 
-/** A regex that only matches files by a static extension. */
+/** The branches of the top-level `|` of a regex, or null when its brackets do not balance. */
+function topLevelBranches(pattern: string): string[] | null {
+  const branches: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") i += 1;
+    else if (inClass) inClass = ch !== "]";
+    else if (ch === "[") inClass = true;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === "|" && depth === 0) {
+      branches.push(pattern.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (depth !== 0 || inClass) return null;
+  branches.push(pattern.slice(start));
+  return branches;
+}
+
+/** A regex whose every branch only matches files by a static extension. */
 function matchesStaticFilesOnly(pattern: string): boolean {
-  const suffix = STATIC_SUFFIX_RE.exec(pattern);
-  const extensions = suffix === null ? null : enumerateRegex(suffix[1]!);
-  return extensions !== null && extensions.every((extension) => STATIC_EXTENSIONS.has(extension.toLowerCase()));
+  return (
+    topLevelBranches(pattern)?.every((branch) => {
+      const suffix = STATIC_SUFFIX_RE.exec(branch);
+      const extensions = suffix === null ? null : enumerateRegex(suffix[1]!);
+      return extensions !== null && extensions.every((extension) => STATIC_EXTENSIONS.has(extension.toLowerCase()));
+    }) ?? false
+  );
 }
 
 function forwardsRequests(directives: readonly NginxDirective[]): boolean {
@@ -298,7 +327,11 @@ function locationTarget(dir: NginxDirective): LocationTarget {
     return { path, candidates: paths, unread: false };
   }
   if (matchesStaticFilesOnly(path) && !forwardsRequests(dir.children)) return { path, candidates: [], unread: false };
-  return { path, candidates: [path.replace(/\\(.)/g, "$1")], unread: true };
+  // The branches that can be listed are still checked next to the text as written.
+  const listed = (topLevelBranches(path) ?? [])
+    .flatMap((branch) => enumerateRegex(branch) ?? [])
+    .filter((candidate) => candidate.startsWith("/"));
+  return { path, candidates: [path.replace(/\\(.)/g, "$1"), ...listed], unread: true };
 }
 
 function isRestrictedLocation(blockDirectives: readonly NginxDirective[], parentDirectives: readonly NginxDirective[]): boolean {

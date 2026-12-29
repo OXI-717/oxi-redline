@@ -66,9 +66,9 @@ const methodsOf = ["GET"];
 const OPERATIONS = ["get", "head", "options", "post", "put", "patch", "delete", "trace"];
 
 /** Every operation a schema test can call, held against the manifest before it starts. */
-async function requireSchemaInScope(job: Job, baseUrl: string, document: unknown): Promise<void> {
+async function requireSchemaInScope(job: Job, baseUrl: string, document: unknown, proxyUrl: string): Promise<void> {
   const { target_manifest: manifest } = job.start;
-  const resolved = await resolveOpenApiRefs(document, { allowedHosts: manifest.allowed_hosts });
+  const resolved = await resolveOpenApiRefs(document, { allowedHosts: manifest.allowed_hosts, proxyUrl });
   const paths = (resolved.document as { paths?: unknown } | null)?.paths;
   if (typeof paths !== "object" || paths === null) throw new Refusal("no_data", "the API schema lists no paths");
   const base = requireInScope(manifest, baseUrl, methodsOf).href.replace(/\/$/, "");
@@ -171,7 +171,7 @@ async function run(job: Job, options: BuiltinOptions, tool: DastTool, proxyUrl: 
     } catch {
       throw new Refusal("no_data", "the API schema is not a readable JSON document");
     }
-    await requireSchemaInScope(job, spec.baseUrl, schemaDocument);
+    await requireSchemaInScope(job, spec.baseUrl, schemaDocument, proxyUrl);
     const scanner = await prepare(job, options, tool, proxyUrl, staging);
     const result = await runSchemathesisAdapter(
       {
