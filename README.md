@@ -21,6 +21,19 @@ The BB plugin stores runs in SQLite, manages approved providers and exports
 results. A new installation has no providers. A plan needs an installed,
 approved provider that implements the full stdio session through `commit`.
 
+The plugin ships one such provider, `redline-ts-security`, for configuration
+audits, static analysis, pinned network scanners and deterministic HTTP checks.
+It runs only after you register and approve it:
+
+```bash
+bb redline providers register-builtin --pins /absolute/path/pins.json
+bb redline scan --manifest /absolute/path/manifest.json --module config_audit \
+  --param target_dir=/absolute/path/config --wait
+```
+
+It needs Node.js 22.15 or newer on the plugin host. Register and approve it again
+after each plugin update.
+
 The two Rust binaries also work as standalone command-line programs.
 
 | Binary | Standalone commands |
@@ -59,6 +72,8 @@ requirements, approvals and stop reasons.
 - Use `bb redline status` and `bb redline providers` to inspect runs and providers.
 - Use `bb redline run`, `bb redline resume` and `bb redline stop` to manage runs.
   A background receipt confirms startup only.
+- Use `bb redline scan` to run one built-in module and
+  `bb redline providers register-builtin` to write the built-in descriptors.
 - Use `bb redline report` to export results, `bb redline verify-release` to
   verify a release file and `bb redline verify-contracts` to check fixtures.
 

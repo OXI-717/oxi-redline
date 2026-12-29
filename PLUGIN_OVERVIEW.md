@@ -3,7 +3,8 @@ Know what was tested on your own system, what was found, and what nobody looked 
 ## What you get
 
 - Open **Runs** to inspect progress or stop a run, **Findings** to read results and evidence, **Coverage** for latest results and history, and **Providers** to manage approvals.
-- Use `bb redline` with `status`, `providers`, `run`, `resume`, `stop`, `report`, `verify-contracts` or `verify-release`.
+- Use `bb redline` with `status`, `providers`, `run`, `scan`, `resume`, `stop`, `report`, `verify-contracts` or `verify-release`.
+- Audit configuration and source code, or run HTTP checks and pinned scanners through your scope proxy, with the built-in provider: `bb redline providers register-builtin`, then approve its key.
 - Agents read results through `redline_findings`, `oxi_redline_status` and `oxi_redline_report`. They can start, resume or stop approved work with `oxi_redline_control`.
 
 See the [command and tool reference](https://github.com/OXI-717/oxi-redline/blob/main/skills/oxi-redline/SKILL.md) for options and plan requirements.
@@ -16,13 +17,13 @@ A clean run must be completed with no open findings and at least one coverage en
 
 ## Current support
 
-The plugin stores results in SQLite and runs external providers after approval of the target and the exact provider descriptor and binary. The standalone Rust commands handle proxy, load, TLS and watchdog work in `redline-engine` and host checks in `outpost-agent`. Both binaries support the `hello` / `welcome` handshake and then exit. A full provider session through `serve --stdio` is planned for Wave 2. A BB plan currently needs a separate provider capable of completing that session.
+The plugin stores results in SQLite and runs external providers after approval of the target and the exact provider descriptor and binary. The standalone Rust commands handle proxy, load, TLS and watchdog work in `redline-engine` and host checks in `outpost-agent`. Both binaries support the `hello` / `welcome` handshake and then exit. A full provider session through `serve --stdio` is planned for Wave 2. A BB plan needs the built-in provider or a separate one that completes that session.
 
 ## Requirements
 
 - BB 0.52 or newer.
 - Linux or macOS to run providers. Windows is not supported yet.
-- At least one provider to record results. No account or external service is needed.
+- At least one provider to record results; the built-in one needs Node.js 22.15 or newer. No account or external service is needed.
 - Written permission for every system you test. A template is in [AUTHORIZATION.md](https://github.com/OXI-717/oxi-redline/blob/main/AUTHORIZATION.md).
 
 Approved providers run with your user's permissions, so approve only programs you trust.

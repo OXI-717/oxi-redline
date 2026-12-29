@@ -15,9 +15,9 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 /** Allowed digests of each scanner. A tool without an entry never starts. */
 export type ScannerPins = Partial<Record<DastTool, readonly string[]>>;
 
-export function parseScannerPins(text: string): ScannerPins {
+export function parseScannerPins(text: string, tools: readonly string[] = TOOLS): ScannerPins {
   const refuse = () =>
-    new DastAdapterError("pin_mismatch", `the pin manifest must map ${TOOLS.join(", ")} to lists of SHA-256 digests`);
+    new DastAdapterError("pin_mismatch", `the pin manifest must map ${tools.join(", ")} to lists of SHA-256 digests`);
   let document: unknown;
   try {
     document = parseJson(text);
@@ -27,7 +27,7 @@ export function parseScannerPins(text: string): ScannerPins {
   if (typeof document !== "object" || document === null || Array.isArray(document)) throw refuse();
   for (const [tool, digests] of Object.entries(document)) {
     const valid = Array.isArray(digests) && digests.every((digest) => typeof digest === "string" && SHA256_HEX.test(digest));
-    if (!(TOOLS as readonly string[]).includes(tool) || !valid) throw refuse();
+    if (!tools.includes(tool) || !valid) throw refuse();
   }
   return document as ScannerPins;
 }

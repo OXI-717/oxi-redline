@@ -19,6 +19,7 @@ import {
   toRunView,
   type FindingView,
 } from "./api";
+import { findPluginRoot, isBuiltinProvider, registerBuiltinProviders, RegisterError } from "./builtin/register";
 import { CHANGED } from "./changed";
 import { outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
 import { neutralizeModelTokens } from "./orchestrator/neutralize";
@@ -36,6 +37,9 @@ import {
 } from "./contracts/index";
 import { ProviderHost, approvalKey, parseApprovals, type Announcement } from "./providers/index";
 import { RedlineStore } from "./storage/index";
+
+/** The launcher of the built-in provider imports the built bundle and calls this. */
+export { runSecurityProvider } from "./builtin/security-provider";
 
 const ANNOUNCED = "announced/";
 const MAX_TOOL_FINDINGS = 50;
@@ -102,8 +106,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       })),
     );
   };
+  const providersDirectory = join(bb.storage.experimental_directory(), "providers.d");
+  const pluginRoot = await findPluginRoot(import.meta.url);
+  const installation = pluginRoot === null ? null : { providersDirectory, pluginRoot, version };
   const providers = new ProviderHost({
-    directory: join(bb.storage.experimental_directory(), "providers.d"),
+    directory: providersDirectory,
     host: { name: "bb-plugin-oxi-redline", version },
     approvals,
     announcements,
@@ -112,6 +119,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     store,
     providers,
     targetApprovals: async () => parseTargetApprovals((await settings.get()).approvedTargets),
+    // Only the provider this installation itself would write runs the
+    // deterministic re-executor of the core.
+    trustsReexecution: async (descriptor) =>
+      installation !== null && (await isBuiltinProvider(installation, descriptor)),
     onChange: () => bb.realtime.publish(CHANGED, null),
     onError: (message) => bb.log.error(message),
   });
@@ -122,7 +133,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     bb.realtime.publish(CHANGED, null);
     orchestrator.revalidate().catch(() => bb.log.error("approvals could not be checked again"));
   });
-  const services: Services = { store, orchestrator, discover: () => providers.discover() };
+  const services: Services = {
+    store,
+    orchestrator,
+    discover: () => providers.discover(),
+    register: async (options) => {
+      if (installation === null) throw new RegisterError("The installed plugin directory was not found");
+      return registerBuiltinProviders(installation, options);
+    },
+  };
 
   const status = async () => {
     const found = await providers.discover();

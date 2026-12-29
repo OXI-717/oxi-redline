@@ -11,8 +11,11 @@ import {
   type PluginCliContext,
   type PluginCliResult,
 } from "@get-bb/plugin-sdk";
+import { DastAdapterError } from "../adapters/dast/types";
 import { toProviderViews } from "../api";
-import type { RunState } from "../contracts/index";
+import { BUILTIN_MODULES, BUILTIN_PROVIDER_ID } from "../builtin/options";
+import { RegisterError, readPinFile, type RegisterOptions, type Registration } from "../builtin/register";
+import { LEVELS, parseJson, type Level, type RunState } from "../contracts/index";
 import type { Discovery } from "../providers/index";
 import type { RedlineStore } from "../storage/index";
 import { OrchestratorError, readProgress, type Orchestrator, type Started } from "./orchestrator";
@@ -24,27 +27,75 @@ export interface Services {
   store: RedlineStore;
   orchestrator: Orchestrator;
   discover: () => Promise<Discovery>;
+  register: (options: RegisterOptions) => Promise<{ registered: Registration[]; missing: string[] }>;
 }
 
-export async function readPlanFile(path: string): Promise<RunPlan> {
-  if (!isAbsolute(path)) throw new PlanError("The plan path must be absolute on the plugin host");
-  const unreadable = () => new PlanError("The plan file cannot be read as a regular file of at most 1 MiB");
+async function readLocalFile(path: string, what: "plan" | "manifest"): Promise<string> {
+  if (!isAbsolute(path)) throw new PlanError(`The ${what} path must be absolute on the plugin host`);
+  const unreadable = () => new PlanError(`The ${what} file cannot be read as a regular file of at most 1 MiB`);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0)).catch(() => {
     throw unreadable();
   });
   try {
     const stats = await file.stat();
     if (!stats.isFile() || stats.size > MAX_PLAN_BYTES) throw unreadable();
-    let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(await file.readFile());
+      return new TextDecoder("utf-8", { fatal: true }).decode(await file.readFile());
     } catch {
       throw unreadable();
     }
-    return parsePlan(text);
   } finally {
     await file.close();
   }
+}
+
+export const readPlanFile = async (path: string): Promise<RunPlan> => parsePlan(await readLocalFile(path, "plan"));
+
+export interface ScanRequest {
+  manifestPath: string;
+  module: string;
+  /** `key=value` pairs. Values stay strings. */
+  params: readonly string[];
+  level?: string | undefined;
+  revision?: string | undefined;
+}
+
+/** A plan with one step of the built-in provider. It passes every check of a written plan. */
+export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
+  let manifest: { max_level?: unknown; network_profile?: unknown };
+  const text = await readLocalFile(request.manifestPath, "manifest");
+  try {
+    manifest = parseJson(text) as typeof manifest;
+  } catch {
+    throw new PlanError("The manifest is not valid or not unambiguous JSON");
+  }
+  const parameters = new Map<string, string>();
+  for (const pair of request.params) {
+    const at = pair.indexOf("=");
+    const name = pair.slice(0, at);
+    if (at < 1) throw new PlanError("Every --param is written as key=value");
+    if (name === "module" || parameters.has(name)) throw new PlanError("A parameter is given twice");
+    parameters.set(name, pair.slice(at + 1));
+  }
+  // The lowest level that lets the module work, unless the profile needs more.
+  const lowest: Level = request.module === "config_audit" || request.module === "sast" ? "L0" : "L1";
+  const level = request.level ?? (manifest?.network_profile === "dast-passthrough" ? lowest : manifest?.max_level);
+  return parsePlan(
+    JSON.stringify({
+      plan_version: 1,
+      target_manifest: manifest,
+      level,
+      // All zeros: the caller did not state which revision is scanned.
+      code_revision: request.revision ?? "0000000",
+      token_budget_usd: 0,
+      steps: [
+        {
+          provider: BUILTIN_PROVIDER_ID,
+          parameters: { ...Object.fromEntries(parameters), module: request.module },
+        },
+      ],
+    }),
+  );
 }
 
 /** Turns refusals into CLI errors. Their messages carry no input values. */
@@ -53,6 +104,8 @@ export async function refusals<T>(work: () => Promise<T>): Promise<T> {
     return await work();
   } catch (error) {
     if (error instanceof PlanError) throw new PluginCliError(error.message, { code: "invalid_plan" });
+    if (error instanceof RegisterError) throw new PluginCliError(error.message, { code: "register_failed" });
+    if (error instanceof DastAdapterError) throw new PluginCliError(error.message, { code: "invalid_pins" });
     if (error instanceof OrchestratorError) throw new PluginCliError(error.message, { code: error.code });
     throw error;
   }
@@ -139,8 +192,62 @@ async function follow(
 }
 
 export function runCommands(services: Services): Record<string, PluginCliCommand> {
-  const { store, orchestrator, discover } = services;
+  const { store, orchestrator, discover, register } = services;
   return {
+    scan: cliCommand({
+      summary: "Run one module of the built-in provider against an approved manifest",
+      options: {
+        json,
+        wait,
+        manifest: { type: "string", required: true, description: "Absolute path of the target manifest JSON" },
+        module: { type: "enum", values: BUILTIN_MODULES, required: true, description: "Module to run" },
+        param: { type: "string", repeatable: true, description: "Parameter of the module as key=value" },
+        level: { type: "enum", values: LEVELS, description: "Level; by default the lowest one the module needs" },
+        revision: { type: "string", description: "Revision of the scanned code (hex)" },
+      },
+      run: ({ options }, ctx) =>
+        refusals(async () => {
+          const next = await scanPlan({
+            manifestPath: options.manifest,
+            module: options.module,
+            params: options.param ?? [],
+            level: options.level,
+            revision: options.revision,
+          });
+          return follow(services, await orchestrator.start(next), options, ctx);
+        }),
+    }),
+    "providers register-builtin": cliCommand({
+      summary: "Write the descriptors of the built-in providers; approves nothing",
+      options: {
+        json,
+        pins: { type: "string", description: "Absolute path of a JSON file with the allowed scanner SHA-256" },
+        binaries: { type: "string", description: "Directory with redline-engine and outpost-agent" },
+      },
+      run: ({ options }) =>
+        refusals(async () => {
+          const pins = options.pins === undefined ? {} : await readPinFile(options.pins);
+          const { registered, missing } = await register({
+            pins,
+            ...(options.binaries === undefined ? {} : { binariesDirectory: options.binaries }),
+          });
+          if (options.json) {
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true, registered, missing, pins }) };
+          }
+          const pinned = Object.entries(pins).flatMap(([tool, digests]) =>
+            digests.map((digest) => `  ${tool} ${digest}`),
+          );
+          const lines = [
+            "Written, not approved:",
+            ...registered.map((provider) => `  ${provider.id}: ${provider.approval}`),
+            ...(missing.length === 0 ? [] : [`Not installed: ${missing.join(", ")}`]),
+            pinned.length === 0 ? "No scanner is pinned: no scanner will start." : "Scanners pinned by this key:",
+            ...pinned,
+            "Only you can approve: add a key to Approved providers in the plugin settings.",
+          ];
+          return { exitCode: 0, stdout: lines.join("\n") };
+        }),
+    }),
     run: cliCommand({
       summary: "Start a run from an approved plan",
       options: { json, plan, wait },

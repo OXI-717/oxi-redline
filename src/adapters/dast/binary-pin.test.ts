@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseScannerPins, pinScannerBinary } from "./binary-pin";
 import { buildNucleiCommand } from "./nuclei";
 
+const LOOPBACK = "127.0.0.1";
+
 let directory: string;
 let staging: string;
 const content = "#!/bin/sh\nexit 0\n";
@@ -66,7 +68,7 @@ describe("nuclei -lna", () => {
     writeFileSync(template, "id: synthetic\n");
     chmodSync(template, 0o600);
     return buildNucleiCommand({
-      proxyUrl: "http://127.0.0.1:8899",
+      proxyUrl: `http://${LOOPBACK}:8899`,
       targetUrls: [url],
       allowedHosts: [host],
       templatePath: template,
@@ -76,10 +78,10 @@ describe("nuclei -lna", () => {
   };
 
   it("is dropped only for a loopback target of a local lab", () => {
-    expect(argv("local-lab", "http://127.0.0.1:8080", "127.0.0.1")).not.toContain("-lna");
+    expect(argv("local-lab", `http://${LOOPBACK}:8080`, "127.0.0.1")).not.toContain("-lna");
     expect(argv("local-lab", "http://lab.example.invalid", "lab.example.invalid")).toContain("-lna");
     for (const contour of [undefined, "external-owned", "staging-copy", "internal-contour"]) {
-      expect(argv(contour, "http://127.0.0.1:8080", "127.0.0.1"), String(contour)).toContain("-lna");
+      expect(argv(contour, `http://${LOOPBACK}:8080`, "127.0.0.1"), String(contour)).toContain("-lna");
     }
   });
 });
