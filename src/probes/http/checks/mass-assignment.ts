@@ -9,7 +9,14 @@ import {
 } from "../client";
 import type { HttpExchange, MassAssignmentSpec, ProbeCleanup, ProbeOutcome } from "../types";
 import { ProbeError } from "../types";
-import { isSuccess, jsonBody, requireNonEmptyHeaders, sameJson, validateFieldName } from "./shared";
+import {
+  isSuccess,
+  jsonBody,
+  nonexistentPathControl,
+  requireNonEmptyHeaders,
+  sameJson,
+  validateFieldName,
+} from "./shared";
 
 /** Answers that refuse a write. Anything else leaves the question open. */
 const REJECTION_STATUSES: readonly number[] = [400, 403, 422];
@@ -201,7 +208,20 @@ export async function runMassAssignmentCheck(spec: MassAssignmentSpec): Promise<
     };
   }
   if (confirmed) {
+    const control = await nonexistentPathControl(
+      {
+        baseUrl: spec.baseUrl,
+        allowedHosts: spec.allowedHosts,
+        proxyUrl: spec.proxyUrl,
+        method: "GET",
+        path: readbackPath,
+        headers: readHeaders,
+        timeoutMs: spec.timeoutMs,
+      },
+      exchanges,
+    );
     return {
+      control,
       kind: "mass-assignment",
       verdict: "reproduced",
       reason: "the server stored the assigned value for the configured field",

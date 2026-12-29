@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { canonicalJson } from "../../../contracts/index";
-import { ProbeError } from "../types";
+import { sendHttp, type SendOptions } from "../client";
+import { ProbeError, type ControlResult, type HttpExchange } from "../types";
 
 export function isSuccess(status: number): boolean {
   return status >= 200 && status < 300;
@@ -58,4 +60,33 @@ export function validateFieldName(field: string): string {
     throw new ProbeError("invalid_config", "the field name is not valid");
   }
   return field;
+}
+
+/** A name no resource can have: the target cannot have prepared an answer. */
+export const controlName = () => `redline-control-${randomBytes(8).toString("hex")}`;
+
+/** A sibling of the checked path, so that the same router answers it. */
+export const siblingPath = (path: string) => `${path.split("?")[0]!.replace(/[^/]*$/, "")}${controlName()}`;
+
+/** An answer that refuses or redirects. Anything else, errors included, decides nothing. */
+const declines = (status: number) => status >= 300 && status < 500;
+
+/** The request of the check, sent where nothing exists. */
+export async function nonexistentPathControl(
+  options: SendOptions,
+  exchanges: HttpExchange[],
+): Promise<ControlResult> {
+  const exchange = await sendHttp({ ...options, path: siblingPath(options.path) });
+  exchanges.push(exchange);
+  const status = exchange.response?.status;
+  if (status !== undefined && declines(status)) {
+    return { passed: true, detail: `a nonexistent path was answered with status ${status}` };
+  }
+  return {
+    passed: false,
+    detail:
+      status === undefined
+        ? "the request to a nonexistent path got no answer"
+        : `a nonexistent path was answered with status ${status}, so the target may answer everything alike`,
+  };
 }

@@ -2,6 +2,7 @@ import {
   nowUtc,
   parseContract,
   sanitizeField,
+  sha256Hex,
   type CoverageEntry,
   type EvidenceRecord,
   type Finding,
@@ -10,7 +11,14 @@ import {
 import { buildCoverageEntry } from "../../adapters/dast/records";
 import { coverageRefForCheck, runProbeCheck } from "./checks/index";
 import { bindCandidate } from "./binding";
-import { buildProbeEvidence, collectProbeSecrets, PROBE_ENGINE_VERSION } from "./evidence";
+import { completionLine, completionMarker } from "./completion";
+import {
+  buildProbeEvidence,
+  collectProbeSecrets,
+  formatExchanges,
+  PROBE_ENGINE_VERSION,
+  sanitizeProbeText,
+} from "./evidence";
 import type { ProbeCheck, ProbeOutcome, ProbeVerdict } from "./types";
 
 export const REEXECUTOR_VERSION = PROBE_ENGINE_VERSION;
@@ -35,6 +43,8 @@ export interface VerificationResult {
   coverage: CoverageEntry;
   /** Present when a change made by the check could not be undone. */
   cleanupCoverage: CoverageEntry | null;
+  /** Set when the check ran to `reproduced` or `refuted` and its evidence is stored. */
+  completionMarker: string | null;
 }
 
 function laterTimestamp(now: string, floor: string): string {
@@ -59,22 +69,40 @@ export class VerificationRunner {
     const finding = parseContract("finding", candidate);
     // Refuse before the first request: a check may only judge its own candidate.
     bindCandidate(runId, finding, check);
-    const outcome = await runProbeCheck(check);
+    let outcome = await runProbeCheck(check);
+    if (outcome.verdict === "reproduced" && outcome.control?.passed !== true) {
+      const why = outcome.control?.detail ?? "no control was run";
+      outcome = { ...outcome, verdict: "blocked", reason: `negative control failed: ${why}` };
+    }
     const capturedAt = this.clock();
     const notRestored = outcome.cleanup?.attempted === true && !outcome.cleanup.restored ? outcome.cleanup : null;
     const cleanupNote =
       notRestored === null
         ? null
         : `CLEANUP FAILED: ${notRestored.detail ?? "not restored"}; the target may still hold the changed state`;
+    const secrets = collectProbeSecrets(check);
+    const completion =
+      outcome.verdict === "blocked"
+        ? null
+        : {
+            runId,
+            findingId: finding.finding_id,
+            verdict: outcome.verdict,
+            check: check.kind,
+            transcript: sha256Hex(sanitizeProbeText(formatExchanges(outcome.exchanges), secrets)),
+          };
     const evidence = buildProbeEvidence({
       runId,
       check,
       exchanges: outcome.exchanges,
       capturedAt,
-      secrets: collectProbeSecrets(check),
+      secrets,
       targetRevision: this.options.targetRevision ?? null,
       guaranteeLevel: this.options.guaranteeLevel,
-      note: cleanupNote,
+      notes: [
+        ...(cleanupNote === null ? [] : [cleanupNote]),
+        ...(completion === null ? [] : [completionLine(completion)]),
+      ],
     });
 
     let stored = true;
@@ -137,6 +165,7 @@ export class VerificationRunner {
         },
         coverage,
         cleanupCoverage: cleanupEntry(null),
+        completionMarker: null,
       };
     }
 
@@ -209,7 +238,14 @@ export class VerificationRunner {
       guaranteeLevel: this.options.guaranteeLevel ?? "none",
       ts: now,
     });
-    return { finding: updated, evidence, outcome, coverage, cleanupCoverage: cleanupEntry(evidence.evidence_id) };
+    return {
+      finding: updated,
+      evidence,
+      outcome,
+      coverage,
+      cleanupCoverage: cleanupEntry(evidence.evidence_id),
+      completionMarker: completion === null ? null : completionMarker(completion),
+    };
   }
 }
 

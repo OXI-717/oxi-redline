@@ -15,6 +15,7 @@ import {
   type Finding,
   type RunState,
 } from "./contracts/index";
+import { RUN_OUTCOMES, type RunOutcome } from "./orchestrator/outcome";
 import type { Discovery } from "./providers/index";
 import type { CoverageBreakdown, CoverageSummary } from "./storage/index";
 
@@ -27,6 +28,8 @@ export const runView = z.object({
   run_id: z.string(),
   target_id: z.string(),
   state: z.enum(RUN_PHASES),
+  /** What the run found. Null while it has not stopped. */
+  outcome: z.enum(RUN_OUTCOMES).nullable().optional(),
   last_seq: count,
   token_budget_usd: z.number(),
   final_balances: z.object({ findings: count, evidence: count, coverage: balances, spent_usd: z.number() }).nullable(),
@@ -102,7 +105,14 @@ const runDetailView = z.object({
   active: z.boolean(),
   spent_usd: z.number(),
   stop_reason: z.string().nullable(),
-  steps: z.array(z.object({ provider: z.string(), state: z.enum(["pending", "finished", "given_up"]), failures: count })),
+  steps: z.array(
+    z.object({
+      provider: z.string(),
+      id: z.string().optional(),
+      state: z.enum(["pending", "finished", "given_up", "skipped"]),
+      failures: count,
+    }),
+  ),
   live: z.object({ provider: z.string(), phase: z.string(), completed: count, total: count.nullable() }).nullable(),
   events: z.array(
     z.object({
@@ -209,9 +219,9 @@ export const extensionContract = defineRpcContract({
   },
 });
 
-export function toRunView(run: RunState): RunView {
+export function toRunView(run: RunState, outcome: RunOutcome | null = null): RunView {
   const { schema_version: _schema, resume_token: _token, code_revision: _revision, ...view } = run;
-  return view;
+  return { ...view, outcome };
 }
 
 export function toFindingView(finding: Finding): FindingView {

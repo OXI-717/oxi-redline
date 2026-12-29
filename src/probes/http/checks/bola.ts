@@ -1,7 +1,7 @@
 import { sendHttp, mergeHeaders, validateBaseUrl, validateMethod, validatePath, normalizeHeaders } from "../client";
 import type { BolaSpec, HttpExchange, ProbeOutcome } from "../types";
 import { ProbeError } from "../types";
-import { isSuccess, requireNonEmptyHeaders, validateResourceId } from "./shared";
+import { controlName, isSuccess, requireNonEmptyHeaders, validateResourceId } from "./shared";
 
 /** Only an explicit refusal shows that the access control held. */
 function deniesAccess(exchange: HttpExchange): boolean {
@@ -43,9 +43,8 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
   const extraHeaders = normalizeHeaders(spec.headers);
   const exchanges: HttpExchange[] = [];
 
-  const request = async (actor: "a" | "b", owner: "a" | "b"): Promise<HttpExchange> => {
-    const resource = spec.resources[owner];
-    const path = spec.pathTemplate.replaceAll("{id}", resource.id);
+  const request = async (actor: "a" | "b", id: string): Promise<HttpExchange> => {
+    const path = spec.pathTemplate.replaceAll("{id}", id);
     const headers = mergeHeaders(extraHeaders, actor === "a" ? headersA : headersB);
     const exchange = await sendHttp({
       baseUrl: spec.baseUrl,
@@ -60,8 +59,8 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
     return exchange;
   };
 
-  const baselineA = await request("a", "a");
-  const baselineB = await request("b", "b");
+  const baselineA = await request("a", idA);
+  const baselineB = await request("b", idB);
   if (baselineA.error !== null || baselineB.error !== null) {
     return {
       kind: "bola",
@@ -81,8 +80,8 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
     };
   }
 
-  const crossBA = await request("b", "a");
-  const crossAB = await request("a", "b");
+  const crossBA = await request("b", idA);
+  const crossAB = await request("a", idB);
   if (crossBA.error !== null || crossAB.error !== null) {
     return {
       kind: "bola",
@@ -109,7 +108,22 @@ export async function runBolaCheck(spec: BolaSpec): Promise<ProbeOutcome> {
     vulnerablePairs,
   };
   if (vulnerablePairs.length > 0) {
+    // Control: a resource that cannot exist must not return an owner's marker.
+    const unknown = await request("b", controlName());
+    const status = unknown.response?.status;
+    const passed =
+      unknown.response !== null &&
+      !unknown.response.truncated &&
+      status! < 500 &&
+      !matchesOwner(unknown, spec.resources.a.marker) &&
+      !matchesOwner(unknown, spec.resources.b.marker);
     return {
+      control: {
+        passed,
+        detail: passed
+          ? `a nonexistent resource was answered with status ${status} and no owner marker`
+          : "a request for a nonexistent resource got the same positive answer, or none",
+      },
       kind: "bola",
       verdict: "reproduced",
       reason: `cross-session access returned another owner's resource for ${vulnerablePairs.length} of 2 pairs`,

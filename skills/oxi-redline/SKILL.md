@@ -19,8 +19,9 @@ The standalone `redline-engine` commands cover proxy, load, TLS and watchdog
 work. The standalone `outpost-agent` commands cover checks, self-test and
 heartbeat. Their `hello --stdio` commands complete the `hello` / `welcome`
 handshake and exit. Full `serve --stdio` support is planned for Wave 2.
-Plans currently require a separate provider that handles `run_start` through
-`commit`. A background start receipt alone cannot confirm completion.
+The Rust binaries cannot run a plan yet. A plan needs the built-in
+`redline-ts-security` provider or a separate provider that handles `run_start`
+through `commit`. A background start receipt alone cannot confirm completion.
 
 ## Commands
 
@@ -33,6 +34,8 @@ Plans currently require a separate provider that handles `run_start` through
 | `bb redline stop <run_id>` | Kill the providers of an active run and suspend it. |
 | `bb redline report <run_id> [--format sarif\|jsonl\|markdown] [--output <absolute-path>]` | Export SARIF 2.1.0, JSONL or Markdown. `--output` never overwrites a file. |
 | `bb redline providers` | List providers, approval keys, required capabilities and ignored entries. |
+| `bb redline providers register-builtin [--pins <absolute-path>] [--binaries <dir>]` | Write the descriptors of the built-in providers. Approves nothing. The Rust binaries are started with `serve --stdio` and must have that command. |
+| `bb redline scan --manifest <absolute-path> --module <name> [--param k=v]... [--level L] [--revision <hex>] [--wait]` | Run one module of the built-in provider, with the same checks as `run`. |
 | `bb redline verify-release --file <absolute-path> [--minimum X.Y.Z]` | Verify one official file on the plugin host without executing it. |
 | `bb redline verify-contracts` | Check this build against the golden vectors of the contracts. |
 
@@ -68,9 +71,19 @@ No tool approves anything or shows a resume token.
 }
 ```
 
-`limits` and `parameters` are optional. Every provider appears once, and
-`orchestrator` is a reserved id. Parameters must not hold secrets. Each
-step accepts at most 64 parameters. Integral values must be safe integers.
+`limits` and `parameters` are optional. A provider appears once, unless each of
+its steps has an `id`. `orchestrator` is a reserved id. Parameters must not hold
+secrets. Each step accepts at most 64 parameters. Integral values must be safe
+integers.
+
+Steps can form a graph with `id`, `depends_on`, `produces_facts` and
+`requires_facts`. A finished step establishes the facts it produces. A provider
+revokes one by reporting `module:fact:<name>` with a status other than `pass`,
+and the revocation reaches every fact built on it. A step whose prerequisite is
+unmet is skipped and recorded as `no_data`.
+
+Contradicting policy stops a plan before it starts: overlapping hosts or
+excluded paths, an empty list above `L0`, or a broken graph.
 
 A run starts only when all of this holds:
 
@@ -83,8 +96,9 @@ A run starts only when all of this holds:
    contact address, changes the key.
 3. Every provider of the plan is installed and in "Approved providers".
 
-`resume` needs the same plan and passes the same checks again. Withdrawing an
-approval stops the runs that depend on it.
+`resume` needs the same plan and passes the same checks again. The approvals,
+the window and the provider binary are checked again before every step.
+Withdrawing an approval stops the runs that depend on it.
 
 ## Why a run stopped
 
@@ -99,6 +113,7 @@ approval stops the runs that depend on it.
 | `provider_failed` | A provider crashed or broke the protocol. The run is `crashed`. |
 | `provider_unavailable`, `approval_revoked` | A provider or an approval is missing. |
 | `missing_evidence` | A record names missing evidence. Only responsible steps can retry. If a source is unknown or has no attempts left, resume is refused without consuming the token. |
+| `plan_mismatch` | The stored plan or its revision changed under an active run. |
 | `plugin_unloaded` | The plugin was reloaded or disabled. |
 
 A budget of `0` allows only steps that report no cost. Cost frames do not count
@@ -107,6 +122,69 @@ source and sequence number.
 
 A step that failed `max_attempts` times is given up on the next resume. Its gap
 stays in the ledger, so the run can complete but cannot be clean.
+
+## The built-in provider
+
+`bb redline providers register-builtin` writes `redline-ts-security`. It runs the
+TypeScript modules of this plugin as an ordinary provider: a child process that
+starts only after a human approves its key. The key covers the built plugin, the
+rule pack and the pinned scanners. After a plugin update, or to change the pins,
+register again and ask the user to approve the new key.
+
+`parameters.module` selects the work. Paths are absolute paths on the plugin host.
+
+| Module | Parameters | What it does |
+| --- | --- | --- |
+| `config_audit` | `target_dir` or `config_path`, `asset` | Checks nginx, Docker Compose, DOCKER-USER rules and JavaScript bundles. |
+| `sast` | `target_dir`, `tools` (`gitleaks,opengrep,code_audit`), `gitleaks_path`, `opengrep_path`, `asset` | Scans a source tree. No model is called: an independent review stays a gap. |
+| `dast` | `tool` (`katana`, `httpx`, `nuclei`, `schemathesis`, `playwright`), `proxy_url`, `target_url`, `binary_path`; `template_path` and `template_sha256` for nuclei; `spec_path` for schemathesis and playwright | Runs one pinned scanner through the proxy. |
+| `http_verify` | `check_path`, `proxy_url` | Runs deterministic HTTP checks through the proxy. |
+
+`katana` and `httpx` need level `L1` or higher. `nuclei`, `schemathesis` and
+`playwright` can send active requests and need level `L2` or higher.
+
+Without a valid `proxy_url`, or for a host, port, method or path outside the
+manifest, nothing is sent and the gap is recorded. An API description for
+schemathesis must list only allowed methods and paths. What a scanner discovers
+on its own, and what templates or capture scripts send, only the proxy can hold
+to the scope, the methods and the rate.
+
+A scanner starts only when the SHA-256 of its binary is in the pin file:
+
+```json
+{ "httpx": ["<sha256>"], "gitleaks": ["<sha256>"] }
+```
+
+The check file of `http_verify` holds the test credentials, so keep it private.
+It never holds the proxy or the allowed hosts.
+
+```json
+{
+  "checks": [
+    {
+      "kind": "mass-assignment",
+      "baseUrl": "https://shop.example.com",
+      "path": "/api/profile",
+      "session": { "headers": { "cookie": "<test account session>" } },
+      "field": "role",
+      "baselineValue": "user",
+      "assignedValue": "admin"
+    }
+  ]
+}
+```
+
+Kinds are `bola`, `mass-assignment`, `session-revocation`, `webhook-signature`
+and `rate-limit-xff`. They are active checks and need level `L2` or higher. A
+check that changes state restores it. A change that could not be undone is
+recorded as `route:...#cleanup`: tell the user at once.
+
+Every coverage reference of this provider ends with the job it came from, such as
+`[dast/katana 1a2b3c4d]`, so no step replaces a gap of another one.
+
+`scan` uses level `L0` for `config_audit` and `sast`, `L1` for `katana` and
+`httpx`, and `L2` for `http_verify` and the other scanners, or the `max_level` of
+a manifest whose network profile needs more. A scan is not resumed: start it again.
 
 ## Reading a result
 
@@ -119,11 +197,16 @@ stays in the ledger, so the run can complete but cannot be clean.
    the work they refused was not done.
 5. A finding with `refuted_by: "llm"` is still open. A model may dispute a finding.
    Only a person or a deterministic check can close it. No view or export leaves a
-   refuted finding out or suppresses it.
+   refuted finding out. SARIF adds a suppression only for a refutation by a person
+   or a deterministic check, never for a model.
 6. A `candidate` may have no evidence. Only the deterministic re-executor
    can set `reproduced`, and it must cite stored, sanitized evidence. All
    evidence references must resolve before completion. Preserve each status.
+   A check reports `reproduced` only after its negative control passed.
 7. Mention `closed_findings` when the number is not zero.
+8. `state` says whether the run ended, `outcome` what it showed: `clean`,
+   `findings`, `incomplete`, `no_coverage` or `aborted`. Never read `completed`
+   alone as clean.
 
 The guarantee level of a coverage entry says which isolation was in force. Entries
 of the source `orchestrator` describe the plan itself and have level `none`.

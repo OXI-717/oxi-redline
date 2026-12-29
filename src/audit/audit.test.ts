@@ -267,7 +267,7 @@ describe("6-phase code-audit pipeline", () => {
 
     // In SARIF, LLM-disputed finding is NOT suppressed and stays visible with llmDisputed=true.
     const sarifResult = report.sarif.runs[0]!.results[0]!;
-    expect(sarifResult.suppressions).toBeUndefined();
+    expect(sarifResult.suppressions).toEqual([]);
     expect(sarifResult.properties.llmDisputed).toBe(true);
   });
 

@@ -19,8 +19,10 @@ import {
   toRunView,
   type FindingView,
 } from "./api";
+import { findPluginRoot, isBuiltinProvider, registerBuiltinProviders, RegisterError } from "./builtin/register";
 import { CHANGED } from "./changed";
-import { runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { neutralizeModelTokens } from "./orchestrator/neutralize";
 import { Orchestrator, OrchestratorError } from "./orchestrator/orchestrator";
 import { parseTargetApprovals } from "./orchestrator/plan";
 import { verifyOfficialArtifact } from "./orchestrator/release";
@@ -35,6 +37,9 @@ import {
 } from "./contracts/index";
 import { ProviderHost, approvalKey, parseApprovals, type Announcement } from "./providers/index";
 import { RedlineStore } from "./storage/index";
+
+/** The launcher of the built-in provider imports the built bundle and calls this. */
+export { runSecurityProvider } from "./builtin/security-provider";
 
 const ANNOUNCED = "announced/";
 const MAX_TOOL_FINDINGS = 50;
@@ -101,8 +106,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       })),
     );
   };
+  const providersDirectory = join(bb.storage.experimental_directory(), "providers.d");
+  const pluginRoot = await findPluginRoot(import.meta.url);
+  const installation = pluginRoot === null ? null : { providersDirectory, pluginRoot, version };
   const providers = new ProviderHost({
-    directory: join(bb.storage.experimental_directory(), "providers.d"),
+    directory: providersDirectory,
     host: { name: "bb-plugin-oxi-redline", version },
     approvals,
     announcements,
@@ -111,6 +119,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     store,
     providers,
     targetApprovals: async () => parseTargetApprovals((await settings.get()).approvedTargets),
+    // Only the provider this installation itself would write runs the
+    // deterministic re-executor of the core.
+    trustsReexecution: async (descriptor) =>
+      installation !== null && (await isBuiltinProvider(installation, descriptor)),
     onChange: () => bb.realtime.publish(CHANGED, null),
     onError: (message) => bb.log.error(message),
   });
@@ -121,7 +133,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     bb.realtime.publish(CHANGED, null);
     orchestrator.revalidate().catch(() => bb.log.error("approvals could not be checked again"));
   });
-  const services: Services = { store, orchestrator, discover: () => providers.discover() };
+  const services: Services = {
+    store,
+    orchestrator,
+    discover: () => providers.discover(),
+    register: async (options) => {
+      if (installation === null) throw new RegisterError("The installed plugin directory was not found");
+      return registerBuiltinProviders(installation, options);
+    },
+  };
 
   const status = async () => {
     const found = await providers.discover();
@@ -166,12 +186,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         },
       };
     },
-    runs_list: (page) => ({ runs: store.listRuns(page).map(toRunView) }),
+    runs_list: (page) => ({ runs: store.listRuns(page).map((run) => toRunView(run, outcomeOf(store, run))) }),
     run_get: ({ run_id }) => {
       const detail = runDetail(store, orchestrator, run_id, 50);
       if (detail === null) throw new RpcRefusal({ code: "not_found", message: "The run does not exist" });
       // runDetail already left the token out; the view names its fields.
-      return { ...detail, run: toRunView(store.getRun(run_id)!) };
+      return { ...detail, run: toRunView(store.getRun(run_id)!, detail.run.outcome) };
     },
     run_stop: async ({ run_id }) => {
       try {
@@ -288,10 +308,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (options.run !== undefined) return runStatus(options.run, options.json);
             const { providers: found, ...rest } = await status();
             const views = toProviderViews(found);
-            const recent = store.listRuns({ limit: 10 }).map(({ run_id, target_id, state }) => ({
-              run_id,
-              target_id,
-              state,
+            const recent = store.listRuns({ limit: 10 }).map((run) => ({
+              run_id: run.run_id,
+              target_id: run.target_id,
+              state: run.state,
+              outcome: outcomeOf(store, run),
             }));
             if (options.json) {
               const { problems, truncated_count } = found;
@@ -303,7 +324,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             const lines = [
               `OXI Redline ${version}, contracts ${SCHEMA_VERSION}`,
               `Runs: ${RUN_PHASES.map((phase) => `${rest.runs[phase]} ${phase}`).join(", ")}`,
-              ...recent.map((run) => `  ${run.run_id} ${run.target_id}: ${run.state}`),
+              ...recent.map(
+                (run) =>
+                  `  ${run.run_id} ${run.target_id}: ${run.state}${run.outcome === null ? "" : `, ${run.outcome}`}`,
+              ),
               views.length === 0 ? "Providers: none installed" : "Providers:",
               ...views.map(
                 (view) =>
@@ -373,6 +397,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (asJson) return { exitCode: 0, stdout: JSON.stringify({ ok: true, ...detail, resume_token: token }) };
     const lines = [
       `${run.run_id} ${run.target_id}: ${run.state}${detail.stop_reason === null ? "" : ` (${detail.stop_reason})`}`,
+      `Outcome: ${run.outcome ?? "not stopped yet"}`,
       assessment.statement,
       `Coverage: ${coverage.pass} passed, ${coverage.fail} failed, ${coverage.no_data} no data, ${coverage.not_supported} not supported`,
       `Spent: ${detail.spent_usd.toFixed(4)} of ${run.token_budget_usd} USD`,
@@ -408,17 +433,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       const { items, hidden: closed } = store.listFindings(run.run_id, { limit: limit + 1, includeHidden: true });
       const minimum = SEVERITIES.indexOf(min_severity);
       const matching = items.filter((finding) => SEVERITIES.indexOf(finding.severity) >= minimum);
-      return boundedAnswer(
+      const answer = boundedAnswer(
         {
           run_id: run.run_id,
           target_id: run.target_id,
           state: run.state,
+          outcome: outcomeOf(store, run),
           coverage: store.coverageSummary(run.run_id),
           closed_findings: closed,
         },
         matching.slice(0, limit).map(toFindingView),
         matching.length > limit,
       );
+      return neutralizeModelTokens(answer);
     },
   });
 }

@@ -83,7 +83,7 @@ it.each(["README.md", "PLUGIN_OVERVIEW.md", "skills/oxi-redline/SKILL.md"])("doc
   const guide = readFileSync(file, "utf8");
   if (file === "PLUGIN_OVERVIEW.md") expect(guide.length).toBeLessThanOrEqual(4000);
   for (const name of [
-    "status", "run", "resume", "stop", "report", "providers", "verify-release", "verify-contracts",
+    "status", "run", "scan", "register-builtin", "resume", "stop", "report", "providers", "verify-release", "verify-contracts",
     "redline_findings", "oxi_redline_control", "oxi_redline_report", "oxi_redline_status",
     "Runs", "Findings", "Coverage", "Providers", "hello", "serve --stdio", "Wave 2", "candidate", "reproduced",
   ]) expect(guide, name).toMatch(new RegExp("\\b" + name + "\\b"));
@@ -393,11 +393,11 @@ describe("refuted findings", () => {
       for (const location of all) expect(text).toContain(location);
     }
     const results = JSON.parse((await cli("report", id, "--format", "sarif")).stdout).runs[0].results;
-    expect(results.map((result: any) => result.suppressions)).toEqual([[], [], []]);
-    expect(results.map((result: any) => result.properties.refutedBy).sort()).toEqual([
-      "deterministic_check",
-      "human",
-      "llm",
+    // Listed all the same; only the model's dispute is not marked as suppressed.
+    expect(results.map((result: any) => [result.properties.refutedBy, result.suppressions.length]).sort()).toEqual([
+      ["deterministic_check", 1],
+      ["human", 1],
+      ["llm", 0],
     ]);
   });
 });

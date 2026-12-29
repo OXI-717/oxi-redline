@@ -2,17 +2,20 @@
 // records. Whether a run was clean comes from the coverage ledger and nowhere
 // else: an empty list of findings never says it. A report is produced in chunks
 // and reads the store as it goes, so a reader with a byte budget stops early.
-// No finding is left out or suppressed because someone refuted it.
+// No finding is left out. Only a refutation by a human or a deterministic check
+// is marked as suppressed in SARIF; a model never suppresses anything.
 import { closeSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { version } from "../../package.json";
 import {
   sanitizeBeforeHash,
   type EvidenceRecord,
+  type Finding,
   type RunState,
-  type Severity,
 } from "../contracts/index";
 import type { CoverageSummary, RedlineStore } from "../storage/index";
 import { readProgress } from "./orchestrator";
+import { runOutcome } from "./outcome";
+import { SARIF_210_SCHEMA_URI, SARIF_TOOL_INFO_URI, sarifResultCore } from "./sarif-core";
 
 export const REPORT_FORMATS = ["sarif", "jsonl", "markdown"] as const;
 export type ReportFormat = (typeof REPORT_FORMATS)[number];
@@ -110,6 +113,7 @@ function source(store: RedlineStore, run: RunState, limits: ReportLimits) {
       updated_at,
       spent_usd: store.spent(runId),
       stop_reason: readProgress(store, runId)?.stop_reason ?? null,
+      outcome: runOutcome(state, readProgress(store, runId)?.stop_reason ?? null, assessment.verdict),
     },
     assessment,
     coverage,
@@ -243,14 +247,6 @@ function* toJsonl(from: Source): Generator<string> {
   });
 }
 
-const SARIF_LEVEL: Record<Severity, "error" | "warning" | "note"> = {
-  critical: "error",
-  high: "error",
-  medium: "warning",
-  low: "note",
-  info: "note",
-};
-
 /** A location such as `src/orders.py:12` names a file of the checked code. */
 const FILE_LOCATION = /^([A-Za-z0-9_][A-Za-z0-9._/-]*\.[A-Za-z0-9]+):([1-9]\d{0,8})$/;
 
@@ -279,6 +275,7 @@ function* toSarif(from: Source): Generator<string> {
       targetId: run.target_id,
       state: run.state,
       stopReason: run.stop_reason,
+      outcome: run.outcome,
       verdict: assessment.verdict,
       clean: assessment.clean,
       statement: assessment.statement,
@@ -292,13 +289,13 @@ function* toSarif(from: Source): Generator<string> {
       },
     },
   };
-  const schema = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
   // The verdict comes before the results, so that a cut report keeps it.
-  yield `{"$schema":${JSON.stringify(schema)},"version":"2.1.0","runs":[${JSON.stringify(head).slice(0, -1)},"results":[`;
+  yield `{"$schema":${JSON.stringify(SARIF_210_SCHEMA_URI)},"version":"2.1.0","runs":[${JSON.stringify(head).slice(0, -1)},"results":[`;
   /** Rule ids in the order of their first result. */
   const rules = new Map<string, number>();
   let separator = "";
   for (const finding of from.findings()) {
+    const core = sarifResultCore(finding as Finding);
     const ruleIndex = rules.get(finding.attack_class) ?? rules.size;
     rules.set(finding.attack_class, ruleIndex);
     const file = FILE_LOCATION.exec(finding.location);
@@ -308,20 +305,14 @@ function* toSarif(from: Source): Generator<string> {
         : { physicalLocation: { artifactLocation: { uri: file[1] }, region: { startLine: Number(file[2]) } } };
     yield separator +
       JSON.stringify({
-        ruleId: finding.attack_class,
+        ...core,
         ruleIndex,
-        level: SARIF_LEVEL[finding.severity],
         message: { text: finding.title },
         locations: [
           { ...physical, logicalLocations: [{ fullyQualifiedName: `${finding.asset} ${finding.location}` }] },
         ],
-        partialFingerprints: { "redlineFindingId/v1": finding.finding_id },
-        // Never suppressed: a viewer would hide the result. Who refuted it, and why, is a property.
-        suppressions: [],
         properties: {
-          severity: finding.severity,
-          status: finding.status,
-          refutedBy: finding.refuted_by?.kind ?? null,
+          ...core.properties,
           refutedActor: finding.refuted_by?.actor ?? null,
           refutedReason: finding.refuted_by?.reason ?? null,
           reproducedBy: finding.reproduced_by?.kind ?? null,
@@ -333,7 +324,7 @@ function* toSarif(from: Source): Generator<string> {
   const driver = {
     name: "OXI Redline",
     version,
-    informationUri: "https://github.com/OXI-717/oxi-redline",
+    informationUri: SARIF_TOOL_INFO_URI,
     rules: [...rules.keys()].map((id) => ({ id, shortDescription: { text: id } })),
   };
   yield `],"tool":${JSON.stringify({ driver })}}]}\n`;
@@ -380,6 +371,7 @@ function* toMarkdown(from: Source): Generator<string> {
     `- Run: ${code(run.run_id)}`,
     `- Target: ${code(run.target_id)}`,
     `- State: ${run.state}${run.stop_reason === null ? "" : ` (${run.stop_reason})`}`,
+    `- Outcome: ${run.outcome ?? "not stopped yet"}`,
     `- Code revision: ${code(run.code_revision)}`,
     `- Created: ${run.created_at}, updated: ${run.updated_at}`,
     `- Spent: ${run.spent_usd.toFixed(4)} of ${run.token_budget_usd} USD`,

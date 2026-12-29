@@ -3,7 +3,8 @@
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { RUN_PHASES } from "../contracts/index";
-import { readPlanFile, runDetail, type Services } from "./cli";
+import { outcomeOf, readPlanFile, runDetail, type Services } from "./cli";
+import { neutralizeModelTokens } from "./neutralize";
 import { OrchestratorError } from "./orchestrator";
 import { PlanError } from "./plan";
 import { REPORT_FORMATS, assess, collectReport, reportChunks } from "./report";
@@ -17,7 +18,8 @@ function bounded(head: string, chunks: Iterable<string>): string {
   const note = "\n[truncated: read the full report with `bb redline report`]";
   const free = MAX_TOOL_BYTES - Buffer.byteLength(head) - Buffer.byteLength(note);
   const { text, truncated } = collectReport(chunks, free);
-  return head + text + (truncated ? note : "");
+  // Neutralized after joining: a token split between two chunks is caught too.
+  return neutralizeModelTokens(head + text) + (truncated ? note : "");
 }
 
 const failure = (text: string): PluginAgentToolResult => ({ content: [{ type: "text", text }], isError: true });
@@ -38,9 +40,11 @@ export function registerRunTools(bb: BbPluginApi, services: Services): void {
           run_id: run.run_id,
           target_id: run.target_id,
           state: run.state,
+          outcome: outcomeOf(store, run),
           verdict: assess(store, run.run_id).verdict,
         }));
-        return JSON.stringify({ runs: Object.fromEntries(RUN_PHASES.map((phase) => [phase, counts[phase]])), recent });
+        const runs = Object.fromEntries(RUN_PHASES.map((phase) => [phase, counts[phase]]));
+        return neutralizeModelTokens(JSON.stringify({ runs, recent }));
       }
       const detail = runDetail(store, orchestrator, run_id, 10);
       if (detail === null) return failure("The run does not exist.");
@@ -55,7 +59,7 @@ export function registerRunTools(bb: BbPluginApi, services: Services): void {
         free -= bytes;
         first -= 1;
       }
-      return JSON.stringify({ ...status, events: events.slice(first), truncated: first > 0 });
+      return neutralizeModelTokens(JSON.stringify({ ...status, events: events.slice(first), truncated: first > 0 }));
     },
   });
 

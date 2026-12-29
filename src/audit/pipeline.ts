@@ -20,6 +20,7 @@ import {
   llmOutcomeToCoverageEntry,
   wrapUntrustedScannerOutput,
 } from "../models/index";
+import { neutralizeModelTokens } from "../orchestrator/neutralize";
 import { diffAgainstBaseline } from "./baseline";
 import { qualifyCandidates } from "./candidates";
 import { isSupportedSourceFile, runEntryPointPass } from "./entry-points";
@@ -455,7 +456,9 @@ export async function runCodeAudit(options: CodeAuditOptions): Promise<CodeAudit
             .join("\n---\n");
 
           const untrustedLead = wrapUntrustedScannerOutput(
-            `Title: ${finding.title}\nLocation: ${finding.location}\nPayload: ${finding.normalized_payload}\nEvidence:\n${evdTexts}`,
+            neutralizeModelTokens(
+              `Title: ${finding.title}\nLocation: ${finding.location}\nPayload: ${finding.normalized_payload}\nEvidence:\n${evdTexts}`,
+            ),
             `finding:${finding.attack_class}`,
           );
 

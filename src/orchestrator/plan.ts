@@ -14,6 +14,7 @@ import {
   type Level,
   type TargetManifest,
 } from "../contracts/index";
+import { policyProblems } from "./policy-compiler";
 
 export const MAX_PLAN_BYTES = 1024 * 1024;
 export const MAX_STEPS = 16;
@@ -21,6 +22,10 @@ export const MAX_STEPS = 16;
 export const ORCHESTRATOR_SOURCE = "orchestrator";
 
 const integer = (min: number, max: number) => z.number().int().min(min).max(max);
+
+const stepId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+/** Typed facts: what a step establishes for the steps that depend on it. */
+const facts = z.array(z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/)).max(16);
 
 const limits = z
   .object({
@@ -56,6 +61,10 @@ const planSchema = z
               )
               .refine((params) => Object.keys(params).length <= 64, "At most 64 parameters are allowed")
               .default({}),
+            id: stepId.optional(),
+            depends_on: z.array(stepId).max(MAX_STEPS).optional(),
+            produces_facts: facts.optional(),
+            requires_facts: facts.optional(),
           })
           .strict(),
       )
@@ -129,9 +138,10 @@ export function parsePlan(text: string): RunPlan {
   if (manifest.network_profile !== "dast-passthrough" && LEVELS.indexOf(plan.level) < LEVELS.indexOf("L2")) {
     throw new PlanError(`The ${manifest.network_profile} profile needs level L2 or higher`);
   }
-  const ids = plan.steps.map((step) => step.provider);
-  if (new Set(ids).size !== ids.length) throw new PlanError("A plan lists every provider once");
-  if (ids.includes(ORCHESTRATOR_SOURCE)) throw new PlanError(`${ORCHESTRATOR_SOURCE} is a reserved provider id`);
+  if (plan.steps.some((step) => step.provider === ORCHESTRATOR_SOURCE)) {
+    throw new PlanError(`${ORCHESTRATOR_SOURCE} is a reserved provider id`);
+  }
+  requireConsistentPolicy(plan);
 
   // Values are judged one by one: the key `installation_key_id` of a manifest is
   // not a secret. Parameters are free-form, so their names count as well.
@@ -142,6 +152,12 @@ export function parsePlan(text: string): RunPlan {
     throw new PlanError("The plan contains a recognizable secret or personal data outside the emergency contact");
   }
   return plan;
+}
+
+/** Fail closed: a plan with contradicting rules never starts. */
+export function requireConsistentPolicy(plan: RunPlan): void {
+  const problems = policyProblems(plan.target_manifest, plan.level, plan.steps);
+  if (problems.length > 0) throw new PlanError(`The policy is inconsistent: ${problems.join("; ")}`);
 }
 
 /** The end of the authorized time, after checking that `now` lies inside it. */

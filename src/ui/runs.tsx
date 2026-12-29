@@ -1,10 +1,25 @@
 import { useCallback, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { RunDetailView, RunView, panelContract } from "../api";
-import { Badge } from "./components/badge";
+import type { RunOutcome } from "../orchestrator/outcome";
+import { Badge, type BadgeProps } from "./components/badge";
 import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
 import { Failure, Loaded, Note, PAGE, Pager, Time, message, useLoad, type Rpc } from "./shared";
+
+const OUTCOME: Record<RunOutcome, { label: string; variant: BadgeProps["variant"] }> = {
+  clean: { label: "Clean", variant: "secondary" },
+  findings: { label: "Findings", variant: "destructive" },
+  incomplete: { label: "Incomplete", variant: "outline" },
+  no_coverage: { label: "No coverage", variant: "outline" },
+  aborted: { label: "Aborted", variant: "destructive" },
+};
+
+/** The outcome says what the run found; the state only says whether it ran. */
+function Outcome({ outcome }: { outcome: RunView["outcome"] }) {
+  if (outcome === null || outcome === undefined) return null;
+  return <Badge variant={OUTCOME[outcome].variant}>{OUTCOME[outcome].label}</Badge>;
+}
 
 const isActive = (state: RunView["state"]) => state === "running" || state === "draining";
 
@@ -26,6 +41,12 @@ function Detail({ detail, onOpen }: { detail: RunDetailView; onOpen: (tab: "find
           {run.state}
           {detail.stop_reason === null ? "" : ` (${detail.stop_reason.replaceAll("_", " ")})`}
         </dd>
+        {run.outcome === null || run.outcome === undefined ? null : (
+          <>
+            <dt className="text-muted-foreground">Outcome</dt>
+            <dd>{OUTCOME[run.outcome].label}</dd>
+          </>
+        )}
         <dt className="text-muted-foreground">Updated</dt>
         <dd>
           <Time at={run.updated_at} />
@@ -147,6 +168,7 @@ export function Runs({
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                           <span className="font-medium">{run.target_id}</span>
                           <Badge variant={run.state === "crashed" ? "destructive" : "secondary"}>{run.state}</Badge>
+                          <Outcome outcome={run.outcome} />
                           <Time at={run.created_at} />
                           <span className="ml-auto flex items-center gap-2">
                             {isActive(run.state) ? <Stop runId={run.run_id} /> : null}

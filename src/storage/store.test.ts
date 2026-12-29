@@ -165,6 +165,22 @@ describe("durability", () => {
     expect(store.completeRun(RUN).state).toBe("completed");
   });
 
+  it("abbreviates a long list of missing evidence and names a shared id once", () => {
+    store.startRun(RUN);
+    const ids = Array.from({ length: 12 }, (_, index) => `evd_000000${String(index).padStart(2, "0")}`);
+    apply(1, { kind: "finding", finding: { ...candidate, evidence_ids: ids } });
+    // A second provider names one of them as well.
+    apply(1, { kind: "finding", finding: { ...candidate, evidence_ids: [ids[0]!] } }, "other-probe");
+    let failure: StoreError | undefined;
+    try {
+      store.completeRun(RUN);
+    } catch (error) {
+      failure = error as StoreError;
+    }
+    expect(failure!.message).toMatch(new RegExp(`not stored: ${ids.slice(0, 5).join(", ")} and 7 more$`));
+    expect([...failure!.sources].sort()).toEqual(["other-probe", "probe-engine"]);
+  });
+
   it("allows only defined state transitions", () => {
     expect(code(() => store.completeRun(RUN))).toBe("invalid_state");
     store.startRun(RUN);

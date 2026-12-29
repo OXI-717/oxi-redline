@@ -114,6 +114,7 @@ export async function runRateLimitSpoofCheck(spec: RateLimitSpoofSpec): Promise<
       return blocked("the limit no longer applied to unspoofed requests after the spoofed ones");
     }
     return {
+      control: { passed: true, detail: "the limit applied without spoofing before and after the spoofed requests" },
       kind: "rate-limit-xff",
       verdict: "reproduced",
       reason: `the limit applied without spoofing and every request passed while ${spoofHeader} was spoofed`,
