@@ -1,7 +1,7 @@
 import { mergeHeaders, normalizeHeaders, sendHttp, validateBaseUrl, validatePath } from "../client";
 import type { HttpExchange, ProbeOutcome, WebhookSignatureSpec } from "../types";
 import { ProbeError } from "../types";
-import { isSuccess, jsonBody, statusList } from "./shared";
+import { isSuccess, jsonBody, nonexistentPathControl, statusList } from "./shared";
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
@@ -29,7 +29,7 @@ export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Prom
       ([name]) => name !== signatureHeader && !name.toLowerCase().includes("signature"),
     ),
   );
-  const exchange = await sendHttp({
+  const unsigned = {
     baseUrl: spec.baseUrl,
     allowedHosts: spec.allowedHosts,
     proxyUrl: spec.proxyUrl,
@@ -38,7 +38,8 @@ export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Prom
     headers: mergeHeaders(unsignedHeaders),
     body,
     timeoutMs: spec.timeoutMs,
-  });
+  };
+  const exchange = await sendHttp(unsigned);
   const exchanges: HttpExchange[] = [exchange];
   if (exchange.error !== null || exchange.response === null) {
     return {
@@ -53,6 +54,7 @@ export async function runWebhookSignatureCheck(spec: WebhookSignatureSpec): Prom
   const details = { status, expectRejectStatuses: rejectStatuses, signedHeaderPresent: false };
   if (isSuccess(status)) {
     return {
+      control: await nonexistentPathControl(unsigned, exchanges),
       kind: "webhook-signature",
       verdict: "reproduced",
       reason: `an unsigned webhook event was accepted with status ${status}`,

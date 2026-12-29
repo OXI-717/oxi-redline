@@ -143,6 +143,8 @@ export async function runSessionRevocationCheck(spec: SessionRevocationSpec): Pr
   const cleanup = await restoreIfConfigured();
 
   return {
+    // The check does not get this far unless the request without a session was rejected.
+    control: { passed: true, detail: `the request without a session was rejected with status ${anonymous.response.status}` },
     kind: "session-revocation",
     verdict,
     reason,

@@ -130,6 +130,15 @@ export interface ProbeCleanup {
   detail: string | null;
 }
 
+/**
+ * The same check made to fail on purpose: a request that lacks the condition of
+ * the defect, or cannot succeed, must not get the positive answer.
+ */
+export interface ControlResult {
+  passed: boolean;
+  detail: string;
+}
+
 export interface ProbeOutcome {
   kind: ProbeKind;
   verdict: ProbeVerdict;
@@ -137,4 +146,6 @@ export interface ProbeOutcome {
   exchanges: HttpExchange[];
   details: Record<string, unknown>;
   cleanup?: ProbeCleanup;
+  /** Without a passed control no verdict is `reproduced`. */
+  control?: ControlResult;
 }

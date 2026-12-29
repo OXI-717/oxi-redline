@@ -140,13 +140,13 @@ export interface ProbeEvidenceInput {
   secrets: readonly string[];
   targetRevision?: string | null;
   guaranteeLevel?: GuaranteeLevel;
-  /** Placed before the exchanges, so a long transcript cannot cut it off. */
-  note?: string | null;
+  /** Placed before the exchanges, so a long transcript cannot cut them off. */
+  notes?: readonly string[];
 }
 
 export function buildProbeEvidence(input: ProbeEvidenceInput): EvidenceRecord {
-  const transcript = formatExchanges(input.exchanges);
-  const raw = input.note ? `! ${input.note}\n\n${transcript}` : transcript;
+  const header = input.notes?.length ? `${input.notes.map((note) => `! ${note}\n`).join("")}\n` : "";
+  const raw = header + formatExchanges(input.exchanges);
   return buildEvidenceRecord({
     runId: input.runId,
     sourceTool: "probe-engine",
@@ -158,7 +158,8 @@ export function buildProbeEvidence(input: ProbeEvidenceInput): EvidenceRecord {
     targetRevision: input.targetRevision ?? null,
     templateSha256: null,
     artifact: null,
-    redact: (text) => redactEvidenceText(text, input.secrets),
+    // The header is the verifier's own text: redaction of target data must not alter it.
+    redact: (text) => header + redactEvidenceText(text.slice(header.length), input.secrets),
   });
 }
 
