@@ -1,4 +1,4 @@
-import { SEVERITIES, nowUtc, type Severity } from "../../contracts/index";
+import { SEVERITIES, nowUtc, type Severity, type TargetManifest } from "../../contracts/index";
 import {
   asRecord,
   asString,
@@ -33,6 +33,22 @@ export interface NucleiOptions {
   timeoutSeconds?: number;
   severity?: readonly Severity[];
   binaryPath?: string;
+  /** Contour of the target manifest. Only `local-lab` may relax `-lna`, see below. */
+  contour?: TargetManifest["contour"];
+}
+
+const LOOPBACK = /^(localhost|\[::1\]|127(\.\d{1,3}){3})$/;
+
+/**
+ * `-lna` keeps templates away from local and private addresses, which protects
+ * the scanner host from a target that redirects inwards. In a local lab whose
+ * target is this host it would block the target itself, so it is left out there
+ * and only there: every target must be loopback. The scope proxy still applies.
+ */
+function testsOwnLoopback(options: NucleiOptions): boolean {
+  return (
+    options.contour === "local-lab" && options.targetUrls.every((url) => LOOPBACK.test(new URL(url).hostname))
+  );
 }
 
 export interface NucleiResult {
@@ -106,7 +122,7 @@ export function buildNucleiCommand(options: NucleiOptions): DastCommand {
     "-duc",
     "-etags",
     EXCLUDED_TAGS.join(","),
-    "-lna",
+    ...(testsOwnLoopback(options) ? [] : ["-lna"]),
     "-t",
     options.templatePath,
     "-rl",

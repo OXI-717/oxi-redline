@@ -1,3 +1,4 @@
+export * from "./binary-pin";
 export * from "./httpx";
 export * from "./katana";
 export * from "./ndjson";
