@@ -80,9 +80,15 @@ requirements, approvals and stop reasons.
 - Use `bb redline report` to export results, `bb redline verify-release` to
   verify a release file and `bb redline verify-contracts` to check fixtures.
 
-The **Redline** panel has four tabs. **Runs** shows progress and lets you stop
-a run. **Findings** shows findings and evidence. **Coverage** shows the latest
+The **Redline** panel has five tabs. **Runs** shows progress and lets you stop
+a run. **Launch** saves target manifests, approves or revokes them and starts a
+check. **Findings** shows findings and evidence. **Coverage** shows the latest
 results with optional history. **Providers** manages provider approvals.
+
+An approval in the panel takes two clicks. Only approve systems you own or have
+written permission to test. A start from the panel passes the same checks as a
+start from the command line. A saved manifest holds its contact address
+redacted.
 
 Agents can read results through `redline_findings`, `oxi_redline_status` and
 `oxi_redline_report`. They can start, resume or stop runs with

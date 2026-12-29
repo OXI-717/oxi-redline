@@ -13,9 +13,10 @@ import {
 } from "@get-bb/plugin-sdk";
 import { DastAdapterError } from "../adapters/dast/types";
 import { toProviderViews } from "../api";
-import { ACTIVE_SCANNERS, BUILTIN_MODULES, BUILTIN_PROVIDER_ID } from "../builtin/options";
+import { ACTIVE_SCANNERS, BUILTIN_MODULES } from "../builtin/options";
 import { RegisterError, readPinFile, type RegisterOptions, type Registration } from "../builtin/register";
 import { LEVELS, parseJson, type Level, type RunState } from "../contracts/index";
+import { LAUNCH_MODULES } from "../launch";
 import type { Discovery } from "../providers/index";
 import type { RedlineStore } from "../storage/index";
 import { OrchestratorError, readProgress, type Orchestrator, type Started } from "./orchestrator";
@@ -62,10 +63,10 @@ export interface ScanRequest {
 
 /** A plan with one step of the built-in provider. It passes every check of a written plan. */
 export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
-  let manifest: { max_level?: unknown; network_profile?: unknown };
+  let manifest: unknown;
   const text = await readLocalFile(request.manifestPath, "manifest");
   try {
-    manifest = parseJson(text) as typeof manifest;
+    manifest = parseJson(text);
   } catch {
     throw new PlanError("The manifest is not valid or not unambiguous JSON");
   }
@@ -77,12 +78,36 @@ export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
     if (name === "module" || parameters.has(name)) throw new PlanError("A parameter is given twice");
     parameters.set(name, pair.slice(at + 1));
   }
+  return modulePlan(manifest, {
+    module: request.module,
+    parameters: Object.fromEntries(parameters),
+    level: request.level,
+    revision: request.revision,
+  });
+}
+
+export interface ModuleRequest {
+  module: string;
+  parameters: Record<string, string | number | boolean>;
+  level?: string | undefined;
+  revision?: string | undefined;
+  budget?: number | undefined;
+}
+
+/** A plan with one step: one module of a provider this project ships. */
+export function modulePlan(manifest: unknown, request: ModuleRequest): RunPlan {
+  const known = Object.hasOwn(LAUNCH_MODULES, request.module) ? LAUNCH_MODULES[request.module] : undefined;
+  if (known === undefined) throw new PlanError("The module is not known");
+  const { parameters } = request;
+  if (Object.hasOwn(parameters, known.selector)) {
+    throw new PlanError(`The parameter ${known.selector} is set by the chosen module`);
+  }
+  const scope = manifest as { max_level?: unknown; network_profile?: unknown } | null;
   // The lowest level that lets the module work, unless the profile needs more.
   const active =
-    request.module === "http_verify" ||
-    (request.module === "dast" && ACTIVE_SCANNERS.includes(parameters.get("tool") ?? ""));
-  const lowest: Level = active ? "L2" : request.module === "dast" ? "L1" : "L0";
-  const level = request.level ?? (manifest?.network_profile === "dast-passthrough" ? lowest : manifest?.max_level);
+    request.module === "dast" && typeof parameters.tool === "string" && ACTIVE_SCANNERS.includes(parameters.tool);
+  const lowest: Level = active ? "L2" : known.lowest;
+  const level = request.level ?? (scope?.network_profile === "dast-passthrough" ? lowest : scope?.max_level);
   return parsePlan(
     JSON.stringify({
       plan_version: 1,
@@ -90,13 +115,8 @@ export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
       level,
       // All zeros: the caller did not state which revision is scanned.
       code_revision: request.revision ?? "0000000",
-      token_budget_usd: 0,
-      steps: [
-        {
-          provider: BUILTIN_PROVIDER_ID,
-          parameters: { ...Object.fromEntries(parameters), module: request.module },
-        },
-      ],
+      token_budget_usd: request.budget ?? 0,
+      steps: [{ provider: known.provider, parameters: { ...parameters, [known.selector]: request.module } }],
     }),
   );
 }
