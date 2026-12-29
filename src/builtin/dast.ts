@@ -26,9 +26,9 @@ import {
 } from "../adapters/dast/index";
 import { parseJson, sha256Hex } from "../contracts/index";
 import { optionalString, readInput, requiredString } from "./input";
-import type { BuiltinOptions } from "./options";
+import { ACTIVE_SCANNERS, type BuiltinOptions } from "./options";
 import { Refusal, type Job } from "./runtime";
-import { requireInScope, requireProxy, requireTraffic } from "./scope";
+import { requireActiveLevel, requireInScope, requireProxy, requireTraffic } from "./scope";
 
 const TOOLS = ["katana", "httpx", "nuclei", "schemathesis", "playwright"] as const;
 const VERSION_TIMEOUT_MS = 15_000;
@@ -243,6 +243,7 @@ export async function dastModule(job: Job, options: BuiltinOptions): Promise<voi
   const proxyUrl = requireProxy(job.start.parameters);
   const tool = requiredString(job.start.parameters, "tool") as (typeof TOOLS)[number];
   if (!TOOLS.includes(tool)) throw new Refusal("no_data", `the parameter tool is one of ${TOOLS.join(", ")}`);
+  if (ACTIVE_SCANNERS.includes(tool)) requireActiveLevel(job);
   await job.progress(tool, 0, null);
   const staging = await mkdtemp(join(tmpdir(), "redline-scan-"));
   try {

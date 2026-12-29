@@ -300,6 +300,58 @@ describe("modules", () => {
     expect(scanned.coverage.some((entry) => entry.source === ID)).toBe(true);
   }, 60_000);
 
+  /** Everything an active scanner needs, so that only the level can stop it. */
+  const activeInputs: Record<string, () => Record<string, string>> = {
+    nuclei: () => {
+      const template = join(directory, "template.yaml");
+      writeFileSync(template, "id: synthetic\n");
+      return { target_url: lab.url, template_path: template, template_sha256: sha256Hex(readFileSync(template)) };
+    },
+    schemathesis: () => {
+      const schemaPath = join(directory, "openapi.json");
+      const info = { title: "lab", version: "1" };
+      writeFileSync(schemaPath, JSON.stringify({ openapi: "3.0.3", info, paths: { "/api/profile": { get: {} } } }));
+      const role = (label: string) => ({ label, headers: { "x-test-session": label } });
+      const spec = join(directory, "spec.json");
+      writeFileSync(spec, JSON.stringify({ schemaPath, baseUrl: lab.url, roles: [role("a"), role("b")] }));
+      return { spec_path: spec };
+    },
+    playwright: () => {
+      const script = join(directory, "capture.js");
+      writeFileSync(script, "// synthetic capture\n");
+      const headers = join(directory, "headers.json");
+      writeFileSync(headers, "{}");
+      const spec = join(directory, "spec.json");
+      const roles = ["a", "b"].map((label) => ({ label, headersFile: headers }));
+      const captureScriptSha256 = sha256Hex(readFileSync(script));
+      writeFileSync(spec, JSON.stringify({ captureScriptPath: script, captureScriptSha256, targetUrls: [lab.url], roles }));
+      return { spec_path: spec };
+    },
+  };
+
+  it.each(["nuclei", "schemathesis", "playwright"])("starts %s only from level L2", async (tool) => {
+    const marker = join(directory, "started");
+    const scanner = writeFakeScanner(directory, marker);
+    await register({ pins: { [tool]: [sha256Hex(readFileSync(scanner))] } });
+    const parameters = { module: "dast", tool, binary_path: scanner, proxy_url: proxy.url, ...activeInputs[tool]!() };
+    const refused = await run(parameters, "L1");
+    expect(existsSync(marker)).toBe(false);
+    expect(refused.receipt.outcome).not.toBe("clean");
+    expect(refused.gaps).toContainEqual(
+      expect.objectContaining({ status: "not_supported", reason: expect.stringContaining("L2") }),
+    );
+    await run(parameters, "L2");
+    expect(existsSync(marker)).toBe(true);
+  }, 60_000);
+
+  it.each(["katana", "httpx"])("starts %s from level L1", async (tool) => {
+    const marker = join(directory, "started");
+    const scanner = writeFakeScanner(directory, marker);
+    await register({ pins: { [tool]: [sha256Hex(readFileSync(scanner))] } });
+    await run({ module: "dast", tool, binary_path: scanner, target_url: lab.url, proxy_url: proxy.url }, "L1");
+    expect(existsSync(marker)).toBe(true);
+  }, 60_000);
+
   it("starts no scanner without a proxy or outside the scope", async () => {
     const marker = join(directory, "started");
     const scanner = writeFakeScanner(directory, marker);

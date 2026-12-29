@@ -140,6 +140,9 @@ register again and ask the user to approve the new key.
 | `dast` | `tool` (`katana`, `httpx`, `nuclei`, `schemathesis`, `playwright`), `proxy_url`, `target_url`, `binary_path`; `template_path` and `template_sha256` for nuclei; `spec_path` for schemathesis and playwright | Runs one pinned scanner through the proxy. |
 | `http_verify` | `check_path`, `proxy_url` | Runs deterministic HTTP checks through the proxy. |
 
+`katana` and `httpx` need level `L1` or higher. `nuclei`, `schemathesis` and
+`playwright` can send active requests and need level `L2` or higher.
+
 Without a valid `proxy_url`, or for a host, port, method or path outside the
 manifest, nothing is sent and the gap is recorded. An API description for
 schemathesis must list only allowed methods and paths. What a scanner discovers
@@ -179,9 +182,9 @@ recorded as `route:...#cleanup`: tell the user at once.
 Every coverage reference of this provider ends with the job it came from, such as
 `[dast/katana 1a2b3c4d]`, so no step replaces a gap of another one.
 
-`scan` uses level `L0` for `config_audit` and `sast`, `L1` for `dast` and `L2`
-for `http_verify`, or the `max_level` of a manifest whose network profile needs
-more. A scan is not resumed: start it again.
+`scan` uses level `L0` for `config_audit` and `sast`, `L1` for `katana` and
+`httpx`, and `L2` for `http_verify` and the other scanners, or the `max_level` of
+a manifest whose network profile needs more. A scan is not resumed: start it again.
 
 ## Reading a result
 

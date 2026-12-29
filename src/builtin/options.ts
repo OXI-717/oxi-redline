@@ -4,6 +4,9 @@
 export const BUILTIN_PROVIDER_ID = "redline-ts-security";
 export const BUILTIN_MODULES = ["config_audit", "sast", "dast", "http_verify"] as const;
 
+/** Scanners that can send active requests: fuzzing, templates and capture scripts. */
+export const ACTIVE_SCANNERS: readonly string[] = ["nuclei", "schemathesis", "playwright"];
+
 export const PINNABLE_TOOLS = ["katana", "httpx", "nuclei", "schemathesis", "playwright", "gitleaks", "opengrep"] as const;
 export type PinnableTool = (typeof PINNABLE_TOOLS)[number];
 

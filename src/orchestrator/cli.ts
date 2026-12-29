@@ -13,7 +13,7 @@ import {
 } from "@get-bb/plugin-sdk";
 import { DastAdapterError } from "../adapters/dast/types";
 import { toProviderViews } from "../api";
-import { BUILTIN_MODULES, BUILTIN_PROVIDER_ID } from "../builtin/options";
+import { ACTIVE_SCANNERS, BUILTIN_MODULES, BUILTIN_PROVIDER_ID } from "../builtin/options";
 import { RegisterError, readPinFile, type RegisterOptions, type Registration } from "../builtin/register";
 import { LEVELS, parseJson, type Level, type RunState } from "../contracts/index";
 import type { Discovery } from "../providers/index";
@@ -78,7 +78,10 @@ export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
     parameters.set(name, pair.slice(at + 1));
   }
   // The lowest level that lets the module work, unless the profile needs more.
-  const lowest: Level = request.module === "http_verify" ? "L2" : request.module === "dast" ? "L1" : "L0";
+  const active =
+    request.module === "http_verify" ||
+    (request.module === "dast" && ACTIVE_SCANNERS.includes(parameters.get("tool") ?? ""));
+  const lowest: Level = active ? "L2" : request.module === "dast" ? "L1" : "L0";
   const level = request.level ?? (manifest?.network_profile === "dast-passthrough" ? lowest : manifest?.max_level);
   return parsePlan(
     JSON.stringify({

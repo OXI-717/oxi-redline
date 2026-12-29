@@ -137,7 +137,7 @@ export function writeFakeScanner(directory: string, marker: string): string {
     path,
     `#!${process.execPath}
 const { writeFileSync } = require("node:fs");
-if (process.argv.includes("-version")) {
+if (process.argv.includes("-version") || process.argv.includes("--version")) {
   process.stderr.write("Current Version: v1.6.0\\n");
 } else {
   writeFileSync(${JSON.stringify(marker)}, "started");

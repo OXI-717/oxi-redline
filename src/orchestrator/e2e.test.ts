@@ -218,14 +218,19 @@ describe("full cycle with the built-in provider", () => {
   }, 60_000);
 
   it.each([
-    ["config_audit", "L0"],
-    ["sast", "L0"],
-    ["dast", "L1"],
-    ["http_verify", "L2"],
-  ])("plans a scan of %s at level %s", async (module, level) => {
+    ["config_audit", "L0", []],
+    ["sast", "L0", []],
+    ["dast", "L1", []],
+    ["dast", "L1", ["tool=katana"]],
+    ["dast", "L1", ["tool=httpx"]],
+    ["dast", "L2", ["tool=nuclei"]],
+    ["dast", "L2", ["tool=schemathesis"]],
+    ["dast", "L2", ["tool=playwright"]],
+    ["http_verify", "L2", []],
+  ])("plans a scan of %s at level %s (%j)", async (module, level, params) => {
     const manifest = join(directory, "manifest.json");
     writeFileSync(manifest, JSON.stringify(labManifest(lab.port)));
-    expect((await scanPlan({ manifestPath: manifest, module, params: [] })).level).toBe(level);
+    expect((await scanPlan({ manifestPath: manifest, module, params })).level).toBe(level);
   });
 
   it.each([
