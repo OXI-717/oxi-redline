@@ -6,6 +6,7 @@ import {
   COVERAGE_STATUSES,
   FINDING_STATUSES,
   GUARANTEE_LEVELS,
+  LEVELS,
   LLM_STATUSES,
   REFUTER_KINDS,
   RUN_PHASES,
@@ -14,6 +15,7 @@ import {
   type EvidenceRecord,
   type Finding,
   type RunState,
+  type TargetManifest,
 } from "./contracts/index";
 import { RUN_OUTCOMES, type RunOutcome } from "./orchestrator/outcome";
 import type { Discovery } from "./providers/index";
@@ -62,6 +64,36 @@ export const coverageView = z.object({
   ts: z.string(),
 });
 export type CoverageView = z.infer<typeof coverageView>;
+
+export const targetView = z.object({
+  target_id: z.string(),
+  approval: z.string(),
+  approved: z.boolean(),
+  /** Null for an approved key that has no saved manifest. */
+  manifest: z.custom<TargetManifest>((value) => typeof value === "object" && value !== null).nullable(),
+  updated_at: z.string().nullable(),
+});
+export type TargetView = z.infer<typeof targetView>;
+
+const targetId = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/);
+const approval = z.object({ approval: z.string().max(200) }).strict();
+
+const runStart = z.discriminatedUnion("mode", [
+  z
+    .object({
+      mode: z.literal("scan"),
+      target_id: targetId,
+      module: z.string().max(64),
+      level: z.enum(LEVELS).optional(),
+      parameters: z.record(z.string().max(64), z.union([z.string().max(4096), z.number(), z.boolean()])).optional(),
+      code_revision: z.string().max(64).optional(),
+      token_budget_usd: z.number().min(0).max(1_000_000).optional(),
+    })
+    .strict(),
+  /** A RunPlan v1 as raw JSON: only the strict parser of the core reads it. */
+  z.object({ mode: z.literal("plan"), plan: z.string().max(1024 * 1024) }).strict(),
+]);
+export type RunStartInput = z.infer<typeof runStart>;
 
 const summary = z.object({
   counts: balances,
@@ -206,6 +238,30 @@ export const panelContract = defineRpcContract({
   providers_revoke: {
     input: z.object({ approval: z.string().max(160) }).strict(),
     output: z.object({ approved: z.boolean() }),
+  },
+  targets_list: {
+    input: z.null(),
+    output: z.object({ targets: z.array(targetView) }),
+  },
+  targets_save: {
+    input: z.object({ manifest: z.string().max(1024 * 1024) }).strict(),
+    output: targetView,
+  },
+  targets_delete: {
+    input: z.object({ target_id: targetId }).strict(),
+    output: z.object({ deleted: z.boolean() }),
+  },
+  targets_approve: {
+    input: approval,
+    output: z.object({ approved: z.boolean() }),
+  },
+  targets_revoke: {
+    input: approval,
+    output: z.object({ approved: z.boolean() }),
+  },
+  run_start: {
+    input: runStart,
+    output: z.object({ run_id: z.string(), target_id: z.string(), state: z.enum(RUN_PHASES) }),
   },
 });
 

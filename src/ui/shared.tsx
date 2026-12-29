@@ -51,6 +51,24 @@ export function useLoad<T>(load: (rpc: Rpc) => Promise<T>): Load<T> {
   return state.load === load ? state : { data: null, error: null };
 }
 
+/** One call of a button at a time, with its refusal kept next to it. */
+export function useAction(fallback: string) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const act = (work: () => Promise<unknown>) => {
+    setPending(true);
+    setError(null);
+    work().then(
+      () => setPending(false),
+      (cause: unknown) => {
+        setPending(false);
+        setError(message(cause, fallback));
+      },
+    );
+  };
+  return { pending, error, act, fail: setError };
+}
+
 export function Note({ children }: { children: ReactNode }) {
   return (
     <p
@@ -64,7 +82,7 @@ export function Note({ children }: { children: ReactNode }) {
 
 export function Failure({ children }: { children: ReactNode }) {
   return (
-    <p role="alert" className="text-sm text-destructive">
+    <p role="alert" className="min-w-0 break-words text-sm text-destructive">
       {children}
     </p>
   );

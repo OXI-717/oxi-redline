@@ -10,7 +10,9 @@ what was checked, what was found, and what was not checked.
 
 ## Panel and native tools
 
-The BB panel has four tabs. **Runs** shows progress and allows stopping.
+The BB panel has five tabs. **Runs** shows progress and allows stopping.
+**Launch** is where the user saves targets, approves or revokes them and starts
+a check; no agent tool saves or approves a target.
 **Findings** displays results and evidence. **Coverage** defaults to the latest
 result per source and reference, with optional history. Model outcomes count
 all attempts. **Providers** lets the user approve or revoke providers.

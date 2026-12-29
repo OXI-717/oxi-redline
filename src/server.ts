@@ -18,13 +18,15 @@ import {
   toProviderViews,
   toRunView,
   type FindingView,
+  type RunStartInput,
+  type TargetView,
 } from "./api";
 import { findPluginRoot, isBuiltinProvider, registerBuiltinProviders, RegisterError } from "./builtin/register";
 import { CHANGED } from "./changed";
-import { outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { modulePlan, outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
 import { neutralizeModelTokens } from "./orchestrator/neutralize";
 import { Orchestrator, OrchestratorError } from "./orchestrator/orchestrator";
-import { parseTargetApprovals } from "./orchestrator/plan";
+import { PlanError, parsePlan, parseTargetApprovals, type RunPlan } from "./orchestrator/plan";
 import { verifyOfficialArtifact } from "./orchestrator/release";
 import { MAX_TOOL_BYTES, UNTRUSTED, registerRunTools } from "./orchestrator/tools";
 import {
@@ -37,12 +39,14 @@ import {
 } from "./contracts/index";
 import { ProviderHost, approvalKey, parseApprovals, type Announcement } from "./providers/index";
 import { RedlineStore } from "./storage/index";
+import { TargetError, parseManifest, targetStore, type SavedTarget } from "./targets";
 
 /** The launcher of the built-in provider imports the built bundle and calls this. */
 export { runSecurityProvider } from "./builtin/security-provider";
 
 const ANNOUNCED = "announced/";
 const MAX_TOOL_FINDINGS = 50;
+const MAX_APPROVAL_TEXT = 16_384;
 
 /** Drops findings from the end until the answer fits the byte limit. */
 function boundedAnswer(head: Record<string, unknown>, findings: FindingView[], more: boolean): string {
@@ -61,7 +65,7 @@ function boundedAnswer(head: Record<string, unknown>, findings: FindingView[], m
 const approvalList = (parse: (text: string) => Set<string>, shape: string) =>
   z
     .string()
-    .max(16_384)
+    .max(MAX_APPROVAL_TEXT)
     .refine(
       (text) => parse(text).size === new Set(text.split(/\s+/).filter(Boolean)).size,
       `Every line must be an approval key: ${shape}`,
@@ -164,15 +168,87 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       throw new RpcRefusal({ code: "forbidden", message: "Only the user can change approvals" });
     }
   };
-  let approvalWrites: Promise<unknown> = Promise.resolve();
-  const changeApprovals = (change: (keys: Set<string>) => void) => {
-    const write = approvalWrites.then(async () => {
-      const keys = await approvals();
+  // Every write of approvals and targets waits for the one before it.
+  let writes: Promise<unknown> = Promise.resolve();
+  const serialized = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = writes.then(work);
+    writes = next.catch(() => {});
+    return next;
+  };
+  const changeApprovals = (
+    setting: "approvedProviders" | "approvedTargets",
+    change: (keys: Set<string>) => void,
+  ) =>
+    serialized(async () => {
+      const parse = setting === "approvedProviders" ? parseApprovals : parseTargetApprovals;
+      const keys = parse((await settings.get())[setting]);
       change(keys);
-      await settings.experimental_set({ approvedProviders: [...keys].join("\n") });
+      const text = [...keys].join("\n");
+      if (text.length > MAX_APPROVAL_TEXT) {
+        throw new RpcRefusal({ code: "conflict", message: "The approval list is full; revoke an old key first" });
+      }
+      await settings.experimental_set(
+        setting === "approvedProviders" ? { approvedProviders: text } : { approvedTargets: text },
+      );
     });
-    approvalWrites = write.catch(() => {});
-    return write;
+
+  const targets = targetStore(bb.storage.kv);
+  const approvedTargets = async () => parseTargetApprovals((await settings.get()).approvedTargets);
+  const targetView = (saved: SavedTarget, approved: Set<string>): TargetView => {
+    const approval = targets.key(saved);
+    return {
+      target_id: saved.manifest.target_id,
+      approval,
+      approved: approved.has(approval),
+      manifest: saved.manifest,
+      updated_at: saved.updated_at,
+    };
+  };
+  const listTargets = async (): Promise<TargetView[]> => {
+    const approved = await approvedTargets();
+    const saved = (await targets.list()).map((entry) => targetView(entry, approved));
+    const known = new Set(saved.map((view) => view.approval));
+    // A key without a saved manifest is listed too, so that it can be revoked.
+    const others = [...approved]
+      .filter((key) => !known.has(key))
+      .sort()
+      .map((key) => ({
+        target_id: key.slice(0, key.indexOf("@")),
+        approval: key,
+        approved: true,
+        manifest: null,
+        updated_at: null,
+      }));
+    return [...saved, ...others];
+  };
+
+  /** The plan a launch request of the panel stands for. */
+  const launchPlan = async (request: RunStartInput): Promise<RunPlan> => {
+    if (request.mode === "plan") return parsePlan(request.plan);
+    const saved = await targets.get(request.target_id);
+    if (saved === null) throw new RpcRefusal({ code: "not_found", message: "No target with this id is saved" });
+    return modulePlan(saved.manifest, {
+      module: request.module,
+      parameters: request.parameters ?? {},
+      level: request.level,
+      revision: request.code_revision,
+      budget: request.token_budget_usd,
+    });
+  };
+  /** Turns refusals of the core into refusals of the RPC. */
+  const refusing = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof PlanError || error instanceof TargetError) {
+        throw new RpcRefusal({ code: "invalid", message: error.message });
+      }
+      if (error instanceof OrchestratorError) {
+        const code = error.code === "not_found" ? "not_found" : "conflict";
+        throw new RpcRefusal({ code, message: error.message });
+      }
+      throw error;
+    }
   };
 
   bb.rpc.register(panelContract, {
@@ -195,18 +271,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       // runDetail already left the token out; the view names its fields.
       return { ...detail, run: toRunView(store.getRun(run_id)!, detail.run.outcome) };
     },
-    run_stop: async ({ run_id }) => {
-      try {
+    run_stop: ({ run_id }) =>
+      refusing(async () => {
         const receipt = await orchestrator.stop(run_id);
         return { run_id, state: receipt.state };
-      } catch (error) {
-        if (error instanceof OrchestratorError) {
-          const code = error.code === "not_found" ? "not_found" : "conflict";
-          throw new RpcRefusal({ code, message: error.message });
-        }
-        throw error;
-      }
-    },
+      }),
     findings_list: ({ run_id, ...filter }) => {
       requireRun(run_id);
       // Refuted findings are listed like any other and counted apart.
@@ -239,14 +308,54 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (!found.providers.some((provider) => provider.approval === approval)) {
         throw new RpcRefusal({ code: "not_found", message: "No installed provider has this key; reload the list" });
       }
-      await changeApprovals((keys) => keys.add(approval));
+      await changeApprovals("approvedProviders", (keys) => keys.add(approval));
       return { approved: true };
     },
     providers_revoke: async ({ approval }, { experimental_caller: caller }) => {
       requireUser(caller);
-      await changeApprovals((keys) => keys.delete(approval));
+      await changeApprovals("approvedProviders", (keys) => keys.delete(approval));
       await orchestrator.revalidate();
       return { approved: false };
+    },
+    targets_list: async () => ({ targets: await listTargets() }),
+    targets_save: ({ manifest }, { experimental_caller: caller }) => {
+      requireUser(caller);
+      return refusing(async () => {
+        const parsed = parseManifest(manifest);
+        const saved = await serialized(() => targets.save(parsed));
+        bb.realtime.publish(CHANGED, null);
+        return targetView(saved, await approvedTargets());
+      });
+    },
+    targets_delete: async ({ target_id }, { experimental_caller: caller }) => {
+      requireUser(caller);
+      const deleted = await serialized(() => targets.delete(target_id));
+      bb.realtime.publish(CHANGED, null);
+      return { deleted };
+    },
+    targets_approve: async ({ approval }, { experimental_caller: caller }) => {
+      requireUser(caller);
+      if (!(await targets.list()).some((saved) => targets.key(saved) === approval)) {
+        throw new RpcRefusal({ code: "not_found", message: "No saved target has this key; reload the list" });
+      }
+      await changeApprovals("approvedTargets", (keys) => keys.add(approval));
+      bb.realtime.publish(CHANGED, null);
+      return { approved: true };
+    },
+    targets_revoke: async ({ approval }, { experimental_caller: caller }) => {
+      requireUser(caller);
+      await changeApprovals("approvedTargets", (keys) => keys.delete(approval));
+      await orchestrator.revalidate();
+      bb.realtime.publish(CHANGED, null);
+      return { approved: false };
+    },
+    run_start: (request, { experimental_caller: caller }) => {
+      requireUser(caller);
+      return refusing(async () => {
+        const plan = await launchPlan(request);
+        const { run_id } = await orchestrator.start(plan);
+        return { run_id, target_id: plan.target_manifest.target_id, state: "running" as const };
+      });
     },
   });
 

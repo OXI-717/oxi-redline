@@ -113,6 +113,15 @@ function strings(value: unknown): string[] {
   return typeof value === "object" && value !== null ? Object.values(value).flatMap(strings) : [];
 }
 
+/**
+ * Values are judged one by one: the key `installation_key_id` of a manifest is
+ * not a secret. The emergency contact is judged apart.
+ */
+export function manifestHoldsSecret(manifest: TargetManifest): boolean {
+  const { emergency_contact: _contact, ...scope } = manifest;
+  return strings(scope).some((value) => sanitizeBeforeHash(value) !== value);
+}
+
 /** Validates a plan. Problems name the field, never the value. */
 export function parsePlan(text: string): RunPlan {
   if (Buffer.byteLength(text) > MAX_PLAN_BYTES) throw new PlanError("The plan is larger than 1 MiB");
@@ -143,10 +152,8 @@ export function parsePlan(text: string): RunPlan {
   }
   requireConsistentPolicy(plan);
 
-  // Values are judged one by one: the key `installation_key_id` of a manifest is
-  // not a secret. Parameters are free-form, so their names count as well.
-  const { emergency_contact: _contact, ...scope } = manifest;
-  const flagged = strings(scope).some((value) => sanitizeBeforeHash(value) !== value);
+  // Parameters are free-form, so their names count as well.
+  const flagged = manifestHoldsSecret(manifest);
   const parameters = canonicalJson(plan.steps);
   if (flagged || sanitizeBeforeHash(parameters) !== parameters) {
     throw new PlanError("The plan contains a recognizable secret or personal data outside the emergency contact");
