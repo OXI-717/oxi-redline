@@ -215,6 +215,78 @@ describe("config/compose-hardcoded-secret", () => {
   });
 });
 
+describe("secret values the line reader must not cut short", () => {
+  const VALUE = "Plain-Demo-Value-41";
+  const TAIL = "#SensitiveSuffix42";
+  const NEIGHBOUR = "    network_mode: host\n";
+
+  it.each([
+    ["a block scalar with a # line", `    environment:\n      DB_PASSWORD: |\n        ${VALUE}\n        ${TAIL}\n`],
+    ["a # line after a blank one", `    environment:\n      DB_PASSWORD: |-\n        ${VALUE}\n\n        ${TAIL}\n`],
+    ["a scalar that starts with #", `    environment:\n      DB_PASSWORD: >\n        ${TAIL}\n        ${VALUE}\n`],
+    ["an indicator on the next line", `    environment:\n      DB_PASSWORD:\n        |\n        ${VALUE}\n        ${TAIL}\n`],
+    ["a tagged block scalar", `    environment:\n      DB_PASSWORD: !!str |\n        ${VALUE}\n        ${TAIL}\n`],
+    ["a list block scalar", `    environment:\n      - |-\n        DB_PASSWORD=${VALUE}\n        ${TAIL}\n`],
+    ["a quoted value over two lines", `    environment:\n      DB_PASSWORD: "${VALUE}\n        ${TAIL}"\n`],
+    ["a quoted list item over two lines", `    environment:\n      - "DB_PASSWORD=${VALUE}\n        ${TAIL}"\n`],
+  ])("redacts all of %s", (_name, body) => {
+    const result = compose(`${body}${NEIGHBOUR}`);
+    expect(classes(result)).toContain("config/compose-hardcoded-secret");
+    expect(classes(result)).toContain("config/docker-network-mode-host");
+    for (const secret of [VALUE, TAIL.slice(1)]) expect(JSON.stringify(result)).not.toContain(secret);
+    valid(result);
+  });
+
+  it("hides a flow value cut by a # line, which it cannot read", () => {
+    const result = compose(`    environment: {DB_PASSWORD: "${VALUE}\n      ${TAIL}"}\n${NEIGHBOUR}`);
+    expect(status(result)).toBe("fail");
+    expect(result.coverage[0]!.reason).toContain("not fully checked");
+    for (const secret of [VALUE, TAIL.slice(1)]) expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it("still reads the property after a block scalar", () => {
+    const result = compose(`    environment:\n      DB_PASSWORD: |\n        ${VALUE}\n      # note\n      API_TOKEN: ${VALUE}-2\n`);
+    expect(classes(result)).toEqual(["config/compose-hardcoded-secret", "config/compose-hardcoded-secret"]);
+    expect(JSON.stringify(result)).not.toContain(VALUE);
+  });
+
+  it.each([
+    ["single quotes", "DB_PASSWORD: 'Plain$word'", "Plain$word"],
+    ["double quotes", 'DB_PASSWORD: "Plain$word"', "Plain$word"],
+    ["no quotes", "DB_PASSWORD: Plain$word", "Plain$word"],
+    ["text after a reference", "DB_PASSWORD: ${PREFIX}Tail-Demo", "${PREFIX}Tail-Demo"],
+    ["text after a dollar pair", "DB_PASSWORD: 'Demo$$word'", "Demo$$word"],
+  ])("flags literal text next to a dollar in %s", (_name, line, secret) => {
+    const result = compose(`    environment:\n      ${line}\n${NEIGHBOUR}`);
+    expect(classes(result).sort()).toEqual(["config/compose-hardcoded-secret", "config/docker-network-mode-host"]);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it.each([
+    "DB_PASSWORD: ${DB_PASSWORD}",
+    "DB_PASSWORD: $DB_PASSWORD",
+    "DB_PASSWORD: '${DB_PASSWORD}'",
+    'DB_PASSWORD: "$DB_PASSWORD"',
+    "DB_PASSWORD: ${FIRST}${SECOND}",
+    "DB_PASSWORD: ${FIRST:-${SECOND}}",
+  ])("passes the reference %s", (line) => {
+    const result = compose(`    environment:\n      ${line}\n`);
+    expect(result.findings).toEqual([]);
+    expect(status(result)).toBe("pass");
+  });
+
+  it.each([
+    ["a single-quoted bare name", "DB_PASSWORD: '$word'"],
+    ["a single-quoted list item", "- 'DB_PASSWORD=$word'"],
+    ["a nested literal default", "DB_PASSWORD: ${FIRST:-x${SECOND}}"],
+    ["a literal replacement", "DB_PASSWORD: ${FIRST:+Demo-Value}"],
+  ])("is no_data for %s", (_name, line) => {
+    const result = compose(`    environment:\n      ${line}\n`);
+    expect(result.findings).toEqual([]);
+    expect(status(result)).toBe("no_data");
+  });
+});
+
 it("reports the new findings of several files with one coverage entry each", () => {
   const result = runConfigAudit(
     [

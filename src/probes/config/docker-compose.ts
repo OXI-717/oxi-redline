@@ -320,8 +320,10 @@ const SECRET_KEY = /PASSWORD|SECRET|TOKEN|API_KEY|PRIVATE_KEY/i;
 /** Names a setting about a secret: where it is, or how long it lives. */
 const SECRET_SETTING_KEY =
   /_(FILE|PATH|DIR|URL|URI|ENDPOINT|TTL|EXPIRY|EXPIRES_IN|LIFETIME|TIMEOUT|LENGTH|MIN|MAX|NAME|HEADER|ALGORITHM|POLICY|ENABLED|REQUIRED)$/i;
-/** `${VAR:-literal}` or `${VAR-literal}`: the file itself holds the fallback value. */
-const LITERAL_DEFAULT = /\$\{[A-Za-z_][A-Za-z0-9_]*:?-[^${}]+\}/;
+/** `$VAR`, `${VAR}` or `${VAR<op>word}` with no reference left inside the word. */
+const REFERENCE = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:(:?[-+?])([^${}]*))?\}|\$[A-Za-z_][A-Za-z0-9_]*/g;
+/** A reference without braces: inside single quotes it may as well be meant literally. */
+const BARE_NAME = /^\$[A-Za-z_][A-Za-z0-9_]*$/;
 const BLOCK_SCALAR = /^[|>][0-9+-]*$/;
 
 type SecretState = "literal" | "default" | "none";
@@ -329,9 +331,27 @@ type SecretState = "literal" | "default" | "none";
 function secretState(key: string, value: string): SecretState {
   if (!SECRET_KEY.test(key) || SECRET_SETTING_KEY.test(key)) return "none";
   if (/^(|~|null|true|false|yes|no|on|off)$/i.test(value) || value.startsWith("/run/secrets/")) return "none";
-  const text = value.replaceAll("$$", "");
-  if (UNRESOLVED_VARIABLE.test(text)) return LITERAL_DEFAULT.test(text) ? "default" : "none";
-  return "literal";
+  // `$$` is a literal dollar. References are removed innermost first: what
+  // remains is text that the file itself holds.
+  let rest = value.replaceAll("$$", "\0");
+  let fallback = false;
+  for (let before = ""; before !== rest; ) {
+    before = rest;
+    rest = rest.replace(REFERENCE, (_match, operator: string | undefined, word: string | undefined) => {
+      if (word && !operator!.endsWith("?")) fallback = true;
+      return "";
+    });
+  }
+  if (rest !== "") return "literal";
+  return fallback ? "default" : "none";
+}
+
+/** A block scalar or an unclosed quote: the lines below belong to the value, `#` included. */
+function opensRawValue(opener: string): boolean {
+  const value = opener.replace(/^(?:[!&]\S*\s+)+/, "");
+  if (BLOCK_SCALAR.test(value)) return true;
+  if (value.startsWith('"')) return !/^"(?:[^"\\]|\\.)*"/.test(value);
+  return value.startsWith("'") && !/^'(?:[^']|'')*'/.test(value);
 }
 
 interface ServiceBlock {
@@ -351,11 +371,16 @@ function readServiceBlock(block: ServiceBlock, lines: readonly string[], result:
   // Only the lines of this block are read: a file may hold very many blocks.
   const code = (i: number): string => stripYamlComment(lines[i] ?? "");
   let end = start;
+  // Deeper lines count as written: a `#` there may be part of a value.
   for (let i = start + 1; i < lines.length; i += 1) {
-    const text = code(i).trim();
-    const depth = code(i).search(/\S/);
-    if (text !== "" && depth <= indent && !(depth === indent && /^[-\]}]/.test(text))) break;
-    if (text !== "") end = i;
+    const depth = lines[i]!.search(/\S/);
+    if (depth === -1) continue;
+    if (depth <= indent) {
+      const text = code(i).trim();
+      if (text === "") continue;
+      if (depth !== indent || !/^[-\]}]/.test(text)) break;
+    }
+    end = i;
   }
 
   const unreadable = (what: string, line: number): void => {
@@ -363,7 +388,7 @@ function readServiceBlock(block: ServiceBlock, lines: readonly string[], result:
     if (key === "environment") result.redactions.push({ from: start + 1, to: end + 1, values: [] });
   };
 
-  const add = (name: string, raw: string, from: number, to: number): void => {
+  const add = (name: string, raw: string, from: number, to: number, quoted = false): void => {
     const value = stripAnchor(raw);
     if (value.startsWith("*")) {
       unreadable("alias reference", from);
@@ -372,10 +397,14 @@ function readServiceBlock(block: ServiceBlock, lines: readonly string[], result:
     const text = unquote(value);
     service.environment.push({ key: name, value: text, line: from });
     const state = secretState(name, text);
-    if (state === "none") return;
+    const ambiguous =
+      state === "none" && SECRET_KEY.test(name) && (quoted || value.startsWith("'")) && BARE_NAME.test(text);
+    if (state === "none" && !ambiguous) return;
     result.redactions.push({ from, to, values: [text] });
     if (state === "default") {
       result.unsupportedConstructs.push(`the literal default of a secret variable at line ${from} was not judged`);
+    } else if (ambiguous) {
+      result.unsupportedConstructs.push(`a single-quoted secret that looks like a variable at line ${from} was not judged`);
     }
   };
 
@@ -389,7 +418,7 @@ function readServiceBlock(block: ServiceBlock, lines: readonly string[], result:
     } else {
       const text = unquote(entry);
       const at = text.indexOf("=");
-      if (at !== -1) add(text.slice(0, at).trim(), text.slice(at + 1), from, to);
+      if (at !== -1) add(text.slice(0, at).trim(), text.slice(at + 1), from, to, entry.startsWith("'"));
     }
   };
 
@@ -426,32 +455,49 @@ function readServiceBlock(block: ServiceBlock, lines: readonly string[], result:
   }
 
   const childIndent = children.length > 0 ? code(children[0]!).search(/\S/) : -1;
+  const depthOf = (i: number): number => lines[i]!.search(/\S/);
   for (let at = 0; at < children.length; ) {
     const i = children[at]!;
     const text = code(i).trim();
-    let next = at + 1;
-    // Deeper lines continue the entry: a block scalar or a folded value.
-    while (next < children.length && code(children[next]!).search(/\S/) > childIndent) next += 1;
-    const rest = children.slice(at + 1, next);
-    const last = (rest.at(-1) ?? i) + 1;
-    at = next;
+    const listed = text.startsWith("-");
+    const pair = listed ? null : /^("[^"]*"|'[^']*'|<<|[^\s:'"*&[{][^:]*?)\s*:(?:\s+(.*))?$/.exec(text);
+    const head = listed ? text.slice(1).trim() : stripAnchor(pair?.[2] ?? "");
+    // The value may start on the line below its key or dash.
+    const below = head === "" && at + 1 < children.length ? code(children[at + 1]!).trim() : "";
+    const opener = head || below;
+    const raw = opensRawValue(opener);
+    const rest: number[] = [];
+    if (raw) {
+      // Deeper and blank lines are the value, whatever they look like.
+      for (let line = i + 1; line <= end && (depthOf(line) === -1 || depthOf(line) > childIndent); line += 1) {
+        rest.push(line);
+      }
+    }
+    at += 1;
+    // Deeper lines continue the entry: a folded value.
+    while (at < children.length && (children[at]! <= (rest.at(-1) ?? i) || depthOf(children[at]!) > childIndent)) {
+      if (!raw) rest.push(children[at]!);
+      at += 1;
+    }
+    const last = (rest.findLast((line) => depthOf(line) !== -1) ?? i) + 1;
+    const read = (line: number): string => (raw ? lines[line]! : code(line)).trim();
 
-    if (text.startsWith("-")) {
-      const entry = [text.slice(1).trim(), ...rest.map((line) => code(line).trim())].join(" ").trim();
-      item(entry, i + 1, last);
+    if (listed) {
+      let parts = [head, ...rest.map(read)];
+      // A block scalar item: its indicator is not part of the text.
+      if (BLOCK_SCALAR.test(head)) parts = parts.slice(1);
+      item(parts.join(" ").trim(), i + 1, last);
       continue;
     }
-    const pair = /^("[^"]*"|'[^']*'|<<|[^\s:'"*&[{][^:]*?)\s*:(?:\s+(.*))?$/.exec(text);
     if (pair === null || key === "cap_add") {
       unreadable(text.startsWith("*") ? "alias reference" : "unrecognized content", i + 1);
       continue;
     }
     // The main pass already reports a merge key.
     if (pair[1] === "<<") continue;
-    const value = stripAnchor(pair[2] ?? "");
-    const block = BLOCK_SCALAR.test(value);
-    const parts = [block ? "" : value, ...rest.map((line) => (block ? lines[line]! : code(line)).trim())];
-    add(unquote(pair[1]!), parts.join(" ").trim(), i + 1, last);
+    const parts = [head, ...rest.map(read)].filter((part) => part !== "");
+    if (raw && BLOCK_SCALAR.test(opener.replace(/^(?:[!&]\S*\s+)+/, ""))) parts.shift();
+    add(unquote(pair[1]!), parts.join(" "), i + 1, last);
   }
 }
 
