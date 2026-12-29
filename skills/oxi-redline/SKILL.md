@@ -17,11 +17,13 @@ all attempts. **Providers** lets the user approve or revoke providers.
 
 The standalone `redline-engine` commands cover proxy, load, TLS and watchdog
 work. The standalone `outpost-agent` commands cover checks, self-test and
-heartbeat. Their `hello --stdio` commands complete the `hello` / `welcome`
-handshake and exit. Full `serve --stdio` support is planned for Wave 2.
-The Rust binaries cannot run a plan yet. A plan needs the built-in
-`redline-ts-security` provider or a separate provider that handles `run_start`
-through `commit`. A background start receipt alone cannot confirm completion.
+heartbeat. Both binaries answer `hello --stdio` with a welcome message and exit.
+Use `serve --stdio` for a plan step from `run_start` through `commit`.
+`redline-engine` accepts the actions `tls_probe`, `ownership_verify` and `load`.
+`outpost-agent` runs `self-test` and local checks for `baseline`,
+`active-directory`, `docker-user`, `backups`, `vulnerabilities` and `osquery`.
+The engine rejects loopback targets. Only the test example built with
+`lab-loopback` allows the local test servers. A background start receipt alone cannot confirm completion.
 
 ## Commands
 

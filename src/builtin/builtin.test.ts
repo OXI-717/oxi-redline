@@ -1,5 +1,5 @@
 // The built-in provider, started by the real host as a child process.
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -111,6 +111,7 @@ async function run(parameters: Record<string, string> | Record<string, string>[]
   const coverage = store.listCoverage(runId, { limit: 200, latest: true }) as CoverageEntry[];
   return {
     receipt,
+    plan,
     runId,
     coverage,
     gaps: coverage.filter((entry) => entry.source === ID && entry.status !== "pass"),
@@ -329,6 +330,17 @@ describe("modules", () => {
     },
   };
 
+  it("uses the staged capture even if version detection replaces the original", async () => {
+    const inputs = activeInputs.playwright!();
+    const marker = join(directory,"marker");
+    const scanner = writeFakeScanner(directory,marker);
+    writeFileSync(scanner,readFileSync(scanner,"utf8").replace("process.stderr.write",
+      `writeFileSync(${JSON.stringify(join(directory,"capture.js"))}, "changed"); process.stderr.write`));
+    await register({ pins: {playwright:[sha256Hex(readFileSync(scanner))]} });
+    await run({module:"dast",tool:"playwright",binary_path:scanner,proxy_url:proxy.url,...inputs});
+    expect(existsSync(marker)).toBe(true);
+  });
+
   it.each(["nuclei", "schemathesis", "playwright"])("starts %s only from level L2", async (tool) => {
     const marker = join(directory, "started");
     const scanner = writeFakeScanner(directory, marker);
@@ -417,4 +429,73 @@ describe("modules", () => {
     expect(findings).toEqual([]);
     expect(gaps.map((entry) => entry.coverage_ref)).toContainEqual(ref(expected));
   });
+});
+
+it("keeps both files unchanged on an invalid binaries argument", async () => {
+  await register();
+  const files = () =>
+    ["launcher", "plugin.toml"].map((name) => readFileSync(join(installation.providersDirectory, ID, name), "utf8"));
+  const before = files();
+  await expect(register({ binariesDirectory: "relative", pins: { httpx: ["1".repeat(64)] } })).rejects.toThrow(
+    /absolute/,
+  );
+  expect(files().every((value, i) => before[i] === value)).toBe(true);
+});
+
+it.each(["conf.d/site.conf", "sites-enabled/site"])("detects %s like a directory scan", async (name) => {
+  await register();
+  const root = join(directory, "tree");
+  mkdirSync(join(root, name.split("/")[0]!), { recursive: true });
+  const path = join(root, name);
+  writeFileSync(path, "server { listen 80; autoindex on; }");
+  const tree = await run({ module: "config_audit", target_dir: root });
+  const file = await run({ module: "config_audit", config_path: path });
+  expect(file.coverage.map((c) => c.status)).toEqual(tree.coverage.map((c) => c.status));
+  expect(file.coverage.map((c) => c.status)).not.toContain("not_supported");
+});
+
+it("resumes after the first immutable slice and audits the same file twice", async () => {
+  await register();
+  const parameters = { module: "config_audit", target_dir: writeConfigDirectory(directory) };
+  const apply = store.applyProviderRecord.bind(store);
+  let first = "";
+  vi.spyOn(store, "applyProviderRecord").mockImplementation((...args) => {
+    const result = apply(...args);
+    if (!first && args[3].kind === "evidence") {
+      first = args[3].evidence.evidence_id;
+      throw new Error("interrupted after storage");
+    }
+    return result;
+  });
+  const { runId, plan, receipt } = await run([parameters, parameters]);
+  expect(receipt.state).toBe("crashed");
+  const saved = store.getEvidence(runId, first);
+  expect(saved).toBeTruthy();
+  const resumed = await orchestrator.resume(runId, store.getRun(runId)!.resume_token!, plan);
+  expect((await resumed.done).state).toBe("completed");
+  expect(store.getEvidence(runId, first)).toEqual(saved);
+}, 60000);
+
+it("keeps the first gap when identical parameters pass on a different step", async () => {
+  const marker = join(directory, "started");
+  const scanner = writeFakeScanner(directory, marker);
+  writeFileSync(
+    scanner,
+    readFileSync(scanner, "utf8")
+      .replace("status_code: 200", `status_code: first ? 502 : 200`)
+      .replace(
+        "writeFileSync(",
+        `const first = !require("node:fs").existsSync(${JSON.stringify(marker)}); writeFileSync(`,
+      ),
+  );
+  await register({ pins: { httpx: [sha256Hex(readFileSync(scanner))] } });
+  const parameters = { module: "dast", tool: "httpx", binary_path: scanner, target_url: lab.url, proxy_url: proxy.url };
+  const { coverage, receipt } = await run([parameters, parameters]);
+  expect(
+    coverage
+      .filter((c) => c.coverage_ref.startsWith("module:httpx "))
+      .map((c) => c.status)
+      .sort(),
+  ).toEqual(["no_data", "pass"]);
+  expect(receipt.outcome).toBe("incomplete");
 });

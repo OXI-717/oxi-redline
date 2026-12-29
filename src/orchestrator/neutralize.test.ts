@@ -3,6 +3,7 @@ import { runCodeAudit } from "../audit/pipeline";
 import { neutralizeModelTokens } from "./neutralize";
 
 const TOKENS = [
+  "<｜User｜>", "<｜Assistant｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
   "<|im_start|>",
   "<|im_end|>",
   "<|eot_id|>",
@@ -58,4 +59,10 @@ describe("control tokens of models", () => {
     expect(framed).toContain("synthetic.rule");
     for (const token of TOKENS) expect(framed.toLowerCase()).not.toContain(token.toLowerCase());
   });
+});
+
+it("removes invisible separators before recognizing model delimiters", () => {
+  expect(neutralizeModelTokens("[IN\u200bST] <sys\ufefftem> <<SY\u00adS>> <\u200c｜Us\u200der｜\u2060>")).toBe(
+    "⟦INST⟧ ‹system› ‹‹SYS›› ‹｜User｜›",
+  );
 });

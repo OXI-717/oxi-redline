@@ -105,4 +105,28 @@ export const MIGRATIONS: string[] = [
   ) STRICT, WITHOUT ROWID`,
   // Grows whenever the executor of a run changes: an older one must not go on.
   `ALTER TABLE run_plans ADD COLUMN plan_revision INTEGER NOT NULL DEFAULT 1 CHECK (plan_revision >= 1)`,
+  // One evidence id can be cited by several steps of the same provider.
+  // Empty step ids preserve pre-migration references with unknown ownership.
+  `CREATE TABLE evidence_steps (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    evidence_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, evidence_id, source, kind, step_id)
+  ) STRICT, WITHOUT ROWID`,
+  `INSERT INTO evidence_steps SELECT run_id, evidence_id, source, 'finding', '' FROM finding_evidence_sources`,
+  `INSERT OR IGNORE INTO evidence_steps
+    SELECT run_id, json_extract(document, '$.evidence_id'), source, 'coverage', ''
+    FROM coverage_ledger WHERE json_extract(document, '$.evidence_id') IS NOT NULL`,
+  // The progress JSON only needs a sample. Persist the full set with the cursor.
+  `CREATE TABLE step_gaps (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    step_id TEXT NOT NULL,
+    ref_hash TEXT NOT NULL,
+    PRIMARY KEY (run_id, step_id, ref_hash)
+  ) STRICT, WITHOUT ROWID`,
+  `INSERT OR IGNORE INTO step_gaps
+    SELECT plans.run_id, COALESCE(step.value ->> 'id', step.value ->> 'provider'), gap.value
+    FROM run_plans AS plans, json_each(plans.progress, '$.steps') AS step, json_each(step.value, '$.gaps') AS gap`,
 ];

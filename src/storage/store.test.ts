@@ -11,6 +11,7 @@ import {
   type EvidenceRecord,
   type Finding,
 } from "../contracts/index";
+import { MIGRATIONS } from "./migrations";
 import { RedlineStore, StoreError } from "./store";
 import { migrateTestDatabase, openTestDatabase } from "./testing";
 
@@ -408,4 +409,22 @@ describe("migrations", () => {
     expect(upgraded.getPlan("run_00000000old0")!.frames).toBe(3);
     old.close();
   });
+});
+
+it("migrates recorded gaps and preserves legacy ownership uncertainty", () => {
+  const legacy = openTestDatabase(":memory:");
+  try {
+    migrateTestDatabase(legacy, MIGRATIONS.slice(0, 17));
+    legacy.prepare(`INSERT INTO runs (run_id,target_id,state,code_revision,token_budget_usd,created_at,updated_at)
+      VALUES (?, 'demo-shop', 'scheduled', '0123456', 1, ?, ?)`).run(RUN, clock(), clock());
+    const progress = { steps: [{ provider: "probe", id: "first", gaps: ["abc"] }] };
+    legacy.prepare("INSERT INTO run_plans (run_id, plan_sha256, progress) VALUES (?, ?, ?)")
+      .run(RUN, "0".repeat(64), JSON.stringify(progress));
+    legacy.prepare("INSERT INTO finding_evidence_sources VALUES (?, ?, ?)").run(RUN, evidence.evidence_id, "probe");
+    const migrated = RedlineStore.open(legacy, migrateTestDatabase, clock);
+    expect(migrated.stepGaps(RUN, "first")).toEqual(["abc"]);
+    expect(legacy.prepare("SELECT source, step_id FROM evidence_steps").get()).toEqual({source:"probe",step_id:""});
+  } finally {
+    legacy.close();
+  }
 });

@@ -89,6 +89,25 @@ describe("run list", () => {
     expect(answers).toHaveLength(4);
   });
 
+  it("distinguishes steps of the same provider with different states", async () => {
+    const run = runs[0]!;
+    const view = await open({
+      runs_list: () => ({ runs: [run] }),
+      run_get: () => ({
+        ...detailOf(run),
+        steps: [
+          { provider: "probe", id: "first", state: "finished", failures: 0 },
+          { provider: "probe", id: "second", state: "skipped", failures: 0 },
+        ],
+      }),
+    });
+    await view.findByText(run.target_id);
+    show(run);
+    const first = await view.findByText("probe (first)");
+    expect(first.closest("li")?.textContent).toContain("finished");
+    expect(view.getByText("probe (second)").closest("li")?.textContent).toContain("skipped");
+  });
+
   it("opens the details right under the selected row of a long list", async () => {
     const view = await open({
       runs_list: () => ({ runs }),

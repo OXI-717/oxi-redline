@@ -41,10 +41,13 @@ The two Rust binaries also work as standalone command-line programs.
 | `redline-engine` | `proxy`, `load`, `tls-probe`, `watchdog` |
 | `outpost-agent` | `check`, `self-test`, `heartbeat` |
 
-Both binaries support `hello --stdio`. The live test confirms the
-`hello` / `welcome` handshake. Both programs exit after the reply, so their
-capability lists do not establish that they can run a BB plan.
-Full `serve --stdio` sessions for these binaries are planned for Wave 2.
+Both binaries answer `hello --stdio` with a welcome message and exit.
+Use `serve --stdio` for a plan step from `run_start` through `commit`.
+`redline-engine` accepts the actions `tls_probe`, `ownership_verify` and `load`.
+`outpost-agent` runs `self-test` and local checks for `baseline`,
+`active-directory`, `docker-user`, `backups`, `vulnerabilities` and `osquery`.
+The engine rejects loopback targets. Only the test example built with
+`lab-loopback` allows the local test servers.
 
 ## How it fits together
 
@@ -134,7 +137,9 @@ you trust.
 ```bash
 npm run check:schemas && npm run typecheck && npm test
 cargo test --manifest-path rust/Cargo.toml --workspace
-cargo build --manifest-path rust/Cargo.toml --workspace && npm run test:live
+cargo build --manifest-path rust/Cargo.toml --workspace
+cargo build --manifest-path rust/Cargo.toml -p redline-engine --example lab-engine --features lab-loopback
+npm run test:live
 ```
 
 `npm run test:live` starts the real binaries from the plugin host. Read

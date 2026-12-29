@@ -62,6 +62,12 @@ function jobSuffix(parameters: RunStart["parameters"]): string {
   return ` [${kind} ${sha256Hex(JSON.stringify(Object.entries(parameters).sort())).slice(0, 8)}]`;
 }
 
+/** The host knows the plan step. Keep its full key outside the v1 parameter budget. */
+export function stepCoverageRef(ref: string, key: string): string {
+  const suffix = ` [step ${key}]`;
+  return Array.from(ref).slice(0, 2048 - suffix.length).join("") + suffix;
+}
+
 /** Process groups the job started: they must not outlive a stopped provider. */
 function trackChildren(): { kill(): void; dispose(): void } {
   const children = new Set<ChildProcess>();

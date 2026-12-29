@@ -82,6 +82,9 @@ export class ProviderTimeout extends Error {
   override readonly name = "ProviderTimeout";
 }
 
+/** The run budget, rather than a provider's own handshake limit, expired. */
+export class HandshakeDeadline extends ProviderTimeout {}
+
 /** One provider process from handshake to commit. Any violation kills it. */
 export class ProviderSession {
   private readonly decoder = new LineDecoder();
@@ -106,8 +109,10 @@ export class ProviderSession {
     descriptor: ProviderDescriptor,
     identity: SessionIdentity,
     signal?: AbortSignal,
+    deadline = Infinity,
   ): Promise<ProviderSession> {
     signal?.throwIfAborted();
+    if (Date.now() >= deadline) throw new ProviderTimeout("run deadline exceeded");
     parseContract("provider-descriptor", descriptor);
     const env: Record<string, string> = {};
     for (const name of descriptor.exec.env_allowlist) {
@@ -125,7 +130,7 @@ export class ProviderSession {
     signal?.addEventListener("abort", session.onAbort, { once: true });
     // The signal may have fired while the process was starting.
     if (signal?.aborted === true) session.onAbort();
-    await session.guard(() => session.handshake());
+    await session.guard(() => session.handshake(deadline));
     return session;
   }
 
@@ -253,7 +258,9 @@ export class ProviderSession {
     });
   }
 
-  private async handshake(): Promise<void> {
+  private async handshake(deadline: number): Promise<void> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new ProviderTimeout("run deadline exceeded");
     this.send({
       ...this.envelope("hello"),
       host: this.identity.host,
@@ -261,7 +268,9 @@ export class ProviderSession {
       required_capabilities: this.descriptor.required_capabilities,
       max_line_bytes: MAX_LINE_BYTES,
     });
-    const frame = await this.within(this.nextMessage(), this.descriptor.limits.handshake_timeout_ms, "handshake");
+    const timeout = this.descriptor.limits.handshake_timeout_ms;
+    const frame = await this.within(this.nextMessage(), Math.min(remaining, timeout),
+      remaining <= timeout ? "deadline" : "handshake");
     if (frame.type === "error") throw this.failure(frame);
     if (frame.type !== "welcome") throw new ProtocolViolation("the first message must be welcome");
     if (frame.provider.version !== this.descriptor.version) {
@@ -310,7 +319,9 @@ export class ProviderSession {
     work.catch(() => {});
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new ProviderTimeout(`${phase} timeout`)), timeoutMs);
+      timer = setTimeout(() => {
+        reject(phase === "deadline" ? new HandshakeDeadline("run deadline exceeded") : new ProviderTimeout(`${phase} timeout`));
+      }, timeoutMs);
     });
     try {
       return await Promise.race([work, timeout]);

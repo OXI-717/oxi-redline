@@ -2,7 +2,7 @@
 // binary means that nothing is started.
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { z } from "zod";
 import {
   DastAdapterError,
@@ -168,14 +168,15 @@ async function run(job: Job, options: BuiltinOptions, tool: DastTool, proxyUrl: 
   if (tool === "playwright") {
     const spec = await readSpec(job, playwrightSpec);
     for (const url of spec.targetUrls) requireInScope(manifest, url, methodsOf);
-    const script = await readInput(spec.captureScriptPath, "captureScriptPath");
-    if (sha256Hex(script) !== spec.captureScriptSha256) {
-      throw new Refusal("not_supported", "the capture script does not match its SHA-256");
-    }
+    const captureScriptPath = await stagedCopy(
+      spec.captureScriptPath, "captureScriptPath", spec.captureScriptSha256, staging,
+      "capture-script" + extname(spec.captureScriptPath),
+    );
     const scanner = await prepare(job, options, tool, proxyUrl, staging);
     const outputPath = join(staging, "capture.ndjson");
     const command = buildPlaywrightCaptureCommand({
       ...spec,
+      captureScriptPath,
       proxyUrl,
       allowedHosts,
       outputPath,

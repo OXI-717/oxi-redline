@@ -2,6 +2,8 @@
 // the orchestrator decides what runs, when it stops and what was not covered.
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
+import { BUILTIN_PROVIDER_ID } from "../builtin/options";
+import { stepCoverageRef } from "../builtin/runtime";
 import { z } from "zod";
 import {
   SCHEMA_VERSION,
@@ -12,6 +14,7 @@ import {
   type RunPhase,
 } from "../contracts/index";
 import {
+  HandshakeDeadline,
   ProviderNotApproved,
   ProviderNotInstalled,
   ProviderPlatformError,
@@ -21,7 +24,7 @@ import {
   type DiscoveredProvider,
   type ProviderHost,
 } from "../providers/index";
-import { StoreError, type RedlineStore } from "../storage/index";
+import { StoreError, type PlanClaim, type RedlineStore } from "../storage/index";
 import { LoopMonitor } from "./loop";
 import { runOutcome, type RunOutcome } from "./outcome";
 import {
@@ -93,7 +96,7 @@ const progressSchema = z.object({
       failures: z.number().int().nonnegative(),
       /** The step sent a coverage entry, in this or an earlier attempt. */
       reported: z.boolean().optional(),
-      /** Hashes of the references it left without data or support. */
+      /** A sample of unchecked references. SQLite holds the full set. */
       gaps: z.array(z.string()).optional(),
     }),
   ),
@@ -103,8 +106,14 @@ const progressSchema = z.object({
 export type Progress = z.infer<typeof progressSchema>;
 export type Step = Progress["steps"][number];
 
+function evidenceOwner(progress: Progress, ref: { source: string | null; step_id: string | null }): Step | undefined {
+  const candidates = progress.steps.filter(step =>
+    (ref.source === null || step.provider === ref.source) && (ref.step_id === null || stepKey(step) === ref.step_id),
+  );
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
 const FACT_REF = "module:fact:";
-const MAX_GAPS = 64;
 
 /** A withdrawn fact takes with it every fact that was derived from it. */
 function revoke(plan: RunPlan, progress: Progress, fact: string): void {
@@ -193,7 +202,7 @@ export interface LiveStep {
 interface Active {
   plan: RunPlan;
   /** The plan as this executor took it from the store. */
-  claim: { sha: string; revision: number };
+  claim: PlanClaim;
   controller: AbortController;
   reason: StopReason | undefined;
   live: LiveStep | null;
@@ -257,14 +266,15 @@ export class Orchestrator {
     await this.gate(plan);
     const { store } = this.options;
     const runId = `run_${randomBytes(12).toString("hex")}`;
-    store.startPlannedRun(
+    const sha = planDigest(plan);
+    const revision = store.startPlannedRun(
       {
         run_id: runId,
         target_id: plan.target_manifest.target_id,
         code_revision: plan.code_revision,
         token_budget_usd: plan.token_budget_usd,
       },
-      planDigest(plan),
+      sha,
       {
         steps: plan.steps.map(({ provider, id }) => ({
           provider,
@@ -281,7 +291,7 @@ export class Orchestrator {
         detail: `level ${plan.level}, ${plan.steps.length} steps`,
       },
     );
-    return this.launch(runId, plan, null);
+    return this.launch(runId, plan, null, { sha, revision });
   }
 
   /** Continues a suspended or crashed run. Every check of a start applies again. */
@@ -292,18 +302,17 @@ export class Orchestrator {
     this.requireResumable(runId, plan);
     const { store } = this.options;
     try {
-      store.resumeRun(runId, token);
+      const sha = planDigest(plan);
+      const revision = store.resumePlan(runId, token, sha, { ...readProgress(store, runId)!, stop_reason: null }, {
+        type: "run_resumed", source: ORCHESTRATOR_SOURCE, span_id: null, detail: null,
+      });
+      return this.launch(runId, plan, token, { sha, revision });
     } catch (error) {
       if (error instanceof StoreError && error.code === "invalid_token") {
         throw new OrchestratorError("invalid_token", "The resume token does not match. It works only once.");
       }
       throw error;
     }
-    // An executor that still holds the previous revision may not go on.
-    store.claimPlan(runId, planDigest(plan));
-    store.saveProgress(runId, { ...readProgress(store, runId)!, stop_reason: null });
-    this.event(runId, "run_resumed", null);
-    return this.launch(runId, plan, token);
   }
 
   /** The kill switch: ends the provider process group and suspends the run. */
@@ -361,13 +370,11 @@ export class Orchestrator {
     }
     if (progress.stop_reason === "missing_evidence") {
       const missing = store.missingEvidence(runId);
-      const canRetry = (source: string | null) => progress.steps.some(
-        (step) => step.provider === source && step.state === "pending" && step.failures < plan.limits.max_attempts,
-      );
-      // A run stored before the owners of references were recorded names none:
-      // any step with attempts left may still send the record.
-      const anyStepLeft = progress.steps.some((step) => canRetry(step.provider));
-      if (missing.length === 0 || missing.some(({ source }) => (source === null ? !anyStepLeft : !canRetry(source)))) {
+      const owners = missing.map(ref => evidenceOwner(progress, ref));
+      if (owners.includes(undefined)) {
+        throw new OrchestratorError("missing_evidence", "Missing evidence has no unambiguous step owner");
+      }
+      if (!owners.length || owners.some(step => step?.state !== "pending" || step.failures >= plan.limits.max_attempts)) {
         throw new OrchestratorError("missing_evidence", "Missing evidence has no responsible step with attempts left");
       }
     }
@@ -404,11 +411,10 @@ export class Orchestrator {
     }
   }
 
-  private launch(runId: string, plan: RunPlan, token: string | null): Started {
-    const record = this.options.store.getPlan(runId)!;
+  private launch(runId: string, plan: RunPlan, token: string | null, claim: PlanClaim): Started {
     const active: Active = {
       plan,
-      claim: { sha: record.plan_sha256, revision: record.plan_revision },
+      claim,
       controller: new AbortController(),
       reason: undefined,
       live: null,
@@ -418,13 +424,25 @@ export class Orchestrator {
     // The plugin may have started to unload while the run was being prepared.
     if (this.disposed) this.halt(active, "plugin_unloaded");
     active.done = this.drive(active, runId, plan, token)
-      .catch((error: unknown) => this.fail(runId, error))
+      .catch((error: unknown) => {
+        if (error instanceof StoreError && error.code === "lost_claim") this.halt(active, "plan_mismatch");
+        try {
+          return this.owned(runId, () => this.fail(runId, error));
+        } catch (failure) {
+          if (failure instanceof StoreError && failure.code === "lost_claim") return this.receipt(runId);
+          throw failure;
+        }
+      })
       .finally(() => {
         this.active.delete(runId);
         this.notify(true);
       });
     this.notify(true);
     return { run_id: runId, done: active.done };
+  }
+
+  private owned<T>(runId: string, write: () => T): T {
+    return this.options.store.withClaim(runId, this.active.get(runId)!.claim, write);
   }
 
   private halt(active: Active, reason: StopReason): void {
@@ -439,7 +457,7 @@ export class Orchestrator {
     const { store } = this.options;
     const state = store.getRun(runId)?.state;
     if (state === "running" || state === "draining") store.crashRun(runId);
-    this.event(runId, "run_crashed", message);
+    this.terminalEvent(runId, "run_crashed", message);
     return this.receipt(runId);
   }
 
@@ -457,7 +475,7 @@ export class Orchestrator {
     const monitor = new LoopMonitor(plan.limits.max_repeats);
     const windowEnd = requireAuthorizedNow(plan, this.now());
     const deadline = Math.min(this.now().getTime() + plan.limits.max_duration_s * 1000, windowEnd);
-    const save = () => store.saveProgress(runId, progress);
+    const save = () => this.owned(runId, () => store.saveProgress(runId, progress));
 
     let reason: StopReason | null = null;
     // Dependencies first. The gate has refused a graph with a cycle.
@@ -502,44 +520,47 @@ export class Orchestrator {
     // as crashed. This one then only ends its providers.
     if (store.getRun(runId)?.state !== "running") return this.receipt(runId);
 
-    const pending = () => progress.steps.filter((step) => step.state === "pending");
-    // A stop that arrives after the last step has nothing left to stop.
-    reason = pending().length === 0 ? null : (active.reason ?? reason);
-    if (reason === null) {
-      try {
-        store.completeRun(runId);
-        this.event(runId, "run_completed", null);
-      } catch (error) {
-        if (!(error instanceof StoreError) || error.code !== "missing_evidence") throw error;
-        reason = "missing_evidence";
-        for (const [index, step] of progress.steps.entries()) {
-          if (step.state !== "finished" || !error.sources.includes(step.provider)) continue;
-          step.failures += 1;
-          step.state = step.failures >= plan.limits.max_attempts ? "given_up" : "pending";
-          if (step.state === "given_up") {
-            this.cover(runId, stepRef(plan.steps[index]!), "no_data", WHY.missing_evidence);
+    return this.owned(runId, () => {
+      const pending = () => progress.steps.filter((step) => step.state === "pending");
+      // A stop that arrives after the last step has nothing left to stop.
+      reason = pending().length === 0 ? null : (active.reason ?? reason);
+      if (reason === null) {
+        try {
+          store.completeRun(runId);
+          this.terminalEvent(runId, "run_completed", null);
+        } catch (error) {
+          if (!(error instanceof StoreError) || error.code !== "missing_evidence") throw error;
+          reason = "missing_evidence";
+          const owners = new Set(store.missingEvidence(runId).map(ref => evidenceOwner(progress, ref)));
+          for (const [index, step] of progress.steps.entries()) {
+            if (step.state !== "finished" || !owners.has(step)) continue;
+            step.failures += 1;
+            step.state = step.failures >= plan.limits.max_attempts ? "given_up" : "pending";
+            if (step.state === "given_up") {
+              this.cover(runId, stepRef(plan.steps[index]!), "no_data", WHY.missing_evidence);
+            }
           }
+          this.event(runId, "step_failed", error.message);
         }
-        this.event(runId, "step_failed", error.message);
       }
-    }
-    if (reason !== null) {
-      for (const [index, step] of progress.steps.entries()) {
-        if (step.state !== "pending") continue;
-        this.cover(runId, stepRef(plan.steps[index]!), "no_data", `incomplete_coverage: ${WHY[reason]}`);
+      if (reason !== null) {
+        for (const [index, step] of progress.steps.entries()) {
+          if (step.state !== "pending") continue;
+          this.cover(runId, stepRef(plan.steps[index]!), "no_data", `incomplete_coverage: ${WHY[reason]}`);
+        }
+        progress.stop_reason = reason;
+        save();
+        if (reason === "provider_failed") {
+          store.crashRun(runId);
+          this.terminalEvent(runId, "run_crashed", WHY[reason]);
+        } else {
+          store.drainRun(runId);
+          store.suspendRun(runId);
+          this.terminalEvent(runId, "run_suspended", WHY[reason]);
+        }
       }
-      progress.stop_reason = reason;
-      save();
-      if (reason === "provider_failed") {
-        store.crashRun(runId);
-        this.event(runId, "run_crashed", WHY[reason]);
-      } else {
-        store.drainRun(runId);
-        store.suspendRun(runId);
-        this.event(runId, "run_suspended", WHY[reason]);
-      }
-    }
-    return this.receipt(runId);
+      return this.receipt(runId);
+    });
   }
 
   /**
@@ -601,16 +622,7 @@ export class Orchestrator {
     const findings = new Set<string>();
     /** Facts and gaps of the step, kept as they arrive: a crash must not lose them. */
     const note = (ref: string, status: CoverageStatus) => {
-      const open = status === "no_data" || status === "not_supported";
-      if (ref.startsWith(FACT_REF)) {
-        if (status !== "pass") revoke(plan, progress, ref.slice(FACT_REF.length));
-      } else {
-        const key = sha256Hex(ref).slice(0, 16);
-        const gaps = new Set(step.gaps);
-        if (open) gaps.add(key);
-        else gaps.delete(key);
-        step.gaps = [...gaps].slice(0, MAX_GAPS);
-      }
+      if (ref.startsWith(FACT_REF) && status !== "pass") revoke(plan, progress, ref.slice(FACT_REF.length));
       step.reported = true;
       save();
     };
@@ -633,6 +645,14 @@ export class Orchestrator {
       return "provider_failed" as const;
     };
 
+    // A silent provider might otherwise keep working until the idle timeout.
+    const watch = setInterval(() => {
+      try {
+        store.requireClaim(runId, active.claim);
+      } catch {
+        this.halt(active, "plan_mismatch");
+      }
+    }, NOTIFY_INTERVAL_MS);
     try {
       const result = await providers.execute(
         store,
@@ -646,6 +666,11 @@ export class Orchestrator {
           parameters,
         },
         {
+          claim: active.claim,
+          stepId: stepKey(spec),
+          ...(id === BUILTIN_PROVIDER_ID && spec.id !== undefined
+            ? { coverageRef: (ref: string) => stepCoverageRef(ref, stepKey(spec)) }
+            : {}),
           frameLimit: plan.limits.max_records,
           onOpen: (welcome) => {
             span = welcome.span_id;
@@ -659,7 +684,7 @@ export class Orchestrator {
             this.notify();
           },
           onProgress: (frame) => {
-            if (!store.countFrame(runId, plan.limits.max_records)) stop("record_limit");
+            if (!this.owned(runId, () => store.countFrame(runId, plan.limits.max_records))) stop("record_limit");
             const message = frame.message ?? "";
             observe(`progress ${frame.phase} ${frame.completed} ${frame.total} ${message}`);
             active.live = { provider: id, phase: frame.phase, completed: frame.completed, total: frame.total };
@@ -688,6 +713,7 @@ export class Orchestrator {
         step.gaps = [sha256Hex(ref).slice(0, 16)];
         this.cover(runId, ref, "no_data", "the provider reported no coverage");
       } else {
+        step.gaps = store.stepGaps(runId, stepKey(spec));
         // Supersedes the gap that an earlier attempt recorded.
         const earlier = store.coverageStatus(runId, ORCHESTRATOR_SOURCE, ref);
         if (earlier !== null && earlier !== "pass") this.cover(runId, ref, "pass", "the step finished later");
@@ -723,38 +749,50 @@ export class Orchestrator {
         this.event(runId, "step_failed", error.message, id, span);
         return "provider_unavailable";
       }
-      if (error instanceof ProviderTimeout && Date.now() >= deadline) {
+      if (error instanceof ProviderTimeout && (Date.now() >= deadline || error instanceof HandshakeDeadline)) {
         step.failures -= 1;
         this.event(runId, "step_stopped", WHY.deadline, id, span);
         return "deadline";
       }
       return failed(sanitizeField(error instanceof Error ? error.message : "unknown error", 512));
     } finally {
+      clearInterval(watch);
       // Only records that are already stored; a reloaded plugin leaves them alone.
-      if (trusted && store.getRun(runId)?.state === "running") recordCompletions(store, runId, findings);
+      if (trusted && store.getRun(runId)?.state === "running") this.owned(runId, () => recordCompletions(store, runId, findings));
     }
   }
 
   /** Writes what the host knows about a step into the coverage ledger. */
   private cover(runId: string, ref: string, status: CoverageStatus, reason: string): void {
     const { store } = this.options;
-    const seq = store.cursor(runId, ORCHESTRATOR_SOURCE) + 1;
-    store.applyProviderRecord(runId, ORCHESTRATOR_SOURCE, seq, {
-      kind: "coverage",
-      coverage: {
-        schema_version: SCHEMA_VERSION,
-        run_id: runId,
-        source: ORCHESTRATOR_SOURCE,
-        coverage_ref: ref,
-        status,
-        llm_status: null,
-        guarantee_level: "none",
-        // The number keeps two equal entries apart: the newest one must count.
-        reason: `${sanitizeField(reason, 1900)} (entry ${seq})`,
-        ts: this.now().toISOString(),
-        evidence_id: null,
-      },
+    this.owned(runId, () => {
+      const seq = store.cursor(runId, ORCHESTRATOR_SOURCE) + 1;
+      store.applyProviderRecord(runId, ORCHESTRATOR_SOURCE, seq, {
+        kind: "coverage",
+        coverage: {
+          schema_version: SCHEMA_VERSION,
+          run_id: runId,
+          source: ORCHESTRATOR_SOURCE,
+          coverage_ref: ref,
+          status,
+          llm_status: null,
+          guarantee_level: "none",
+          // The number keeps two equal entries apart: the newest one must count.
+          reason: `${sanitizeField(reason, 1900)} (entry ${seq})`,
+          ts: this.now().toISOString(),
+          evidence_id: null,
+        },
+      });
     });
+  }
+
+  /** Only called inside the owning transaction, after leaving the running state. */
+  private terminalEvent(runId: string, type: string, detail: string | null): void {
+    try {
+      this.options.store.appendEvent(runId, { type, source: ORCHESTRATOR_SOURCE, span_id: null, detail });
+    } catch {
+      this.options.onError?.(`run ${runId}: could not save ${type} to the journal`);
+    }
   }
 
   private event(
@@ -766,11 +804,11 @@ export class Orchestrator {
     key?: string,
   ): void {
     try {
-      this.options.store.appendEvent(
+      this.owned(runId, () => this.options.store.appendEvent(
         runId,
         { type, source, span_id: span, detail },
         key === undefined ? undefined : sha256Hex(`${type} ${key}`),
-      );
+      ));
     } catch (error) {
       // A broken journal must never block cancellation or its final transition.
       if (!this.active.get(runId)?.controller.signal.aborted && type !== "run_crashed") throw error;
