@@ -182,7 +182,7 @@ export async function registerBuiltinProviders(
       missing.push(id);
       continue;
     }
-    const descriptor = descriptorFor(id, id, version, path, ["hello", "--stdio"], await fileSha256(path));
+    const descriptor = descriptorFor(id, id, version, path, ["serve", "--stdio"], await fileSha256(path));
     registered.push(await install(providersDirectory, descriptor));
   }
   return { registered, missing };

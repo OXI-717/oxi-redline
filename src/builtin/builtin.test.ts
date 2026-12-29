@@ -24,6 +24,8 @@ import {
 } from "./testing";
 
 const ID = "redline-ts-security";
+/** A coverage reference of the provider carries the job it came from. */
+const ref = (base: string) => expect.stringMatching(new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\[[a-z_/]+ [0-9a-f]{8}\\]$`));
 const OUTSIDE = "198.51.100.7";
 const LOOPBACK = "127.0.0.1";
 
@@ -87,7 +89,7 @@ async function register(options: RegisterOptions = {}): Promise<void> {
   providerKeys.add(registered[0]!.approval);
 }
 
-async function run(parameters: Record<string, string>, level = "L2") {
+async function run(parameters: Record<string, string> | Record<string, string>[], level = "L2") {
   const manifest = labManifest(lab.port);
   const plan = parsePlan(
     JSON.stringify({
@@ -96,14 +98,17 @@ async function run(parameters: Record<string, string>, level = "L2") {
       level,
       code_revision: "0123456",
       token_budget_usd: 0,
-      steps: [{ provider: ID, parameters }],
+      steps: Array.isArray(parameters)
+        ? parameters.map((entry, index) => ({ provider: ID, id: `step-${index}`, parameters: entry }))
+        : [{ provider: ID, parameters }],
     }),
   );
   targets.add(targetApprovalKey(manifest));
   const started = await orchestrator.start(plan);
   const receipt = await started.done;
   const runId = started.run_id;
-  const coverage = store.listCoverage(runId, { limit: 200 }) as CoverageEntry[];
+  // The latest entry of each source and reference: what the verdict is computed from.
+  const coverage = store.listCoverage(runId, { limit: 200, latest: true }) as CoverageEntry[];
   return {
     receipt,
     runId,
@@ -135,7 +140,7 @@ describe("registration", () => {
     expect(registered.map((provider) => provider.id)).toEqual([ID, "outpost-agent"]);
     expect(missing).toEqual(["redline-engine"]);
     const rust = (await host.discover()).providers.find((entry) => entry.descriptor.id === "outpost-agent")!;
-    expect(rust.descriptor.exec).toMatchObject({ args: ["hello", "--stdio"], env_allowlist: [] });
+    expect(rust.descriptor.exec).toMatchObject({ args: ["serve", "--stdio"], env_allowlist: [] });
     expect(await isBuiltinProvider(installation, rust.descriptor)).toBe(false);
   });
 
@@ -177,7 +182,7 @@ describe("modules", () => {
     expect(receipt).toMatchObject({ state: "completed", outcome: "findings" });
     expect(findings).toMatchObject([{ attack_class: "mass-assignment", status: "reproduced" }]);
     expect(coverage).toContainEqual(
-      expect.objectContaining({ source: ID, coverage_ref: "route:PATCH /api/profile#cleanup", status: "fail" }),
+      expect.objectContaining({ source: ID, coverage_ref: ref("route:PATCH /api/profile#cleanup"), status: "fail" }),
     );
     expect(proxy.seen.length).toBe(lab.seen.length);
     const record = store.getEvidence(runId, findings[0]!.evidence_ids[0]!)!;
@@ -203,6 +208,7 @@ describe("modules", () => {
     ["port", { baseUrl: `http://${LOOPBACK}:9` }],
     ["excluded path", { path: "/admin/profile" }],
     ["encoded excluded path", { path: "/%61dmin/profile" }],
+    ["doubly encoded excluded path", { path: "/%2561dmin/profile" }],
   ])("sends nothing to a %s outside the manifest", async (_name, override) => {
     await register();
     const check = writeCheckFile(directory, lab.url, override);
@@ -213,6 +219,59 @@ describe("modules", () => {
     expect(gaps).toContainEqual(
       expect.objectContaining({ status: "not_supported", reason: expect.stringContaining("outside the manifest scope") }),
     );
+  });
+
+  it.each(["L0", "L1"])("sends no active check at level %s", async (level) => {
+    await register();
+    const check = writeCheckFile(directory, lab.url);
+    const { receipt, gaps, findings } = await run({ module: "http_verify", check_path: check, proxy_url: proxy.url }, level);
+    expect(lab.seen).toEqual([]);
+    expect(proxy.seen).toEqual([]);
+    expect(findings).toEqual([]);
+    expect(receipt.outcome).not.toBe("clean");
+    expect(gaps).toContainEqual(expect.objectContaining({ status: "not_supported", reason: expect.stringContaining("L2") }));
+  });
+
+  /** A check of `GET /api/profile` that is refused before a request: a gap on that route. */
+  const unrunnableCheck = () => {
+    const path = join(directory, "unrunnable.json");
+    const block = { method: "GET", path: "/api/profile" };
+    const check = { kind: "session-revocation", baseUrl: lab.url, checkPath: "/api/profile", session: { headers: {} }, block };
+    writeFileSync(path, JSON.stringify({ checks: [check] }));
+    return { module: "http_verify", check_path: path, proxy_url: proxy.url };
+  };
+
+  it("keeps the gap of one module when a later one passes the same route", async () => {
+    const marker = join(directory, "started");
+    const scanner = writeFakeScanner(directory, marker);
+    await register({ pins: { katana: [sha256Hex(readFileSync(scanner))] } });
+    const crawl = {
+      module: "dast",
+      tool: "katana",
+      binary_path: scanner,
+      target_url: `${lab.url}/api/profile`,
+      proxy_url: proxy.url,
+    };
+    const { receipt, coverage } = await run([unrunnableCheck(), crawl]);
+    const route = coverage.filter((entry) => entry.coverage_ref.startsWith("route:GET /api/profile"));
+    expect(route.map((entry) => entry.status).sort()).toEqual(["no_data", "pass"]);
+    expect(receipt).toMatchObject({ state: "completed", outcome: "incomplete" });
+  }, 60_000);
+
+  it("keeps the gap of one step when another step of the same module passes the route", async () => {
+    await register();
+    const passing = join(directory, "passing.json");
+    const webhookless = {
+      kind: "session-revocation",
+      baseUrl: lab.url,
+      checkPath: "/api/profile",
+      session: { headers: { "x-test-session": "synthetic" } },
+      block: { method: "GET", path: "/api/missing" },
+    };
+    writeFileSync(passing, JSON.stringify({ checks: [webhookless] }));
+    const { coverage } = await run([unrunnableCheck(), { module: "http_verify", check_path: passing, proxy_url: proxy.url }]);
+    const route = coverage.filter((entry) => entry.coverage_ref.startsWith("route:GET /api/profile"));
+    expect(route).toHaveLength(2);
   });
 
   it("starts a scanner only when its bytes are pinned", async () => {
@@ -289,7 +348,7 @@ describe("modules", () => {
     expect(coverage.some((entry) => entry.coverage_ref.startsWith("route:"))).toBe(true);
     // No scanner is pinned: each is a gap, never a pass.
     for (const tool of ["gitleaks", "opengrep"]) {
-      expect(gaps).toContainEqual(expect.objectContaining({ coverage_ref: `module:${tool}`, status: "not_supported" }));
+      expect(gaps).toContainEqual(expect.objectContaining({ coverage_ref: ref(`module:${tool}`), status: "not_supported" }));
     }
   });
 
@@ -298,12 +357,12 @@ describe("modules", () => {
     [{ module: "config_audit" }, "module:config_audit"],
     [{ module: "config_audit", target_dir: "relative/dir" }, "module:config_audit"],
     [{ module: "sast", target_dir: "/" }, "module:sast"],
-  ])("records a refused job as a gap (%o)", async (parameters, ref) => {
+  ])("records a refused job as a gap (%o)", async (parameters, expected) => {
     await register();
     const { receipt, gaps, findings } = await run(parameters as Record<string, string>, "L0");
     expect(receipt.state).toBe("completed");
     expect(receipt.outcome).not.toBe("clean");
     expect(findings).toEqual([]);
-    expect(gaps.map((entry) => entry.coverage_ref)).toContain(ref);
+    expect(gaps.map((entry) => entry.coverage_ref)).toContainEqual(ref(expected));
   });
 });

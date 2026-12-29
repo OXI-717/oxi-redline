@@ -9,6 +9,7 @@ import {
   parseContract,
   parseJson,
   sanitizeField,
+  sha256Hex,
   type CoverageEntry,
   type CoverageStatus,
   type EvidenceRecord,
@@ -48,6 +49,18 @@ export interface Job {
 }
 
 const WORST: Record<CoverageStatus, number> = { pass: 0, not_supported: 1, no_data: 2, fail: 3 };
+
+/**
+ * The ledger keeps the latest entry per source and reference, and every job of
+ * this provider has the same source. This suffix keeps a later module or step
+ * from replacing a gap of another one. The same job, retried, gets the same
+ * suffix and so replaces its own entries.
+ */
+function jobSuffix(parameters: RunStart["parameters"]): string {
+  const word = (value: unknown) => (typeof value === "string" && /^[a-z][a-z0-9_]{0,31}$/.test(value) ? value : null);
+  const kind = [word(parameters.module) ?? "unknown", word(parameters.tool)].filter((part) => part !== null).join("/");
+  return ` [${kind} ${sha256Hex(JSON.stringify(Object.entries(parameters).sort())).slice(0, 8)}]`;
+}
 
 /** Process groups the job started: they must not outlive a stopped provider. */
 function trackChildren(): { kill(): void; dispose(): void } {
@@ -139,8 +152,13 @@ export async function serveJob(
 
     const counts = { evidence: 0, findings: 0, coverage: 0 };
     const ledger = new Map<string, CoverageEntry>();
+    const suffix = jobSuffix(start.parameters);
     const coverage = (entry: CoverageEntry) => {
-      const own = { ...entry, source: identity.id };
+      const own = {
+        ...entry,
+        source: identity.id,
+        coverage_ref: `${entry.coverage_ref.slice(0, 2048 - suffix.length)}${suffix}`,
+      };
       const known = ledger.get(own.coverage_ref);
       if (known === undefined || WORST[own.status] > WORST[known.status]) ledger.set(own.coverage_ref, own);
     };

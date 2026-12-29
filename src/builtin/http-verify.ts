@@ -8,7 +8,7 @@ import { VerificationRunner } from "../probes/http/verification-runner";
 import type { ProbeCheck } from "../probes/http/types";
 import { readInput, requiredString } from "./input";
 import { Refusal, type Job } from "./runtime";
-import { requireInScope, requireProxy, requireTraffic } from "./scope";
+import { requireActiveLevel, requireInScope, requireProxy } from "./scope";
 
 const MAX_CHECKS = 32;
 
@@ -167,7 +167,7 @@ async function readChecks(job: Job): Promise<SpecCheck[]> {
 }
 
 export async function httpVerifyModule(job: Job): Promise<void> {
-  requireTraffic(job);
+  requireActiveLevel(job);
   const proxyUrl = requireProxy(job.start.parameters);
   const checks = await readChecks(job);
   const { run_id: runId, target_manifest: manifest } = job.start;

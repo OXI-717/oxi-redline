@@ -62,8 +62,8 @@ describe("provider runtime", () => {
     });
     const coverage = frames.filter((frame) => frame.type === "on_coverage").map((frame) => frame.coverage);
     expect(coverage).toMatchObject([
-      { source: "demo-provider", coverage_ref: "module:a", status: "fail" },
-      { source: "demo-provider", coverage_ref: "module:b", status: "no_data" },
+      { source: "demo-provider", coverage_ref: expect.stringMatching(/^module:a \[unknown [0-9a-f]{8}\]$/), status: "fail" },
+      { source: "demo-provider", coverage_ref: expect.stringMatching(/^module:b \[unknown [0-9a-f]{8}\]$/), status: "no_data" },
     ]);
     expect(frames.at(-1)).toMatchObject({ type: "commit", counts: { evidence: 0, findings: 0, coverage: 2 } });
   });

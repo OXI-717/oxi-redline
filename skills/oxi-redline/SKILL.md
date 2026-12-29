@@ -34,7 +34,7 @@ through `commit`. A background start receipt alone cannot confirm completion.
 | `bb redline stop <run_id>` | Kill the providers of an active run and suspend it. |
 | `bb redline report <run_id> [--format sarif\|jsonl\|markdown] [--output <absolute-path>]` | Export SARIF 2.1.0, JSONL or Markdown. `--output` never overwrites a file. |
 | `bb redline providers` | List providers, approval keys, required capabilities and ignored entries. |
-| `bb redline providers register-builtin [--pins <absolute-path>] [--binaries <dir>]` | Write the descriptors of the built-in providers. Approves nothing. |
+| `bb redline providers register-builtin [--pins <absolute-path>] [--binaries <dir>]` | Write the descriptors of the built-in providers. Approves nothing. The Rust binaries are started with `serve --stdio` and must have that command. |
 | `bb redline scan --manifest <absolute-path> --module <name> [--param k=v]... [--level L] [--revision <hex>] [--wait]` | Run one module of the built-in provider, with the same checks as `run`. |
 | `bb redline verify-release --file <absolute-path> [--minimum X.Y.Z]` | Verify one official file on the plugin host without executing it. |
 | `bb redline verify-contracts` | Check this build against the golden vectors of the contracts. |
@@ -172,12 +172,16 @@ It never holds the proxy or the allowed hosts.
 ```
 
 Kinds are `bola`, `mass-assignment`, `session-revocation`, `webhook-signature`
-and `rate-limit-xff`. A check that changes state restores it. A change that could
-not be undone is recorded as `route:...#cleanup`: tell the user at once.
+and `rate-limit-xff`. They are active checks and need level `L2` or higher. A
+check that changes state restores it. A change that could not be undone is
+recorded as `route:...#cleanup`: tell the user at once.
 
-`scan` uses level `L0` for `config_audit` and `sast` and `L1` otherwise, or the
-`max_level` of a manifest whose network profile needs more. A scan is not
-resumed: start it again.
+Every coverage reference of this provider ends with the job it came from, such as
+`[dast/katana 1a2b3c4d]`, so no step replaces a gap of another one.
+
+`scan` uses level `L0` for `config_audit` and `sast`, `L1` for `dast` and `L2`
+for `http_verify`, or the `max_level` of a manifest whose network profile needs
+more. A scan is not resumed: start it again.
 
 ## Reading a result
 

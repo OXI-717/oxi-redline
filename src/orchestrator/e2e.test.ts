@@ -20,6 +20,7 @@ import {
 import { startForwardProxy, type ForwardProxy } from "../probes/http/testing-proxy";
 import plugin from "../server";
 import { RedlineStore } from "../storage/index";
+import { scanPlan } from "./cli";
 import { parsePlan, targetApprovalKey } from "./plan";
 import { validateSarif210 } from "./sarif-core";
 
@@ -140,7 +141,11 @@ describe("full cycle with the built-in provider", () => {
     expect(findings.length).toBeGreaterThan(1);
     const coverage = data.listCoverage(runId, { limit: 200 });
     expect(coverage).toContainEqual(
-      expect.objectContaining({ source: ID, coverage_ref: "route:PATCH /api/profile#cleanup", status: "fail" }),
+      expect.objectContaining({
+        source: ID,
+        coverage_ref: expect.stringMatching(/^route:PATCH \/api\/profile#cleanup \[http_verify [0-9a-f]{8}\]$/),
+        status: "fail",
+      }),
     );
     const record = data.getEvidence(runId, verified.reproduced_by!.evidence_id)!;
     // Stored as received, so the hash of the record still holds.
@@ -211,6 +216,17 @@ describe("full cycle with the built-in provider", () => {
     const finished = await cli(...argv);
     expect(finished.data(), finished.stderr).toMatchObject({ state: "completed", outcome: "findings" });
   }, 60_000);
+
+  it.each([
+    ["config_audit", "L0"],
+    ["sast", "L0"],
+    ["dast", "L1"],
+    ["http_verify", "L2"],
+  ])("plans a scan of %s at level %s", async (module, level) => {
+    const manifest = join(directory, "manifest.json");
+    writeFileSync(manifest, JSON.stringify(labManifest(lab.port)));
+    expect((await scanPlan({ manifestPath: manifest, module, params: [] })).level).toBe(level);
+  });
 
   it.each([
     [["--param", "novalue"], "invalid_plan"],

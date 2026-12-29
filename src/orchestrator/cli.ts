@@ -78,7 +78,7 @@ export async function scanPlan(request: ScanRequest): Promise<RunPlan> {
     parameters.set(name, pair.slice(at + 1));
   }
   // The lowest level that lets the module work, unless the profile needs more.
-  const lowest: Level = request.module === "config_audit" || request.module === "sast" ? "L0" : "L1";
+  const lowest: Level = request.module === "http_verify" ? "L2" : request.module === "dast" ? "L1" : "L0";
   const level = request.level ?? (manifest?.network_profile === "dast-passthrough" ? lowest : manifest?.max_level);
   return parsePlan(
     JSON.stringify({

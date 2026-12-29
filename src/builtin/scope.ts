@@ -1,12 +1,19 @@
 // What a module may send traffic to. The core authorized the manifest; the
 // module holds every address, method and path of its own requests against it.
 import { hostMatchesAllowed, parseHttpUrl, requireProxyUrl } from "../adapters/dast/index";
-import type { TargetManifest } from "../contracts/index";
+import { LEVELS, type TargetManifest } from "../contracts/index";
 import { optionalString, type Parameters } from "./input";
 import { Refusal, type Job } from "./runtime";
 
 export function requireTraffic(job: Job): void {
   if (job.start.level === "L0") throw new Refusal("not_supported", "level L0 sends no traffic");
+}
+
+/** `AUTHORIZATION.md` permits active checks with test accounts from level L2 on. */
+export function requireActiveLevel(job: Job): void {
+  if (LEVELS.indexOf(job.start.level) < LEVELS.indexOf("L2")) {
+    throw new Refusal("not_supported", `level ${job.start.level} permits no active check: level L2 or higher is needed`);
+  }
 }
 
 /** Without a proxy there is no route to the target, so nothing starts. */
@@ -24,6 +31,8 @@ function comparable(path: string): string | null {
   if (/%2f|%5c|\\/i.test(path)) return null;
   try {
     const decoded = decodeURIComponent(path);
+    // What still holds `%` after one decoding may be decoded again by a server: not canonical.
+    if (decoded.includes("%")) return null;
     const cleaned = decoded.replace(/;[^/]*/g, "").replace(/\/{2,}/g, "/").toLowerCase();
     return cleaned.length > 1 ? cleaned.replace(/\/$/, "") : cleaned;
   } catch {
