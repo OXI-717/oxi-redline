@@ -84,25 +84,36 @@ pub(crate) struct Input {
     tls: Tls,
 }
 
+/// Resolves on the first SIGINT or SIGTERM. Both handlers are installed by this
+/// call, not by the first poll, so a signal that arrives in between is kept.
+#[cfg(unix)]
+fn termination_signals() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn termination_signals() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
 async fn drive(
     input: Input,
     output: &Output,
     failed: CancellationToken,
     fuse: Option<&Fuse>,
 ) -> bool {
-    #[cfg(unix)]
-    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    else {
+    let Ok(interrupt) = termination_signals() else {
         return false;
-    };
-    let interrupt = async {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = term.recv() => {},
-            _ = tokio::signal::ctrl_c() => {},
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
     };
     tokio::pin!(interrupt);
     let stop = CancellationToken::new();
