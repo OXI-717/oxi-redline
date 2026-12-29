@@ -138,15 +138,6 @@ async function replace(path: string, content: string, mode: number): Promise<voi
   }
 }
 
-async function install(directory: string, descriptor: ProviderDescriptor): Promise<Registration> {
-  // Read back what discovery will read: an invalid descriptor is refused here.
-  const text = stringify(descriptor);
-  const checked = parseDescriptor(text);
-  await mkdir(join(directory, descriptor.id), { recursive: true, mode: 0o700 });
-  await replace(join(directory, descriptor.id, "plugin.toml"), text, 0o600);
-  return { id: checked.id, approval: approvalKey(checked) };
-}
-
 /** The launcher starts with this Node, so it must be able to stand in for the plugin SDK. */
 async function requireUsableNode(node: string): Promise<void> {
   if (/\s/.test(node)) throw new RegisterError("The path of Node on the plugin host must not contain spaces");
@@ -164,12 +155,10 @@ export async function registerBuiltinProviders(
   const node = process.execPath;
   await requireUsableNode(node);
   const { providersDirectory, version } = installation;
-  const source = launcherSource(node, await currentConfig(installation, options.pins ?? {}));
+  const pins = parseScannerPins(JSON.stringify(options.pins ?? {}), PINNABLE_TOOLS) as ToolPins;
+  const source = launcherSource(node, await currentConfig(installation, pins));
   const launcher = join(providersDirectory, BUILTIN_PROVIDER_ID, "launcher");
-  await mkdir(join(providersDirectory, BUILTIN_PROVIDER_ID), { recursive: true, mode: 0o700 });
-  await replace(launcher, source, 0o700);
-  const registered = [await install(providersDirectory, securityDescriptor(version, launcher, source))];
-
+  const descriptors = [securityDescriptor(version, launcher, source)];
   const missing: string[] = [];
   const binaries = options.binariesDirectory ?? join(installation.pluginRoot, "rust", "target", "release");
   if (!isAbsolute(binaries)) throw new RegisterError("The binaries directory must be absolute");
@@ -183,7 +172,21 @@ export async function registerBuiltinProviders(
       continue;
     }
     const descriptor = descriptorFor(id, id, version, path, ["serve", "--stdio"], await fileSha256(path));
-    registered.push(await install(providersDirectory, descriptor));
+    descriptors.push(descriptor);
+  }
+  // Verify all inputs and compute approvals before replacing any installed file.
+  const prepared = descriptors.map(descriptor => {
+    const text = stringify(descriptor);
+    const checked = parseDescriptor(text);
+    return { text, id: checked.id, approval: approvalKey(checked) };
+  });
+  await mkdir(join(providersDirectory, BUILTIN_PROVIDER_ID), { recursive: true, mode: 0o700 });
+  await replace(launcher, source, 0o700);
+  const registered: Registration[] = [];
+  for (const { text, id, approval } of prepared) {
+    await mkdir(join(providersDirectory, id), { recursive: true, mode: 0o700 });
+    await replace(join(providersDirectory, id, "plugin.toml"), text, 0o600);
+    registered.push({ id, approval });
   }
   return { registered, missing };
 }

@@ -143,7 +143,7 @@ describe("full cycle with the built-in provider", () => {
     expect(coverage).toContainEqual(
       expect.objectContaining({
         source: ID,
-        coverage_ref: expect.stringMatching(/^route:PATCH \/api\/profile#cleanup \[http_verify [0-9a-f]{8}\]$/),
+        coverage_ref: expect.stringMatching(/^route:PATCH \/api\/profile#cleanup \[http_verify [0-9a-f]{8}\] \[step verify\]$/),
         status: "fail",
       }),
     );
@@ -182,6 +182,8 @@ describe("full cycle with the built-in provider", () => {
     within(row).getByText("Findings");
     fireEvent.click(slot.getByRole("button", { name: `Show run ${runId}` }));
     await within(row).findByText("Outcome");
+    within(row).getByText(ID + " (config)");
+    within(row).getByText(ID + " (verify)");
     fireEvent.mouseDown(slot.getByRole("tab", { name: "Coverage" }), { button: 0 });
     await slot.findAllByText(/#cleanup/);
   }, 120_000);
@@ -243,4 +245,20 @@ describe("full cycle with the built-in provider", () => {
     const result = await cli("scan", "--manifest", manifest, "--module", "config_audit", ...extra, "--json");
     expect(result.data()).toMatchObject({ ok: false, error: { code } });
   });
+});
+
+it("refreshes an already open empty Providers tab after registration", async () => {
+  const app = await loadPluginApp(() => import("../app"));
+  slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
+    rpc: Object.fromEntries(
+      ["status", "runs_list", "providers_list"].map((method) => [method, (input: unknown) => rpc(method, input)]),
+    ),
+  } as never);
+  vi.spyOn(host.bb.realtime, "publish").mockImplementation((topic, value) => {
+    void slot!.behavior.emitRealtime(topic, value);
+  });
+  fireEvent.mouseDown(slot.getByRole("tab", { name: "Providers" }), { button: 0 });
+  await slot.findByText("No providers are installed.");
+  await register();
+  await slot.findByText("waiting for approval");
 });

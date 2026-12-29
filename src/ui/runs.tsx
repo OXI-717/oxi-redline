@@ -66,8 +66,8 @@ function Detail({ detail, onOpen }: { detail: RunDetailView; onOpen: (tab: "find
       {detail.steps.length === 0 ? null : (
         <ul>
           {detail.steps.map((step) => (
-            <li key={step.provider}>
-              <span className="font-mono text-xs">{step.provider}</span>: {step.state.replace("_", " ")}
+            <li key={step.id ?? step.provider}>
+              <span className="font-mono text-xs">{step.provider}{step.id ? ` (${step.id})` : ""}</span>: {step.state.replace("_", " ")}
               {step.failures === 0 ? "" : `, ${step.failures} failed attempts`}
             </li>
           ))}

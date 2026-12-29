@@ -17,7 +17,13 @@ A clean run must be completed with no open findings and at least one coverage en
 
 ## Current support
 
-The plugin stores results in SQLite and runs external providers after approval of the target and the exact provider descriptor and binary. The standalone Rust commands handle proxy, load, TLS and watchdog work in `redline-engine` and host checks in `outpost-agent`. Both binaries support the `hello` / `welcome` handshake and then exit. A full provider session through `serve --stdio` is planned for Wave 2. A BB plan needs the built-in provider or a separate one that completes that session.
+The plugin stores results in SQLite and runs external providers after approval of the target and the exact provider descriptor and binary. The standalone Rust commands handle proxy, load, TLS and watchdog work in `redline-engine` and host checks in `outpost-agent`. Both binaries answer `hello --stdio` with a welcome message and exit.
+Use `serve --stdio` for a plan step from `run_start` through `commit`.
+`redline-engine` accepts the actions `tls_probe`, `ownership_verify` and `load`.
+`outpost-agent` runs `self-test` and local checks for `baseline`,
+`active-directory`, `docker-user`, `backups`, `vulnerabilities` and `osquery`.
+The engine rejects loopback targets. Only the test example built with
+`lab-loopback` allows the local test servers.
 
 ## Requirements
 
