@@ -4,6 +4,7 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { BUILT_IN_PRESETS } from "../sandbox-presets";
 import { SANDBOX_REFUSALS, type SandboxState } from "../sandbox-api";
+import { HOST_REFUSALS, en, ru, type MessageKey } from "./messages";
 
 const AT = "2026-01-15T11:07:49Z";
 
@@ -101,7 +102,9 @@ describe("launch card", () => {
     await view.findByText("Sandboxed agent");
     view.getByText("isolated");
     view.getByText("needs a proxy");
-    view.getByText("Runs in a container");
+    // The description no longer takes a line of its own.
+    expect(view.getByTitle("Runs in a container").textContent).toContain("Sandboxed agent");
+    expect(view.queryByText("Runs in a container")).toBeNull();
     view.getByText(/Ordinary host providers are refused/);
     view.getByText("Provided by Demo sandbox (demo-host)");
     expect(composer().dataset).toMatchObject({
@@ -148,7 +151,6 @@ describe("launch card", () => {
     const view = await open({ sandbox_state: () => state(), sandbox_launch: () => started });
     await view.findByTestId("bb-new-thread-composer");
     fill("Proxy group", "us");
-    fireEvent.click(view.getByLabelText("Disposable inbox"));
     submit();
     await waitFor(() => expect(view.inspection.navigateCalls).toContainEqual({ method: "toThread", threadId: "thr_new" }));
     expect(calls("sandbox_launch")[0]!.input).toMatchObject({
@@ -160,7 +162,8 @@ describe("launch card", () => {
     });
     await waitFor(() => expect(calls("sandbox_state").length).toBeGreaterThan(1));
     expect(localStorage.getItem("oxi-redline.sandbox.proxyGroup")).toBe("us");
-    expect(localStorage.getItem("oxi-redline.sandbox.inbox")).toBe("1");
+    // A default is not a choice: nothing is stored for the inbox.
+    expect(localStorage.getItem("oxi-redline.sandbox.inbox")).toBeNull();
   });
 
   it("remembers the proxy group and the inbox", async () => {
@@ -169,6 +172,133 @@ describe("launch card", () => {
     const view = await open({ sandbox_state: () => state() });
     expect(((await view.findByLabelText("Proxy group")) as HTMLSelectElement).value).toBe("us");
     expect((view.getByLabelText("Disposable inbox") as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("has the inbox on until the user turns it off, and remembers that", async () => {
+    const handlers = { sandbox_state: () => state(), sandbox_launch: () => started };
+    let view = await open(handlers);
+    const inbox = () => view.getByLabelText("Disposable inbox") as HTMLInputElement;
+    await view.findByTestId("bb-new-thread-composer");
+    expect(inbox().checked).toBe(true);
+    fireEvent.click(inbox());
+    expect(localStorage.getItem("oxi-redline.sandbox.inbox")).toBe("0");
+    view.lifecycle.unmount();
+    view = await open(handlers);
+    await view.findByTestId("bb-new-thread-composer");
+    expect(inbox().checked).toBe(false);
+    submit();
+    await waitFor(() => expect(calls("sandbox_launch")).toHaveLength(1));
+    expect(calls("sandbox_launch")[0]!.input).toMatchObject({ enable_inbox: false });
+  });
+
+  it.each([
+    ["the host", "proj_default", "proj_app", "proj_default"],
+    ["the app", null, "proj_app", "proj_app"],
+    ["the last launch", null, null, "proj_last"],
+  ])("takes the project of %s first", async (_name, host, app, expected) => {
+    localStorage.setItem("oxi-redline.sandbox.projectId", "proj_last");
+    const view = await open(
+      { sandbox_state: () => state({ default_project_id: host }) },
+      app === null ? {} : { context: { projectId: app } },
+    );
+    await view.findByTestId("bb-new-thread-composer");
+    expect(composer().dataset.defaultProjectId).toBe(expected);
+    expect(view.queryByText(/pick a project/)).toBeNull();
+  });
+
+  it("asks for a project once, then remembers the one that was sent", async () => {
+    const rejected = collectRejections();
+    const handlers = {
+      sandbox_state: () => state({ default_project_id: null }),
+      sandbox_launch: () => {
+        throw new Error("the sandbox command failed");
+      },
+    };
+    let view = await open(handlers);
+    await view.findByTestId("bb-new-thread-composer");
+    view.getByText("If Send is disabled, pick a project in the message box below.");
+    expect(composer().dataset.defaultProjectId).toBe("");
+    submit();
+    await view.findByRole("alert");
+    await waitFor(() => expect(rejected).toHaveLength(1));
+    // Stored even though the launch failed.
+    expect(localStorage.getItem("oxi-redline.sandbox.projectId")).toBe("project-test");
+    // A changed default would reset the selections of the open composer.
+    expect(composer().dataset.defaultProjectId).toBe("");
+    view.lifecycle.unmount();
+    view = await open(handlers);
+    await view.findByTestId("bb-new-thread-composer");
+    expect(composer().dataset.defaultProjectId).toBe("project-test");
+    expect(view.queryByText(/pick a project/)).toBeNull();
+  });
+
+  it("keeps the composer short and the refusal above it", async () => {
+    collectRejections();
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_launch: () => {
+        throw new Error("the sandbox command failed");
+      },
+    });
+    await view.findByTestId("bb-new-thread-composer");
+    expect(composer().parentElement!.className).toContain("max-h-[13rem]");
+    submit();
+    const alert = await view.findByRole("alert");
+    expect(alert.compareDocumentPosition(composer()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it.each(Object.entries(HOST_REFUSALS))("explains the host refusal %s in both languages", async (key, text) => {
+    const rejected = collectRejections();
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_launch: () => {
+        throw new Error(text);
+      },
+    });
+    await view.findByTestId("bb-new-thread-composer");
+    submit();
+    const name = `hostRefusal.${key}` as MessageKey;
+    expect((await view.findByRole("alert")).textContent).toBe(en[name]);
+    await waitFor(() => expect(rejected).toHaveLength(1));
+    // The refusal on screen follows the language, without another attempt.
+    click("RU");
+    expect(view.getByRole("alert").textContent).toBe(ru[name]);
+    expect(ru[name]).toMatch(/[а-я]/);
+  });
+
+  it("shows an unknown refusal as the host wrote it", async () => {
+    collectRejections();
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_launch: () => {
+        throw new Error("the disk of the sandbox host is full");
+      },
+    });
+    await view.findByTestId("bb-new-thread-composer");
+    click("RU");
+    submit();
+    expect((await view.findByRole("alert")).textContent).toBe("the disk of the sandbox host is full");
+  });
+
+  it.each([
+    ["the proxy group", () => fill("Proxy group", "us")],
+    ["the inbox", () => fireEvent.click(slot!.getByLabelText("Disposable inbox"))],
+    ["the preset", () => fill("Task preset", "blind")],
+    ["the target", () => fill("Target URL or host (optional)", "shop.example.com")],
+  ])("drops an old refusal when %s changes", async (_name, change) => {
+    const rejected = collectRejections();
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_launch: () => {
+        throw new Error("the sandbox command failed");
+      },
+    });
+    await view.findByTestId("bb-new-thread-composer");
+    submit();
+    await view.findByRole("alert");
+    await waitFor(() => expect(rejected).toHaveLength(1));
+    change();
+    expect(view.queryByRole("alert")).toBeNull();
   });
 
   it("sends neither proxy nor inbox to a host without them", async () => {
@@ -280,6 +410,43 @@ describe("proxy pools", () => {
     expect(calls("sandbox_proxies_remove")).toHaveLength(0);
     click("Confirm removal of eu");
     await waitFor(() => expect(calls("sandbox_proxies_remove")[0]!.input).toEqual({ host_plugin_id: "demo-host", group: "eu" }));
+  });
+
+  it.each([
+    [{ checked: 20, alive: 20, failed: 0 }, "Checked 20: 20 alive, 0 failed", "Проверено 20: живых 20, нерабочих 0"],
+    [{ checked: 3, alive: 2, failed: 1 }, "Checked 3: 2 alive, 1 failed", "Проверено 3: живых 2, нерабочих 1"],
+    // A host that leaves a count out gets no invented number.
+    [{ checked: null, alive: 2, failed: null }, "Check finished", "Проверка завершена"],
+  ])("shows the result of a check in the card of its group: %o", async (result, english, russian) => {
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_proxies_check: () => ({ ...counts, ...result }),
+    });
+    await view.findByText("Proxy pools");
+    const card = (name: string) => within(document.querySelector<HTMLElement>(`[data-proxy-group="${name}"]`)!);
+    click("Check eu");
+    expect((await card("eu").findByRole("status")).textContent).toBe(english);
+    expect(card("us").queryByRole("status")).toBeNull();
+    click("RU");
+    expect(card("eu").getByRole("status").textContent).toBe(russian);
+  });
+
+  it("drops the earlier result when the next check fails", async () => {
+    let refuse = false;
+    const view = await open({
+      sandbox_state: () => state(),
+      sandbox_proxies_check: () => {
+        if (refuse) throw new Error("the proxy command failed");
+        return { ...counts, checked: 3, alive: 3, failed: 0 };
+      },
+    });
+    await view.findByText("Proxy pools");
+    click("Check eu");
+    await view.findByText("Checked 3: 3 alive, 0 failed");
+    refuse = true;
+    click("Check eu");
+    expect((await view.findByRole("alert")).textContent).toBe(en["hostRefusal.proxyFailed"]);
+    expect(view.queryByText(/Checked 3/)).toBeNull();
   });
 
   it("clears the list only after a successful import", async () => {

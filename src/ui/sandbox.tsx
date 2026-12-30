@@ -1,7 +1,8 @@
 // The Sandbox tab: start an isolated thread, watch the running ones and, when
-// the sandbox plugin offers it, manage its proxy pools. A refusal of the server
-// is shown as it is; nothing here decides what is allowed.
-import { useCallback, useEffect, useId, useRef, useState, type ComponentProps } from "react";
+// the sandbox plugin offers it, manage its proxy pools. A refusal the panel
+// knows is translated, any other one is shown as it is; nothing here decides
+// what is allowed.
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
 import {
   experimental_NewThreadComposer as NewThreadComposer,
   experimental_copyToClipboard,
@@ -10,13 +11,14 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import type { panelContract } from "../api";
-import type { SandboxPreset, SandboxSession, SandboxState, ProxyGroup } from "../sandbox-api";
+import type { SandboxPreset, SandboxSession, SandboxState, ProxiesResult, ProxyGroup } from "../sandbox-api";
 import { PROXY_SCHEMES, PROXY_STRATEGIES, SANDBOX_REFUSALS } from "../sandbox-shared";
 import { Badge } from "./components/badge";
 import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
 import { Choice, Field, Json } from "./fields";
 import { known, readStored, useI18n, writeStored, type MessageKey, type Translate } from "./i18n";
+import { HOST_REFUSALS } from "./messages";
 import { Failure, Loaded, Note, Time, message, useAction, useLoad, type Rpc } from "./shared";
 
 const POLL_MS = 10_000;
@@ -25,14 +27,22 @@ const STORED = {
   group: "oxi-redline.sandbox.proxyGroup",
   inbox: "oxi-redline.sandbox.inbox",
   provider: "oxi-redline.sandbox.provider",
+  project: "oxi-redline.sandbox.projectId",
 };
+const REFUSALS = [
+  ["refusal", SANDBOX_REFUSALS],
+  ["hostRefusal", HOST_REFUSALS],
+] as const;
 
 type ComposerRequest = Parameters<ComponentProps<typeof NewThreadComposer>["onSubmit"]>[0];
 
-/** A refusal of this plugin in the language of the panel; any other text stays. */
+/** A known refusal in the language of the panel; any other text stays. */
 function refusal(t: Translate, text: string): string {
-  const found = Object.entries(SANDBOX_REFUSALS).find(([, known]) => known === text);
-  return found === undefined ? text : t(`refusal.${found[0]}` as MessageKey);
+  for (const [prefix, texts] of REFUSALS) {
+    const found = Object.entries(texts).find(([, known]) => known === text);
+    if (found !== undefined) return t(`${prefix}.${found[0]}` as MessageKey);
+  }
+  return text;
 }
 
 /** The prompt of a preset with its target line. */
@@ -70,23 +80,23 @@ function Check({ label, checked, onChange }: { label: string; checked: boolean; 
 function Providers({ data }: { data: SandboxState }) {
   const { locale, t } = useI18n();
   return (
-    <div className="space-y-1">
-      <p className="text-xs text-muted-foreground">
-        {t("sandbox.allowed")}. {t("sandbox.onlyAllowed")}
-      </p>
-      <ul className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+      <span className="text-muted-foreground">{t("sandbox.allowed")}:</span>
+      <ul className="flex min-w-0 flex-wrap gap-1">
         {data.allowed_providers.map((provider) => (
-          <li key={provider.id} className="flex min-w-0 flex-wrap items-center gap-2">
+          <li
+            key={provider.id}
+            title={provider.description?.[locale]}
+            className="flex min-w-0 flex-wrap items-center gap-1 rounded-md border border-border py-0.5 pl-2 pr-0.5"
+          >
             <span className="break-all font-medium">{provider.label}</span>
             <Badge variant="secondary">{t("sandbox.isolated")}</Badge>
             {provider.requires_proxy ? <Badge variant="outline">{t("sandbox.needsProxy")}</Badge> : null}
             {provider.supports_inbox ? <Badge variant="outline">{t("sandbox.inboxSupported")}</Badge> : null}
-            {provider.description === undefined ? null : (
-              <span className="text-xs text-muted-foreground">{provider.description[locale]}</span>
-            )}
           </li>
         ))}
       </ul>
+      <span className="text-muted-foreground">{t("sandbox.onlyAllowed")}</span>
     </div>
   );
 }
@@ -97,7 +107,8 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
   const context = useBbContext();
   const { locale, t } = useI18n();
   const [storedGroup, setGroup] = useState(() => readStored(STORED.group));
-  const [inbox, setInbox] = useState(() => readStored(STORED.inbox) === "1");
+  // On unless the user turned it off.
+  const [inbox, setInbox] = useState(() => readStored(STORED.inbox) !== "0");
   const [presetId, setPresetId] = useState("");
   const [targetText, setTargetText] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -111,10 +122,14 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
   const draftKey = `oxi-redline:sandbox:${hashOf(prompt)}`;
   const last = readStored(STORED.provider);
   const provider = data.allowed_providers.find((entry) => entry.id === last) ?? data.allowed_providers[0];
-  const projectId = data.default_project_id ?? context.projectId ?? undefined;
+  // Read once per composer: a default that changes under an open composer
+  // resets every selection the user made in it.
+  const remembered = useMemo(() => readStored(STORED.project), [draftKey]);
+  const projectId = data.default_project_id || context.projectId || remembered || undefined;
 
   const launch = async (request: ComposerRequest) => {
     setError(null);
+    if (request.projectId) writeStored(STORED.project, request.projectId);
     try {
       const { pluginSubmission, ...rest } = request;
       // Sent on as an ordinary message, a saved draft would start at once.
@@ -133,7 +148,8 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
       reload();
       navigate.toThread(started.thread_id);
     } catch (cause) {
-      setError(refusal(t, message(cause, t("sandbox.launchFailed"))));
+      // Kept as sent and translated when shown, so that it follows the language.
+      setError(message(cause, t("sandbox.launchFailed")));
       // The composer keeps the draft only when the submission fails.
       throw cause;
     }
@@ -148,6 +164,7 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
             label={t("sandbox.proxyGroup")}
             value={group}
             onChange={(value) => {
+              setError(null);
               setGroup(value);
               writeStored(STORED.group, value);
             }}
@@ -162,6 +179,7 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
             label={t("sandbox.inbox")}
             checked={inbox}
             onChange={(checked) => {
+              setError(null);
               setInbox(checked);
               writeStored(STORED.inbox, checked ? "1" : "0");
             }}
@@ -171,25 +189,47 @@ function LaunchForm({ data, reload }: { data: SandboxState; reload: () => void }
           <Choice
             label={t("sandbox.preset")}
             value={preset.id}
-            onChange={setPresetId}
+            onChange={(value) => {
+              setError(null);
+              setPresetId(value);
+            }}
             options={presets.map((entry) => [entry.id, entry.label[locale]] as const)}
             hint={preset.description[locale]}
           />
         )}
-        <Field label={t("sandbox.target")} value={targetText} onChange={setTargetText} placeholder="shop.example.com" />
+        <Field
+          label={t("sandbox.target")}
+          value={targetText}
+          onChange={(value) => {
+            setError(null);
+            setTargetText(value);
+          }}
+          placeholder="shop.example.com"
+        />
       </div>
       <p className="text-xs text-muted-foreground">{t("sandbox.draftHint")}</p>
-      <NewThreadComposer
-        key={draftKey}
-        draftKey={draftKey}
-        initialPrompt={prompt}
-        layout="contained"
-        placeholder={t("sandbox.composerPlaceholder")}
-        {...(projectId === undefined ? {} : { defaultProjectId: projectId })}
-        {...(provider === undefined ? {} : { defaultProviderId: provider.id })}
-        onSubmit={launch}
-      />
-      {error === null ? null : <Failure>{error}</Failure>}
+      {projectId === undefined ? (
+        <p className="text-xs text-muted-foreground">{t("sandbox.projectHint")}</p>
+      ) : null}
+      {/* Above the composer: below it a refusal would be off the screen. */}
+      {error === null ? null : <Failure>{refusal(t, error)}</Failure>}
+      {/*
+        The composer does not shrink to a bounded parent, it overflows upwards. So
+        its editor is capped: a long prompt scrolls and the send button stays on
+        screen. Should BB lay it out differently, the composer is only taller.
+      */}
+      <div className="[&_form_.overflow-y-auto]:!max-h-[13rem]">
+        <NewThreadComposer
+          key={draftKey}
+          draftKey={draftKey}
+          initialPrompt={prompt}
+          layout="contained"
+          placeholder={t("sandbox.composerPlaceholder")}
+          {...(projectId === undefined ? {} : { defaultProjectId: projectId })}
+          {...(provider === undefined ? {} : { defaultProviderId: provider.id })}
+          onSubmit={launch}
+        />
+      </div>
     </div>
   );
 }
@@ -282,6 +322,7 @@ function ProxyRow({ host, group }: { host: string; group: ProxyGroup }) {
   const check = useAction(t("proxies.checkFailed"));
   const remove = useAction(t("proxies.removeFailed"));
   const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState<ProxiesResult | null>(null);
   const { name } = group;
   const error = check.error ?? remove.error;
   return (
@@ -296,13 +337,26 @@ function ProxyRow({ host, group }: { host: string; group: ProxyGroup }) {
       {group.sample === null ? null : (
         <span className="w-full break-all font-mono text-xs text-muted-foreground">{group.sample}</span>
       )}
+      {result === null ? null : (
+        <Badge role="status" variant={result.failed ? "destructive" : "secondary"}>
+          {result.checked === null || result.alive === null || result.failed === null
+            ? t("proxies.checkDone")
+            : t("proxies.checked", { checked: result.checked, alive: result.alive, failed: result.failed })}
+        </Badge>
+      )}
       <span className="ml-auto flex flex-wrap items-center gap-2">
         <Button
           variant="outline"
           size="sm"
           disabled={check.pending}
           aria-label={t("proxies.checkNamed", { group: name })}
-          onClick={() => check.act(() => rpc.call("sandbox_proxies_check", { host_plugin_id: host, group: name }))}
+          onClick={() => {
+            // The result of an earlier check must not pass for this one.
+            setResult(null);
+            check.act(async () =>
+              setResult(await rpc.call("sandbox_proxies_check", { host_plugin_id: host, group: name })),
+            );
+          }}
         >
           {t(check.pending ? "proxies.checking" : "proxies.check")}
         </Button>
@@ -402,16 +456,18 @@ function Content({ data, reload }: { data: SandboxState; reload: () => void }) {
   return (
     <div className="space-y-6 text-sm">
       <section aria-labelledby="redline-sandbox-launch">
-        <h3 id="redline-sandbox-launch" className="mb-2 font-medium">
-          {t("sandbox.launchTitle")}
-        </h3>
+        <div className="mb-2 flex min-w-0 flex-wrap items-baseline gap-x-3">
+          <h3 id="redline-sandbox-launch" className="font-medium">
+            {t("sandbox.launchTitle")}
+          </h3>
+          <p className="min-w-0 break-words text-xs text-muted-foreground">
+            {host === null
+              ? t("sandbox.standalone")
+              : t("sandbox.hostedBy", { name: data.host_name ?? host, plugin: host })}
+          </p>
+        </div>
         <Card>
           <CardContent className="space-y-3 p-3">
-            <p className="text-muted-foreground">
-              {host === null
-                ? t("sandbox.standalone")
-                : t("sandbox.hostedBy", { name: data.host_name ?? host, plugin: host })}
-            </p>
             {data.host_error !== null ? (
               <Failure>{t("sandbox.hostError", { plugin: host ?? "" })}</Failure>
             ) : !data.available || data.allowed_providers.length === 0 ? (

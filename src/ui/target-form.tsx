@@ -13,7 +13,7 @@ import { Failure, message, useAction } from "./shared";
 const FORM_LEVELS = LEVELS.slice(0, LEVELS.indexOf("L3") + 1);
 /** A refusal that names one of these opens the advanced settings. */
 const ADVANCED =
-  /network_profile|allowed_ip_cidrs|allowed_ports|allowed_methods|excluded_paths|global_rps_cap|max_concurrency|privacy_class|window|emergency_contact|ownership|approved_at|verified_at|expires_at|secret/i;
+  /authorization|contact|cidr|network_profile|allowed_ip_cidrs|allowed_ports|allowed_methods|excluded_paths|global_rps_cap|max_concurrency|privacy_class|window|emergency_contact|ownership|approved_at|verified_at|expires_at|secret/i;
 const CHANNELS = ["email", "phone", "pager", "chat"] as const;
 const METHODS = ["dns-txt", "well-known-pinned-ip", "lab-attestation"] as const;
 

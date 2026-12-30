@@ -7,7 +7,7 @@ import { LAUNCH_MODULES } from "../launch";
 import { currentManifest } from "../orchestrator/testing";
 import { SANDBOX_REFUSALS } from "../sandbox-shared";
 import { LOCALE_KEY, detectLocale, translator } from "./i18n";
-import { en, ru, type MessageKey } from "./messages";
+import { HOST_REFUSALS, en, ru, type MessageKey } from "./messages";
 
 const AT = "2026-01-15T11:07:49Z";
 
@@ -207,6 +207,14 @@ describe("catalog", () => {
       }
     }
     for (const [key, text] of Object.entries(SANDBOX_REFUSALS)) expect(en[`refusal.${key}` as MessageKey]).toBe(text);
+  });
+
+  it("explains every known refusal of a sandbox host in both languages", () => {
+    for (const key of Object.keys(HOST_REFUSALS)) {
+      const name = `hostRefusal.${key}` as MessageKey;
+      expect(en[name], name).toBeTruthy();
+      expect(ru[name], name).toMatch(/[а-я]/);
+    }
   });
 
   it.each([
