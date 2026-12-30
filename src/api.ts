@@ -20,6 +20,19 @@ import {
 import { RUN_OUTCOMES, type RunOutcome } from "./orchestrator/outcome";
 import type { Discovery } from "./providers/index";
 import type { CoverageBreakdown, CoverageSummary } from "./storage/index";
+import {
+  announceInput,
+  announceOutput,
+  cleanupInput,
+  cleanupOutput,
+  launchInput,
+  launchOutput,
+  proxiesCheckInput,
+  proxiesImportInput,
+  proxiesOutput,
+  proxiesRemoveInput,
+  sandboxState,
+} from "./sandbox-api";
 
 const count = z.number().int().nonnegative();
 const balances = z.object({ pass: count, fail: count, no_data: count, not_supported: count });
@@ -263,6 +276,30 @@ export const panelContract = defineRpcContract({
     input: runStart,
     output: z.object({ run_id: z.string(), target_id: z.string(), state: z.enum(RUN_PHASES) }),
   },
+  sandbox_state: {
+    input: z.null(),
+    output: sandboxState,
+  },
+  sandbox_launch: {
+    input: launchInput,
+    output: launchOutput,
+  },
+  sandbox_cleanup: {
+    input: cleanupInput,
+    output: cleanupOutput,
+  },
+  sandbox_proxies_import: {
+    input: proxiesImportInput,
+    output: proxiesOutput,
+  },
+  sandbox_proxies_check: {
+    input: proxiesCheckInput,
+    output: proxiesOutput,
+  },
+  sandbox_proxies_remove: {
+    input: proxiesRemoveInput,
+    output: proxiesOutput,
+  },
 });
 
 /** Discoverable by other BB plugins. */
@@ -273,6 +310,7 @@ export const extensionContract = defineRpcContract({
     input: z.object({ descriptors: z.array(z.record(z.string(), z.json())).max(16) }).strict(),
     output: z.object({ providers: z.array(z.object({ id: z.string(), approval: z.string(), approved: z.boolean() })) }),
   },
+  sandbox_host_announce: { input: announceInput, output: announceOutput },
 });
 
 export function toRunView(run: RunState, outcome: RunOutcome | null = null): RunView {
