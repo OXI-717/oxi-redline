@@ -173,6 +173,9 @@ describe("simplified target form", () => {
       "L3",
     ]);
     view.getByRole("button", { name: "Paste JSON instead" });
+    view.getByText(
+      "Authorization reference, its SHA-256 and the emergency contact are in “Advanced settings & authorization”.",
+    );
     click("Advanced settings & authorization");
     for (const label of ["Network profile", "Allowed ports", "Authorization SHA-256", "Contact address"]) {
       view.getByLabelText(label);
@@ -195,6 +198,10 @@ describe("simplified target form", () => {
     ["ownership_proof.authorization_ref must match pattern", "true"],
     ["allowed_ip_cidrs must NOT have fewer than 1 items", "true"],
     ["emergency_contact.address must NOT have fewer than 1 characters", "true"],
+    ["an authorization is required", "true"],
+    ["no contact is named", "true"],
+    ["this level needs a CIDR range", "true"],
+    ["the window is longer than allowed", "true"],
     ["allowed_hosts must NOT have fewer than 1 items", "false"],
     ["target_id must match pattern", "false"],
   ])("opens the advanced settings for the refusal %s: %s", async (problem, expanded) => {

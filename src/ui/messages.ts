@@ -2,6 +2,20 @@
 // carry all of them. Identifiers of the contracts stay as they are written.
 import { SANDBOX_REFUSALS } from "../sandbox-shared";
 
+/**
+ * Refusals a sandbox plugin is known to send. The panel explains exactly these
+ * texts; any other one is shown as the host wrote it.
+ */
+export const HOST_REFUSALS = {
+  providerNotIsolated: "Selected provider is not an isolated sandbox provider",
+  proxyGroupRequired: "A valid proxy group is required for this sandbox provider",
+  sessionRunning: "Cannot clean up a sandbox session while its thread is running or scheduled; stop it first",
+  threadUnverified: "the thread state could not be verified; try the cleanup again",
+  foreignHost: "sandbox sessions always run on this host; select the primary BB host",
+  sandboxFailed: "the sandbox command failed",
+  proxyFailed: "the proxy command failed",
+} as const;
+
 /** Picked by `count` with the plural rules of the locale. */
 export interface Plural {
   one: string;
@@ -212,7 +226,7 @@ export const en = {
   "form.hosts": "Allowed hosts",
   "form.advanced": "Advanced settings & authorization",
   "form.requiredHint":
-    "Saving also needs an authorization reference, its SHA-256 and a contact address: they are in the advanced settings.",
+    "Authorization reference, its SHA-256 and the emergency contact are in “Advanced settings & authorization”.",
   "form.proofHint": "L1 and higher start only with an ownership check. It expires after 24 hours.",
   "form.profile": "Network profile",
   "form.cidrs": "Allowed IP ranges (CIDR)",
@@ -340,6 +354,7 @@ export const en = {
   "sandbox.targetLine": "Target: {target}",
   "sandbox.draftHint": "Changing the preset or the target starts a fresh draft.",
   "sandbox.composerPlaceholder": "Describe the task for the sandbox",
+  "sandbox.projectHint": "If Send is disabled, pick a project in the message box below.",
   "sandbox.launchFailed": "The sandbox could not be started",
   "sandbox.unsupportedSend": "This send option is not supported for sandboxes",
   "sandbox.sessions": "Active sandboxes",
@@ -375,6 +390,8 @@ export const en = {
   "proxies.checkNamed": "Check {group}",
   "proxies.checking": "Checking…",
   "proxies.checkFailed": "The proxies could not be checked",
+  "proxies.checked": "Checked {checked}: {alive} alive, {failed} failed",
+  "proxies.checkDone": "Check finished",
   "proxies.remove": "Remove",
   "proxies.removeNamed": "Remove {group}",
   "proxies.confirmRemove": "Confirm removal",
@@ -398,6 +415,18 @@ export const en = {
   ...(Object.fromEntries(
     Object.entries(SANDBOX_REFUSALS).map(([key, text]) => [`refusal.${key}`, text]),
   ) as Record<`refusal.${keyof typeof SANDBOX_REFUSALS}`, string>),
+
+  "hostRefusal.providerNotIsolated":
+    "The selected provider is not an isolated sandbox. Pick one of the allowed sandbox providers listed above.",
+  "hostRefusal.proxyGroupRequired": "This sandbox provider needs a proxy group. Pick an existing group above.",
+  "hostRefusal.sessionRunning":
+    "The thread of this sandbox is still running or scheduled. Stop the thread first, then clean up.",
+  "hostRefusal.threadUnverified": "The state of the thread could not be checked. Try the cleanup again.",
+  "hostRefusal.foreignHost": "Sandboxes run only on the primary BB host. Select it in the message box.",
+  "hostRefusal.sandboxFailed":
+    "The sandbox plugin could not carry out the command. Try again; if it repeats, check the log of that plugin.",
+  "hostRefusal.proxyFailed":
+    "The sandbox plugin could not carry out the proxy command. Try again; if it repeats, check the log of that plugin.",
 } satisfies Record<string, string | Plural>;
 
 export type MessageKey = keyof typeof en;
@@ -607,7 +636,7 @@ export const ru: Record<MessageKey, string | Plural> = {
   "form.hosts": "Разрешённые хосты",
   "form.advanced": "Расширенные настройки и разрешение",
   "form.requiredHint":
-    "Для сохранения нужны ещё идентификатор разрешения, его SHA-256 и адрес для связи: они в расширенных настройках.",
+    "Идентификатор разрешения, его SHA-256 и экстренный контакт — в «Расширенных настройках и разрешении».",
   "form.proofHint": "Уровень L1 и выше запускается только с проверкой владения. Она действует 24 часа.",
   "form.profile": "Сетевой профиль",
   "form.cidrs": "Разрешённые диапазоны IP (CIDR)",
@@ -736,6 +765,7 @@ export const ru: Record<MessageKey, string | Plural> = {
   "sandbox.targetLine": "Цель: {target}",
   "sandbox.draftHint": "Смена заготовки или цели открывает новый черновик.",
   "sandbox.composerPlaceholder": "Опишите задачу для песочницы",
+  "sandbox.projectHint": "Если кнопка отправки неактивна, выберите проект в поле сообщения ниже.",
   "sandbox.launchFailed": "Не удалось запустить песочницу",
   "sandbox.unsupportedSend": "Этот способ отправки для песочниц не поддерживается",
   "sandbox.sessions": "Действующие песочницы",
@@ -771,6 +801,8 @@ export const ru: Record<MessageKey, string | Plural> = {
   "proxies.checkNamed": "Проверить {group}",
   "proxies.checking": "Проверяю…",
   "proxies.checkFailed": "Не удалось проверить прокси",
+  "proxies.checked": "Проверено {checked}: живых {alive}, нерабочих {failed}",
+  "proxies.checkDone": "Проверка завершена",
   "proxies.remove": "Удалить",
   "proxies.removeNamed": "Удалить {group}",
   "proxies.confirmRemove": "Подтвердить удаление",
@@ -802,4 +834,17 @@ export const ru: Record<MessageKey, string | Plural> = {
   "refusal.proxyImportFailed": "Плагин песочниц не принял список прокси",
   "refusal.stopFailed": "Не удалось остановить тред песочницы; повторите",
   "refusal.spawnFailed": "Не удалось запустить тред песочницы",
+
+  "hostRefusal.providerNotIsolated":
+    "Выбранный провайдер — не изолированная песочница. Выберите один из разрешённых провайдеров песочницы, перечисленных выше.",
+  "hostRefusal.proxyGroupRequired":
+    "Этому провайдеру песочницы нужна группа прокси. Выберите существующую группу выше.",
+  "hostRefusal.sessionRunning":
+    "Тред этой песочницы ещё работает или запланирован. Сначала остановите тред, затем очистите.",
+  "hostRefusal.threadUnverified": "Не удалось проверить состояние треда. Повторите очистку.",
+  "hostRefusal.foreignHost": "Песочницы запускаются только на основной машине BB. Выберите её в поле сообщения.",
+  "hostRefusal.sandboxFailed":
+    "Плагин песочниц не смог выполнить команду. Повторите; если не поможет, посмотрите журнал этого плагина.",
+  "hostRefusal.proxyFailed":
+    "Плагин песочниц не смог выполнить команду с прокси. Повторите; если не поможет, посмотрите журнал этого плагина.",
 };
