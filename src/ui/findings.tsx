@@ -4,6 +4,7 @@ import { FINDING_STATUSES, SEVERITIES, type FindingStatus, type Severity } from 
 import { Badge, type BadgeProps } from "./components/badge";
 import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
+import { known, useI18n } from "./i18n";
 import { Loaded, Note, PAGE, Pager, useLoad, type Rpc } from "./shared";
 
 const SEVERITY: Record<FindingView["severity"], BadgeProps["variant"]> = {
@@ -14,13 +15,8 @@ const SEVERITY: Record<FindingView["severity"], BadgeProps["variant"]> = {
   info: "outline",
 };
 
-const DISPUTE: Record<NonNullable<FindingView["refuted_by"]>, string> = {
-  llm: "disputed by a model",
-  human: "closed by a person",
-  deterministic_check: "closed by a check",
-};
-
 function Evidence({ runId, evidenceId }: { runId: string; evidenceId: string }) {
+  const { t } = useI18n();
   const state = useLoad(
     useCallback((rpc: Rpc) => rpc.call("evidence_get", { run_id: runId, evidence_id: evidenceId }), [runId, evidenceId]),
   );
@@ -28,12 +24,16 @@ function Evidence({ runId, evidenceId }: { runId: string; evidenceId: string }) 
     <Loaded state={state}>
       {({ evidence }) =>
         evidence === null ? (
-          <Note>This evidence is not stored.</Note>
+          <Note>{t("evidence.missing")}</Note>
         ) : (
           <figure className="w-full min-w-0">
             <figcaption className="break-all text-xs text-muted-foreground">
-              {evidence.evidence_id} from {evidence.source_tool} {evidence.source_version}, sanitized
-              {evidence.slice_encoding === "base64" ? ", binary shown as base64" : ""}
+              {t("evidence.caption", {
+                id: evidence.evidence_id,
+                tool: evidence.source_tool,
+                version: evidence.source_version,
+              })}
+              {evidence.slice_encoding === "base64" ? t("evidence.binary") : ""}
             </figcaption>
             <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2 font-mono text-xs">
               {evidence.verbatim_slice}
@@ -47,14 +47,15 @@ function Evidence({ runId, evidenceId }: { runId: string; evidenceId: string }) 
 
 function Finding({ runId, finding }: { runId: string; finding: FindingView }) {
   const [open, setOpen] = useState<string | null>(null);
+  const { t } = useI18n();
   return (
     <li>
       <Card>
         <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm">
-          <Badge variant={SEVERITY[finding.severity]}>{finding.severity}</Badge>
+          <Badge variant={SEVERITY[finding.severity]}>{t(`severity.${finding.severity}`)}</Badge>
           <span className="min-w-0 break-words font-medium">{finding.title}</span>
-          <Badge variant="outline">{finding.status.replace("_", " ")}</Badge>
-          {finding.refuted_by === null ? null : <Badge variant="secondary">{DISPUTE[finding.refuted_by]}</Badge>}
+          <Badge variant="outline">{t(`finding.${finding.status}`)}</Badge>
+          {finding.refuted_by === null ? null : <Badge variant="secondary">{t(`dispute.${finding.refuted_by}`)}</Badge>}
           <span className="w-full break-all font-mono text-xs text-muted-foreground">
             {finding.asset} {finding.location}
           </span>
@@ -81,15 +82,18 @@ function Finding({ runId, finding }: { runId: string; finding: FindingView }) {
 
 function Filter<Value extends string>({
   label,
+  prefix,
   values,
   value,
   onChange,
 }: {
   label: string;
+  prefix: string;
   values: readonly Value[];
   value: Value | "";
   onChange: (value: Value | "") => void;
 }) {
+  const { t } = useI18n();
   return (
     <label className="flex items-center gap-2 text-muted-foreground">
       {label}
@@ -98,10 +102,10 @@ function Filter<Value extends string>({
         value={value}
         onChange={(event) => onChange(event.target.value as Value | "")}
       >
-        <option value="">all</option>
+        <option value="">{t("findings.all")}</option>
         {values.map((option) => (
           <option key={option} value={option}>
-            {option.replace("_", " ")}
+            {known(t, prefix, option)}
           </option>
         ))}
       </select>
@@ -110,6 +114,7 @@ function Filter<Value extends string>({
 }
 
 export function Findings({ runId }: { runId: string }) {
+  const { t } = useI18n();
   const [offset, setOffset] = useState(0);
   const [severity, setSeverity] = useState<Severity | "">("");
   const [status, setStatus] = useState<FindingStatus | "">("");
@@ -131,7 +136,8 @@ export function Findings({ runId }: { runId: string }) {
     <>
       <div className="mb-3 flex flex-wrap items-center gap-4 text-sm">
         <Filter
-          label="Severity"
+          label={t("findings.severity")}
+          prefix="severity"
           values={[...SEVERITIES].reverse()}
           value={severity}
           onChange={(value) => {
@@ -140,7 +146,8 @@ export function Findings({ runId }: { runId: string }) {
           }}
         />
         <Filter
-          label="Evidence status"
+          label={t("findings.status")}
+          prefix="finding"
           values={FINDING_STATUSES}
           value={status}
           onChange={(value) => {
@@ -154,13 +161,12 @@ export function Findings({ runId }: { runId: string }) {
           <>
             {closed === 0 ? null : (
               <p className="mb-3 text-sm text-muted-foreground">
-                Closed by a person or a deterministic check: {closed}. They stay in the list.
+                {t("findings.closed", { count: closed })}
               </p>
             )}
             {findings.length === 0 ? (
               <Note>
-                {filtered ? "No findings match these filters." : "No findings here."} See Coverage for what was actually
-                checked.
+                {t(filtered ? "findings.noneFiltered" : "findings.none")} {t("findings.seeCoverage")}
               </Note>
             ) : (
               <ul className="space-y-2">

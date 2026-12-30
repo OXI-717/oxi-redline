@@ -23,7 +23,7 @@ import {
 } from "./api";
 import { findPluginRoot, isBuiltinProvider, registerBuiltinProviders, RegisterError } from "./builtin/register";
 import { CHANGED } from "./changed";
-import { modulePlan, outcomeOf, runCommands, runDetail, type Services } from "./orchestrator/cli";
+import { modulePlan, outcomeOf, readLocalFile, runCommands, runDetail, type Services } from "./orchestrator/cli";
 import { neutralizeModelTokens } from "./orchestrator/neutralize";
 import { Orchestrator, OrchestratorError } from "./orchestrator/orchestrator";
 import { PlanError, parsePlan, parseTargetApprovals, type RunPlan } from "./orchestrator/plan";
@@ -38,6 +38,8 @@ import {
   verifyContracts,
 } from "./contracts/index";
 import { ProviderHost, approvalKey, parseApprovals, type Announcement } from "./providers/index";
+import { SANDBOX_REFUSALS } from "./sandbox-api";
+import { parseSandboxProviders, sandboxService } from "./sandbox";
 import { RedlineStore } from "./storage/index";
 import { TargetError, parseManifest, targetStore, type SavedTarget } from "./targets";
 
@@ -89,6 +91,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         "One target key per line, as printed by `bb redline run` when it refuses a new manifest. Add a key only for a system you may test.",
       experimental_multiline: true,
       experimental_schema: approvalList(parseTargetApprovals, "<target id>@<sha256>"),
+      default: "",
+    },
+    sandboxProviders: {
+      type: "string",
+      label: "Sandbox providers",
+      description:
+        "Only without a sandbox plugin: the BB provider ids that run isolated, one per line. The Sandbox tab starts threads on these and on no other.",
+      experimental_multiline: true,
+      experimental_schema: z
+        .string()
+        .max(MAX_APPROVAL_TEXT)
+        .refine(
+          (text) => parseSandboxProviders(text).length === new Set(text.split("\n").map((l) => l.trim()).filter(Boolean)).size,
+          "Every line must be one provider id without spaces",
+        ),
       default: "",
     },
   });
@@ -163,10 +180,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
   // Approving starts programs with the user's permissions: only the app of the
   // user may do it, never another plugin.
-  const requireUser = (caller: { kind: string }) => {
-    if (caller.kind !== "client") {
-      throw new RpcRefusal({ code: "forbidden", message: "Only the user can change approvals" });
-    }
+  const requireUser = (caller: { kind: string }, message = "Only the user can change approvals") => {
+    if (caller.kind !== "client") throw new RpcRefusal({ code: "forbidden", message });
   };
   // Every write of approvals and targets waits for the one before it.
   let writes: Promise<unknown> = Promise.resolve();
@@ -192,6 +207,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       );
     });
 
+  const sandbox = sandboxService({ bb, providers: async () => (await settings.get()).sandboxProviders });
   const targets = targetStore(bb.storage.kv);
   const approvedTargets = async () => parseTargetApprovals((await settings.get()).approvedTargets);
   const targetView = (saved: SavedTarget, approved: Set<string>): TargetView => {
@@ -357,6 +373,27 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         return { run_id, target_id: plan.target_manifest.target_id, state: "running" as const };
       });
     },
+    sandbox_state: () => sandbox.state(),
+    sandbox_launch: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.launch(input);
+    },
+    sandbox_cleanup: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.cleanup(input);
+    },
+    sandbox_proxies_import: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.proxies("proxiesImport", input);
+    },
+    sandbox_proxies_check: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.proxies("proxiesCheck", input);
+    },
+    sandbox_proxies_remove: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.proxies("proxiesRemove", input);
+    },
   });
 
   bb.rpc.register(
@@ -395,11 +432,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           }),
         };
       },
+      sandbox_host_announce: async ({ host }, { experimental_caller: caller }) => {
+        if (caller.kind !== "plugin") {
+          throw new RpcRefusal({ code: "forbidden", message: SANDBOX_REFUSALS.pluginOnly });
+        }
+        return sandbox.announce(caller.pluginId, host);
+      },
     },
     {
       experimental_discoverable: true,
       experimental_description:
-        "Discover OXI Redline providers and announce your own. An announced provider starts only after a human approves it.",
+        "Discover OXI Redline providers and announce your own or a sandbox host. An announced provider starts only after a human approves it.",
     },
   );
 
@@ -451,6 +494,36 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           },
         }),
         ...runCommands(services),
+        "target-save": cliCommand({
+          summary: "Save a target manifest as a draft; approves nothing",
+          options: {
+            json,
+            file: { type: "string", required: true, description: "Absolute manifest path on the plugin host" },
+          },
+          run: async ({ options }) => {
+            let saved: SavedTarget;
+            try {
+              const manifest = parseManifest(await readLocalFile(options.file, "manifest"));
+              saved = await serialized(() => targets.save(manifest));
+            } catch (error) {
+              if (error instanceof PlanError || error instanceof TargetError) {
+                throw new PluginCliError(error.message, { code: "invalid_manifest" });
+              }
+              throw error;
+            }
+            bb.realtime.publish(CHANGED, null);
+            const { target_id, approval, approved } = targetView(saved, await approvedTargets());
+            const next = approved
+              ? "This exact manifest was approved earlier by a person."
+              : "Not approved. A human must approve it in the OXI Redline panel before anything can start.";
+            return {
+              exitCode: 0,
+              stdout: options.json
+                ? JSON.stringify({ ok: true, target_id, approval, approved })
+                : `Saved target ${target_id}\nApproval key: ${approval}\n${next}`,
+            };
+          },
+        }),
         "verify-release": cliCommand({
           summary: "Check an official release file without running or approving it",
           options: {

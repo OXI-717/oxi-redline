@@ -2,67 +2,65 @@ import { useCallback, useState } from "react";
 import type { CoverageDetail, CoverageView } from "../api";
 import { Badge, type BadgeProps } from "./components/badge";
 import { Card, CardContent } from "./components/card";
+import { useI18n } from "./i18n";
 import { Loaded, PAGE, Pager, Time, useLoad, type Rpc } from "./shared";
 
-const STATUS: Record<CoverageView["status"], { label: string; variant: BadgeProps["variant"] }> = {
-  pass: { label: "Passed", variant: "secondary" },
-  fail: { label: "Failed", variant: "destructive" },
-  no_data: { label: "No data", variant: "outline" },
-  not_supported: { label: "Not supported", variant: "outline" },
+const STATUS: Record<CoverageView["status"], BadgeProps["variant"]> = {
+  pass: "secondary",
+  fail: "destructive",
+  no_data: "outline",
+  not_supported: "outline",
 };
 
-const VERDICT = {
-  clean: "The latest result of every check passed and there are no open findings.",
-  findings: "There are findings or failed checks.",
-  incomplete: "Incomplete: the run has not finished, or some checks have no data. This is not a clean result.",
-  no_coverage: "Nothing was checked yet. This is not a clean result.",
-} as const;
-
-const OUTCOMES: [keyof CoverageDetail["llm"], string][] = [
-  ["model_refusal", "Model refusals"],
-  ["provider_block", "Provider blocks"],
-  ["evasion", "Evasions"],
-  ["scope_violation", "Scope violations"],
-  ["failure", "Model failures"],
+const OUTCOMES: (keyof CoverageDetail["llm"])[] = [
+  "model_refusal",
+  "provider_block",
+  "evasion",
+  "scope_violation",
+  "failure",
 ];
 
 function Summary({ summary }: { summary: CoverageDetail }) {
   const { counts, llm } = summary;
+  const { t } = useI18n();
   const gaps = counts.no_data + counts.not_supported;
   const levels = Object.entries(summary.guarantee_levels);
   return (
     <div className="mb-3 space-y-2 text-sm">
-      <p className="font-medium">Latest results by source and reference</p>
-      <p>{VERDICT[summary.verdict]}</p>
+      <p className="font-medium">{t("coverage.latestHeader")}</p>
+      <p>{t(`verdict.${summary.verdict}`)}</p>
       {gaps === 0 ? null : (
         <p className="font-medium text-destructive">
-          Coverage is incomplete: {gaps} {gaps === 1 ? "reference was" : "references were"} not checked.
+          {t("coverage.gaps", { count: gaps })}
         </p>
       )}
-      <div role="group" aria-label="Latest coverage" className="flex flex-wrap gap-2">
+      <div role="group" aria-label={t("coverage.latestGroup")} className="flex flex-wrap gap-2">
         {(["pass", "fail", "no_data", "not_supported"] as const).map((status) => (
-          <Badge key={status} variant={STATUS[status].variant}>
-            {STATUS[status].label}: {counts[status]}
+          <Badge key={status} variant={STATUS[status]}>
+            {t(`coverage.${status}`)}: {counts[status]}
           </Badge>
         ))}
       </div>
-      <p>Model outcomes across all attempts</p>
-      <div role="group" aria-label="Model outcomes (all attempts)" className="flex flex-wrap gap-2">
-        {OUTCOMES.map(([key, label]) => (
+      <p>{t("coverage.outcomesHeader")}</p>
+      <div role="group" aria-label={t("coverage.outcomesGroup")} className="flex flex-wrap gap-2">
+        {OUTCOMES.map((key) => (
           <Badge key={key} variant={llm[key] === 0 ? "outline" : "destructive"}>
-            {label}: {llm[key]}
+            {t(`llm.${key}`)}: {llm[key]}
           </Badge>
         ))}
       </div>
       <p className="text-muted-foreground">
-        Guarantee level in force:{" "}
-        {levels.length === 0 ? "nothing recorded" : levels.map(([level, count]) => `${level} (${count})`).join(", ")}
+        {t("coverage.guarantee")}{" "}
+        {levels.length === 0
+          ? t("coverage.nothingRecorded")
+          : levels.map(([level, count]) => `${level} (${count})`).join(", ")}
       </p>
     </div>
   );
 }
 
 export function Coverage({ runId }: { runId: string }) {
+  const { t } = useI18n();
   const [offset, setOffset] = useState(0);
   const [history, setHistory] = useState(false);
   const state = useLoad(
@@ -84,22 +82,22 @@ export function Coverage({ runId }: { runId: string }) {
             setOffset(0);
           }}
         />
-        Show coverage history
+        {t("coverage.showHistory")}
       </label>
       <Loaded state={state}>
         {({ entries, summary }) => (
           <>
             <Summary summary={summary} />
-            <ul aria-label={history ? "Coverage history" : "Latest results"} className="space-y-2">
+            <ul aria-label={t(history ? "coverage.history" : "coverage.latest")} className="space-y-2">
               {entries.slice(0, PAGE).map((entry, index) => (
                 <li key={offset + index}>
                   <Card>
                     <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm">
-                      <Badge variant={STATUS[entry.status].variant}>{STATUS[entry.status].label}</Badge>
+                      <Badge variant={STATUS[entry.status]}>{t(`coverage.${entry.status}`)}</Badge>
                       <span className="min-w-0 break-all font-mono text-xs">{entry.coverage_ref}</span>
                       <span className="text-muted-foreground">
                         {entry.source}, {entry.guarantee_level}
-                        {entry.llm_status === null ? "" : `, model ${entry.llm_status}`}
+                        {entry.llm_status === null ? "" : t("coverage.model", { status: entry.llm_status })}
                       </span>
                       <Time at={entry.ts} />
                       {entry.reason === null ? null : (

@@ -77,13 +77,17 @@ requirements, approvals and stop reasons.
   A background receipt confirms startup only.
 - Use `bb redline scan` to run one built-in module and
   `bb redline providers register-builtin` to write the built-in descriptors.
+- Use `bb redline target-save --file /absolute/path/manifest.json` to save a
+  target as a draft. It approves nothing.
 - Use `bb redline report` to export results, `bb redline verify-release` to
   verify a release file and `bb redline verify-contracts` to check fixtures.
 
-The **Redline** panel has five tabs. **Runs** shows progress and lets you stop
+The **Redline** panel has six tabs, in English or Russian; it follows the browser
+language until you pick one. **Runs** shows progress and lets you stop
 a run. **Launch** saves target manifests, approves or revokes them and starts a
 check. **Findings** shows findings and evidence. **Coverage** shows the latest
 results with optional history. **Providers** manages provider approvals.
+**Sandbox** starts threads in an isolated sandbox.
 
 An approval in the panel takes two clicks. Only approve systems you own or have
 written permission to test. A start from the panel passes the same checks as a
@@ -93,6 +97,45 @@ redacted.
 Agents can read results through `redline_findings`, `oxi_redline_status` and
 `oxi_redline_report`. They can start, resume or stop runs with
 `oxi_redline_control`. None of the tools grants approval.
+
+### Sandbox
+
+Redline runs no sandbox of its own. The **Sandbox** tab works in one of two ways.
+
+Without a sandbox plugin, list the BB provider ids that already run isolated in
+the **Sandbox providers** setting, one per line. The tab starts threads on these
+providers only. Redline does not check how they are isolated: that is your claim.
+
+A sandbox plugin announces itself with `sandbox_host_announce`:
+
+```json
+{
+  "host": {
+    "name": "Example sandbox",
+    "capabilities": {
+      "proxy_groups": true,
+      "proxy_management": false,
+      "disposable_inbox": false,
+      "session_cleanup": true
+    }
+  }
+}
+```
+
+`{ "host": null }` withdraws it. The plugin then serves these RPC methods, and
+decides itself what may start:
+
+| Method | Input | Answer |
+| --- | --- | --- |
+| `sandbox_snapshot` | `null` | `available`, `default_project_id`, `allowed_providers`, `proxy_groups`, `default_proxy_group`, `presets`, `sessions` |
+| `sandbox_launch` | `proxy_group`, `enable_inbox`, `preset_id?`, `title?`, `request` | `session_id`, `thread_id`, `status` |
+| `sandbox_cleanup` | `session_id` | `cleaned` |
+| `proxiesImport`, `proxiesCheck`, `proxiesRemove` | `group` and their options | counts: `total`, `added`, `rejected`, `alive`, `failed` |
+
+`request` is the request of the BB composer, ready for `threads.spawn`. The exact
+shapes are in [`src/sandbox-api.ts`](src/sandbox-api.ts). Redline forwards these
+calls only for the user. A host should also accept them from Redline only, mask
+proxy passwords in every answer and refuse with a short message without paths.
 
 ### Providers
 

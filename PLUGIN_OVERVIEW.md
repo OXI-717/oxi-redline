@@ -3,7 +3,9 @@ Know what was tested on your own system, what was found, and what nobody looked 
 ## What you get
 
 - Open **Runs** to inspect progress or stop a run, **Findings** to read results and evidence, **Coverage** for latest results and history, and **Providers** to manage approvals.
-- Use `bb redline` with `status`, `providers`, `run`, `scan`, `resume`, `stop`, `report`, `verify-contracts` or `verify-release`.
+- Start a thread in an isolated sandbox from the **Sandbox** tab, with a sandbox plugin or with providers you list in the settings.
+- Use the panel in English or Russian.
+- Use `bb redline` with `status`, `providers`, `run`, `scan`, `resume`, `stop`, `report`, `target-save`, `verify-contracts` or `verify-release`.
 - Audit configuration and source code, or run HTTP checks and pinned scanners through your scope proxy, with the built-in provider: `bb redline providers register-builtin`, then approve its key.
 - Agents read results through `redline_findings`, `oxi_redline_status` and `oxi_redline_report`. They can start, resume or stop approved work with `oxi_redline_control`.
 

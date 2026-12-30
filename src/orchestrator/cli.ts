@@ -31,7 +31,7 @@ export interface Services {
   register: (options: RegisterOptions) => Promise<{ registered: Registration[]; missing: string[] }>;
 }
 
-async function readLocalFile(path: string, what: "plan" | "manifest"): Promise<string> {
+export async function readLocalFile(path: string, what: "plan" | "manifest"): Promise<string> {
   if (!isAbsolute(path)) throw new PlanError(`The ${what} path must be absolute on the plugin host`);
   const unreadable = () => new PlanError(`The ${what} file cannot be read as a regular file of at most 1 MiB`);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0)).catch(() => {

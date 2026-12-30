@@ -10,12 +10,14 @@ what was checked, what was found, and what was not checked.
 
 ## Panel and native tools
 
-The BB panel has five tabs. **Runs** shows progress and allows stopping.
+The BB panel has six tabs, in English or Russian. **Runs** shows progress and allows stopping.
 **Launch** is where the user saves targets, approves or revokes them and starts
 a check; no agent tool saves or approves a target.
 **Findings** displays results and evidence. **Coverage** defaults to the latest
 result per source and reference, with optional history. Model outcomes count
 all attempts. **Providers** lets the user approve or revoke providers.
+**Sandbox** starts a thread in an isolated sandbox. Only the user can start,
+clean up or manage proxies there; a sandbox is not a check and records no run.
 
 The standalone `redline-engine` commands cover proxy, load, TLS and watchdog
 work. The standalone `outpost-agent` commands cover checks, self-test and
@@ -40,6 +42,7 @@ The engine rejects loopback targets. Only the test example built with
 | `bb redline providers` | List providers, approval keys, required capabilities and ignored entries. |
 | `bb redline providers register-builtin [--pins <absolute-path>] [--binaries <dir>]` | Write the descriptors of the built-in providers. Approves nothing. The Rust binaries are started with `serve --stdio` and must have that command. |
 | `bb redline scan --manifest <absolute-path> --module <name> [--param k=v]... [--level L] [--revision <hex>] [--wait]` | Run one module of the built-in provider, with the same checks as `run`. |
+| `bb redline target-save --file <absolute-path>` | Save a manifest as a draft and print its key. Approves nothing: ask the user to approve it in the panel. |
 | `bb redline verify-release --file <absolute-path> [--minimum X.Y.Z]` | Verify one official file on the plugin host without executing it. |
 | `bb redline verify-contracts` | Check this build against the golden vectors of the contracts. |
 

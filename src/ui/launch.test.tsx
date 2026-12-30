@@ -94,6 +94,7 @@ describe("targets", () => {
     });
     await view.findByText("No targets are saved.");
     click("New target");
+    click("Advanced settings & authorization");
     fill("Target ID", "demo-shop");
     fill("Allowed hosts", "shop.example.com, api.example.com");
     fill("Excluded paths", "/admin/delete");
@@ -127,6 +128,7 @@ describe("targets", () => {
     const view = await open({ targets_list: () => ({ targets: [] }), targets_save: () => target("demo-shop", false) });
     await view.findByText("No targets are saved.");
     click("New target");
+    click("Advanced settings & authorization");
     expect(view.queryByLabelText("Proof subject")).toBeNull();
     fill("Target ID", "demo-shop");
     fill("Max level", "L1");
@@ -145,6 +147,74 @@ describe("targets", () => {
     fill("TargetManifest JSON", '{"raw":1}');
     click("Save target");
     await waitFor(() => expect(calls("targets_save")[1]!.input).toEqual({ manifest: '{"raw":1}' }));
+  });
+});
+
+describe("simplified target form", () => {
+  const ESSENTIAL = ["Target ID", "Allowed hosts", "Max level", "Contour"];
+  const toggle = () => slot!.getByRole("button", { name: "Advanced settings & authorization" });
+  const form = () => toggle().closest("div.space-y-3")!;
+
+  async function newTarget(save: () => unknown = () => target("demo-shop", false)) {
+    const view = await open({ targets_list: () => ({ targets: [] }), targets_save: save });
+    await view.findByText("No targets are saved.");
+    click("New target");
+    return view;
+  }
+
+  it("shows four fields until the advanced settings are opened", async () => {
+    const view = await newTarget();
+    expect([...form().querySelectorAll("label")].map((label) => label.textContent)).toEqual(ESSENTIAL);
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect([...(view.getByLabelText("Max level") as HTMLSelectElement).options].map((o) => o.value)).toEqual([
+      "L0",
+      "L1",
+      "L2",
+      "L3",
+    ]);
+    view.getByRole("button", { name: "Paste JSON instead" });
+    click("Advanced settings & authorization");
+    for (const label of ["Network profile", "Allowed ports", "Authorization SHA-256", "Contact address"]) {
+      view.getByLabelText(label);
+    }
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps advanced values while closed", async () => {
+    const view = await newTarget();
+    click("Advanced settings & authorization");
+    fill("Allowed ports", "8443");
+    click("Advanced settings & authorization");
+    expect(view.queryByLabelText("Allowed ports")).toBeNull();
+    click("Save target");
+    await waitFor(() => expect(calls("targets_save")).toHaveLength(1));
+    expect(JSON.parse((calls("targets_save")[0]!.input as { manifest: string }).manifest).allowed_ports).toEqual([8443]);
+  });
+
+  it.each([
+    ["ownership_proof.authorization_ref must match pattern", "true"],
+    ["allowed_ip_cidrs must NOT have fewer than 1 items", "true"],
+    ["emergency_contact.address must NOT have fewer than 1 characters", "true"],
+    ["allowed_hosts must NOT have fewer than 1 items", "false"],
+    ["target_id must match pattern", "false"],
+  ])("opens the advanced settings for the refusal %s: %s", async (problem, expanded) => {
+    const view = await newTarget(() => {
+      throw new Error(`The target manifest is invalid: ${problem}`);
+    });
+    click("Save target");
+    await view.findByRole("alert");
+    expect(toggle().getAttribute("aria-expanded")).toBe(expanded);
+  });
+
+  it("opens them for a window it cannot compute and sends nothing", async () => {
+    const view = await newTarget();
+    click("Advanced settings & authorization");
+    fill("Window hours from now", "zero");
+    click("Advanced settings & authorization");
+    click("Save target");
+    await view.findByRole("alert");
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(calls("targets_save")).toHaveLength(0);
   });
 });
 

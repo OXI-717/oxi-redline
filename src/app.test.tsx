@@ -92,7 +92,7 @@ const rpc = {
 const tab = (name: string) => fireEvent.mouseDown(slot!.getByRole("tab", { name }), { button: 0 });
 
 describe("panel", () => {
-  it("is scoped and has the five tabs", async () => {
+  it("is scoped and has the six tabs", async () => {
     const view = await open({ rpc: { runs_list: () => ({ runs: [] }) } as never });
     await view.findByText("No runs yet.");
     expect(document.querySelector('[data-bb-plugin="oxi-redline"]')).not.toBeNull();
@@ -102,6 +102,7 @@ describe("panel", () => {
       "Findings",
       "Coverage",
       "Providers",
+      "Sandbox",
     ]);
   });
 

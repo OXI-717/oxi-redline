@@ -4,11 +4,13 @@ import type { ProviderView, panelContract } from "../api";
 import { Badge } from "./components/badge";
 import { Button } from "./components/button";
 import { Card, CardContent } from "./components/card";
+import { useI18n } from "./i18n";
 import { Failure, Loaded, Note, message, useLoad, type Rpc } from "./shared";
 
 /** Approval starts a program with the permissions of the user: it takes two clicks. */
 function Approval({ provider }: { provider: ProviderView }) {
   const rpc = useRpc<typeof panelContract>();
+  const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -22,7 +24,7 @@ function Approval({ provider }: { provider: ProviderView }) {
       },
       (cause: unknown) => {
         setPending(false);
-        setError(message(cause, "The approval could not be changed"));
+        setError(message(cause, t("common.approvalFailed")));
       },
     );
   };
@@ -33,30 +35,35 @@ function Approval({ provider }: { provider: ProviderView }) {
           variant="outline"
           size="sm"
           disabled={pending}
-          aria-label={`Revoke ${provider.id}`}
+          aria-label={t("common.revokeNamed", { name: provider.id })}
           onClick={() => call("providers_revoke")}
         >
-          Revoke
+          {t("common.revoke")}
         </Button>
       ) : confirming ? (
         <>
-          <span className="text-muted-foreground">It will run with your permissions.</span>
+          <span className="text-muted-foreground">{t("providers.permissions")}</span>
           <Button
             variant="destructive"
             size="sm"
             disabled={pending}
-            aria-label={`Confirm approval of ${provider.id}`}
+            aria-label={t("common.confirmApprovalOf", { name: provider.id })}
             onClick={() => call("providers_approve")}
           >
-            Confirm approval
+            {t("common.confirmApproval")}
           </Button>
           <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
-            Cancel
+            {t("common.cancel")}
           </Button>
         </>
       ) : (
-        <Button variant="outline" size="sm" aria-label={`Approve ${provider.id}`} onClick={() => setConfirming(true)}>
-          Approve
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label={t("common.approveNamed", { name: provider.id })}
+          onClick={() => setConfirming(true)}
+        >
+          {t("common.approve")}
         </Button>
       )}
       {error === null ? null : <Failure>{error}</Failure>}
@@ -65,6 +72,7 @@ function Approval({ provider }: { provider: ProviderView }) {
 }
 
 function List({ title, providers }: { title: string; providers: ProviderView[] }) {
+  const { t } = useI18n();
   if (providers.length === 0) return null;
   return (
     <section className="mb-4">
@@ -80,12 +88,14 @@ function List({ title, providers }: { title: string; providers: ProviderView[] }
                   {provider.id} {provider.version}
                 </span>
                 <Badge variant={provider.approved ? "secondary" : "outline"}>
-                  {provider.approved ? "approved" : "waiting for approval"}
+                  {t(provider.approved ? "common.approved" : "common.waiting")}
                 </Badge>
-                <span className="text-muted-foreground">from {provider.origin}</span>
+                <span className="text-muted-foreground">{t("providers.from", { origin: provider.origin })}</span>
                 <Approval provider={provider} />
                 <span className="w-full text-muted-foreground">
-                  Requires: {provider.capabilities.join(", ") || "no capability"}
+                  {t("providers.requires", {
+                    capabilities: provider.capabilities.join(", ") || t("providers.noCapability"),
+                  })}
                 </span>
                 <span className="w-full break-all font-mono text-xs text-muted-foreground">{provider.approval}</span>
               </CardContent>
@@ -98,17 +108,18 @@ function List({ title, providers }: { title: string; providers: ProviderView[] }
 }
 
 export function Providers() {
+  const { t } = useI18n();
   const state = useLoad(useCallback((rpc: Rpc) => rpc.call("providers_list", null), []));
   return (
     <Loaded state={state}>
       {({ providers, problems, truncated_count }) => (
         <>
-          {providers.length === 0 ? <Note>No providers are installed.</Note> : null}
-          <List title="Waiting for approval" providers={providers.filter((provider) => !provider.approved)} />
-          <List title="Approved" providers={providers.filter((provider) => provider.approved)} />
+          {providers.length === 0 ? <Note>{t("providers.none")}</Note> : null}
+          <List title={t("providers.waiting")} providers={providers.filter((provider) => !provider.approved)} />
+          <List title={t("providers.approved")} providers={providers.filter((provider) => provider.approved)} />
           {problems.length === 0 && truncated_count === 0 ? null : (
             <section className="text-sm">
-              <h3 className="mb-2 font-medium">Ignored entries</h3>
+              <h3 className="mb-2 font-medium">{t("providers.ignored")}</h3>
               <ul className="space-y-1">
                 {problems.map((problem, index) => (
                   <li key={index} className="break-words text-muted-foreground">
@@ -116,7 +127,7 @@ export function Providers() {
                   </li>
                 ))}
               </ul>
-              {truncated_count === 0 ? null : <p className="mt-1">{truncated_count} more are not listed.</p>}
+              {truncated_count === 0 ? null : <p className="mt-1">{t("providers.moreIgnored", { count: truncated_count })}</p>}
             </section>
           )}
         </>

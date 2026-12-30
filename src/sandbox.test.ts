@@ -1,0 +1,441 @@
+// The sandbox methods of the server and the target-save command. Only synthetic data.
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { TargetView } from "./api";
+import { currentManifest } from "./orchestrator/testing";
+import { SANDBOX_REFUSALS, type SandboxState } from "./sandbox-api";
+import { cleanMessage, maskProxy } from "./sandbox";
+import plugin from "./server";
+
+const HOST = { experimental_caller: { kind: "plugin", pluginId: "demo-host" } } as const;
+const ALL = { proxy_groups: true, proxy_management: true, disposable_inbox: true, session_cleanup: true };
+
+const request = (extra: Record<string, unknown> = {}) => ({
+  projectId: "proj_demo",
+  providerId: "sandboxed-agent",
+  model: "demo-model",
+  reasoningLevel: "medium",
+  permissionMode: "auto",
+  executionInputSources: {},
+  environment: { type: "project-default" },
+  input: [{ type: "text", text: "Audit shop.example.com", mentions: [] }],
+  ...extra,
+});
+
+const snapshot = (extra: Record<string, unknown> = {}) => ({
+  available: true,
+  default_project_id: "proj_demo",
+  allowed_providers: [{ id: "sandboxed-agent", label: "Agent", requires_proxy: true, supports_inbox: true }],
+  proxy_groups: [
+    {
+      name: "eu",
+      strategy: "sticky",
+      dynamic: false,
+      total: 2,
+      alive: 1,
+      failed: 1,
+      unchecked: 0,
+      sample: "http://demo:MARKER@proxy.example.com:8080",
+    },
+  ],
+  default_proxy_group: "eu",
+  presets: [],
+  sessions: [],
+  ...extra,
+});
+
+let host: ReturnType<typeof createFakePluginHost>;
+
+beforeEach(async () => {
+  host = createFakePluginHost({ pluginId: "oxi-redline" });
+  await plugin(host.bb);
+});
+
+afterEach(() => host.harness.lifecycle.dispose());
+
+const rpc = <T = any>(method: string, input: unknown, options?: object) =>
+  host.harness.behavior.callRpc(method, input, options) as Promise<T>;
+const state = () => rpc<SandboxState>("sandbox_state", null);
+const announce = (capabilities = ALL, caller: object = HOST) =>
+  rpc("sandbox_host_announce", { host: { name: "Demo sandbox", capabilities } }, caller);
+const stub = (path: string, implementation: (args: any) => unknown) =>
+  host.harness.sdk.stub(path, implementation as never);
+const sdkCalls = (path: string) => host.harness.sdk.callsTo(path).map((args) => args[0] as any);
+
+/** A scripted sandbox plugin behind `bb.sdk.plugins.callRpc`. */
+function hostPlugin(methods: Record<string, (input: any) => unknown>) {
+  stub("plugins.callRpc", async ({ method, input }) => {
+    const handler = methods[method];
+    if (handler === undefined) throw Object.assign(new Error("unknown"), { code: "unknown_method" });
+    return handler(input);
+  });
+}
+/** The shape BB gives a plugin when another one refuses or is gone. */
+const refuse = (code: string, message: string) => () => {
+  throw Object.assign(new Error(`HTTP 422: ${message}`), {
+    code,
+    status: 422,
+    body: { ok: false, error: { code, message } },
+  });
+};
+
+function threads(extra: Record<string, unknown> = {}) {
+  let number = 0;
+  stub("threads.spawn", async (args) => ({ id: `thr_${(number += 1)}`, providerId: args.providerId, status: "starting" }));
+  stub("threads.get", async ({ threadId }) => ({
+    id: threadId,
+    status: "idle",
+    title: "Audit",
+    archivedAt: null,
+    deletedAt: null,
+    ...extra,
+  }));
+  stub("threads.stop", async () => ({ ok: true, status: "idle" }));
+}
+
+describe("sandbox_host_announce", () => {
+  it("is for plugins only and takes exact input", async () => {
+    await expect(announce(ALL, {})).rejects.toThrow(SANDBOX_REFUSALS.pluginOnly);
+    await expect(rpc("sandbox_host_announce", { host: { name: "x", capabilities: {} } }, HOST)).rejects.toThrow();
+    await expect(
+      rpc("sandbox_host_announce", { host: { name: "x", capabilities: ALL, url: "no" } }, HOST),
+    ).rejects.toThrow();
+    expect(await host.bb.storage.kv.list("sandbox_hosts/")).toEqual([]);
+  });
+
+  it("stores the host under its own id and withdraws it", async () => {
+    expect(await announce()).toEqual({ registered: true, plugin_id: "demo-host" });
+    expect(await host.bb.storage.kv.list("sandbox_hosts/")).toEqual(["sandbox_hosts/demo-host"]);
+    expect(await rpc("sandbox_host_announce", { host: null }, HOST)).toEqual({
+      registered: false,
+      plugin_id: "demo-host",
+    });
+    expect(await host.bb.storage.kv.list("sandbox_hosts/")).toEqual([]);
+  });
+});
+
+describe("sandbox_state", () => {
+  it("falls back to the providers of the setting, with presets in both languages", async () => {
+    expect(await state()).toMatchObject({ host_plugin_id: null, available: false, allowed_providers: [] });
+    await host.harness.behavior.setSettings({ sandboxProviders: "sandboxed-agent\n\n  other-agent \nsandboxed-agent" });
+    const found = await state();
+    expect(found.available).toBe(true);
+    expect(found.allowed_providers.map((provider) => provider.id)).toEqual(["sandboxed-agent", "other-agent"]);
+    expect(found.capabilities).toMatchObject({ proxy_management: false, session_cleanup: true });
+    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free"]);
+    for (const preset of found.presets) {
+      expect(preset.prompt.en).toContain("{target}");
+      expect(preset.prompt.ru).toMatch(/[а-я]/);
+    }
+    await expect(host.harness.behavior.setSettings({ sandboxProviders: "two words" })).rejects.toThrow();
+  });
+
+  it("shows what the host answers, without unknown fields or proxy passwords", async () => {
+    await announce();
+    hostPlugin({ sandbox_snapshot: () => snapshot({ secret_path: "/srv/demo/MARKER" }) });
+    const found = await state();
+    expect(found).toMatchObject({
+      host_plugin_id: "demo-host",
+      host_name: "Demo sandbox",
+      host_error: null,
+      capabilities: ALL,
+      available: true,
+    });
+    expect(found.proxy_groups[0]!.sample).toBe("http://***@proxy.example.com:8080");
+    expect(found.presets.length).toBe(3);
+    expect(JSON.stringify(found)).not.toContain("MARKER");
+    expect(sdkCalls("plugins.callRpc")[0]).toMatchObject({ pluginId: "demo-host", method: "sandbox_snapshot" });
+  });
+
+  it.each([
+    ["is not running", refuse("plugin_not_running", "loading /srv/demo/MARKER")],
+    ["answers nonsense", () => ({ available: "yes" })],
+  ])("reports a host that %s instead of failing", async (_name, answer) => {
+    await announce();
+    hostPlugin({ sandbox_snapshot: answer });
+    const found = await state();
+    expect(found).toMatchObject({ host_plugin_id: "demo-host", host_error: SANDBOX_REFUSALS.hostSilent, available: false });
+    expect(JSON.stringify(found)).not.toContain("MARKER");
+  });
+
+  it("forgets a host that was uninstalled", async () => {
+    await announce();
+    hostPlugin({ sandbox_snapshot: refuse("plugin_not_found", "gone") });
+    expect(await state()).toMatchObject({ host_plugin_id: null, host_error: null });
+    expect(await host.bb.storage.kv.list("sandbox_hosts/")).toEqual([]);
+  });
+});
+
+describe("sandbox_launch", () => {
+  const launch = (extra: Record<string, unknown> = {}, options?: object) =>
+    rpc("sandbox_launch", { request: request(), ...extra }, options);
+
+  beforeEach(async () => {
+    threads();
+    await host.harness.behavior.setSettings({ sandboxProviders: "sandboxed-agent" });
+  });
+
+  it("is for the user only", async () => {
+    await expect(launch({}, HOST)).rejects.toThrow(SANDBOX_REFUSALS.userOnly);
+    expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it("refuses a provider outside the setting and starts nothing", async () => {
+    for (const providerId of ["claude-code", "sandboxed", "sandboxed-agent ", "SANDBOXED-AGENT"]) {
+      await expect(rpc("sandbox_launch", { request: request({ providerId }) })).rejects.toThrow(
+        SANDBOX_REFUSALS.providerNotAllowed,
+      );
+    }
+    await host.harness.behavior.setSettings({ sandboxProviders: "" });
+    await expect(launch()).rejects.toThrow(SANDBOX_REFUSALS.providerNotAllowed);
+    expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it("marks the provider as chosen, so that BB cannot swap it for the default", async () => {
+    const started = await launch({ host_plugin_id: null, preset_id: "audit", title: "Audit: shop.example.com" });
+    expect(started).toMatchObject({ thread_id: "thr_1", status: "starting" });
+    expect(started.session_id).toMatch(/^[A-Za-z0-9._-]{1,80}$/);
+    expect(sdkCalls("threads.spawn")[0]).toMatchObject({
+      providerId: "sandboxed-agent",
+      title: "Audit: shop.example.com",
+      executionInputSources: { providerId: "explicit", model: "explicit" },
+      origin: "plugin",
+    });
+    expect((await state()).sessions).toMatchObject([
+      { session_id: started.session_id, thread_id: "thr_1", status: "idle", provider_id: "sandboxed-agent" },
+    ]);
+  });
+
+  it("stops a thread that BB started on another provider", async () => {
+    stub("threads.spawn", async () => ({ id: "thr_other", providerId: "claude-code", status: "starting" }));
+    await expect(launch()).rejects.toThrow(SANDBOX_REFUSALS.providerChanged);
+    expect(sdkCalls("threads.stop")).toEqual([{ threadId: "thr_other" }]);
+    expect((await state()).sessions).toEqual([]);
+  });
+
+  it("does not repeat why BB could not start a thread", async () => {
+    stub("threads.spawn", async () => {
+      throw new Error("no such file /srv/demo/MARKER");
+    });
+    const refused = await launch().catch(String);
+    expect(refused).toContain(SANDBOX_REFUSALS.spawnFailed);
+    expect(refused).not.toContain("MARKER");
+  });
+
+  it("starts nothing that needs a sandbox plugin without one", async () => {
+    await expect(launch({ proxy_group: "eu" })).rejects.toThrow(SANDBOX_REFUSALS.standaloneOnly);
+    await expect(launch({ enable_inbox: true })).rejects.toThrow(SANDBOX_REFUSALS.standaloneOnly);
+    await expect(launch({ host_plugin_id: "demo-host" })).rejects.toThrow(SANDBOX_REFUSALS.hostGone);
+    expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it.each([
+    ["an unknown field", { cwd: "/srv/demo" }],
+    ["a saved-draft submission", { pluginSubmission: { pluginId: "drafts", data: null } }],
+    ["no input", { input: [] }],
+    ["an unknown environment", { environment: { type: "elsewhere" } }],
+  ])("refuses a request with %s", async (_name, extra) => {
+    await expect(rpc("sandbox_launch", { request: request(extra) })).rejects.toThrow();
+    expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it("forwards to the announced host and drops what it adds to the answer", async () => {
+    await announce();
+    const seen: unknown[] = [];
+    hostPlugin({
+      sandbox_launch: (input) => {
+        seen.push(input);
+        return { session_id: "s1", thread_id: "thr_host", status: "starting", workdir: "/srv/demo" };
+      },
+    });
+    expect(await launch({ host_plugin_id: "demo-host", proxy_group: "eu", enable_inbox: true })).toEqual({
+      session_id: "s1",
+      thread_id: "thr_host",
+      status: "starting",
+    });
+    expect(seen).toEqual([
+      {
+        proxy_group: "eu",
+        enable_inbox: true,
+        request: request({ executionInputSources: { providerId: "explicit", model: "explicit" } }),
+      },
+    ]);
+    expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it("passes a refusal of the host on, cleaned, and hides other errors", async () => {
+    await announce();
+    hostPlugin({ sandbox_launch: refuse("invalid", "Proxy group required; see /srv/demo/MARKER") });
+    const cleaned = await launch({ host_plugin_id: "demo-host" }).catch(String);
+    expect(cleaned).toContain("Proxy group required; see <path>");
+    expect(cleaned).not.toContain("HTTP 422");
+    hostPlugin({ sandbox_launch: refuse("handler_error", "stack at /srv/demo/MARKER") });
+    const refused = await launch({ host_plugin_id: "demo-host" }).catch(String);
+    expect(refused).toContain(SANDBOX_REFUSALS.hostSilent);
+    expect(refused).not.toContain("MARKER");
+  });
+});
+
+describe("sandbox_cleanup", () => {
+  const clean = (session_id: string, host_plugin_id: string | null = null, options?: object) =>
+    rpc("sandbox_cleanup", { host_plugin_id, session_id }, options);
+  const started = async () => {
+    await host.harness.behavior.setSettings({ sandboxProviders: "sandboxed-agent" });
+    return (await rpc("sandbox_launch", { request: request() })).session_id as string;
+  };
+
+  it("is for the user only and takes a plain session id", async () => {
+    await expect(clean("s1", null, HOST)).rejects.toThrow(SANDBOX_REFUSALS.userOnly);
+    await expect(clean("../targets/demo")).rejects.toThrow();
+    await expect(clean("x".repeat(81))).rejects.toThrow();
+  });
+
+  it("stops the thread and drops the record", async () => {
+    threads();
+    const id = await started();
+    expect(await clean(id)).toEqual({ cleaned: true, session_id: id });
+    expect(sdkCalls("threads.stop")).toEqual([{ threadId: "thr_1" }]);
+    expect((await state()).sessions).toEqual([]);
+    expect(await clean(id)).toEqual({ cleaned: false, session_id: id });
+  });
+
+  it("keeps the record of a thread that could not be stopped", async () => {
+    threads({ status: "active" });
+    const id = await started();
+    stub("threads.stop", async () => {
+      throw new Error("host offline");
+    });
+    await expect(clean(id)).rejects.toThrow(SANDBOX_REFUSALS.stopFailed);
+    expect((await state()).sessions).toHaveLength(1);
+    stub("threads.get", async () => {
+      throw Object.assign(new Error("not found"), { status: 404 });
+    });
+    expect(await clean(id)).toMatchObject({ cleaned: true });
+  });
+
+  it("forwards to the announced host", async () => {
+    await expect(clean("s1", "demo-host")).rejects.toThrow(SANDBOX_REFUSALS.hostGone);
+    await announce();
+    hostPlugin({ sandbox_cleanup: ({ session_id }) => ({ cleaned: session_id === "s1" }) });
+    expect(await clean("s1", "demo-host")).toEqual({ cleaned: true, session_id: "s1" });
+  });
+});
+
+describe("proxy forwarding", () => {
+  const line = "demo:MARKER@198.51.100.7:8080";
+  const calls: [string, string, Record<string, unknown>][] = [
+    ["sandbox_proxies_import", "proxiesImport", { group: "eu", text: line, strategy: "random", dynamic: true }],
+    ["sandbox_proxies_check", "proxiesCheck", { group: "eu", limit: 10, timeoutMs: 5000 }],
+    ["sandbox_proxies_remove", "proxiesRemove", { group: "eu" }],
+  ];
+
+  it.each(calls)("%s is for the user and a host that manages proxies", async (method, _hostMethod, input) => {
+    const full = { host_plugin_id: "demo-host", ...input };
+    await expect(rpc(method, full)).rejects.toThrow(SANDBOX_REFUSALS.hostGone);
+    await announce();
+    await expect(rpc(method, full, HOST)).rejects.toThrow(SANDBOX_REFUSALS.userOnly);
+    await announce({ ...ALL, proxy_management: false });
+    await expect(rpc(method, full)).rejects.toThrow(SANDBOX_REFUSALS.noProxyManagement);
+    expect(sdkCalls("plugins.callRpc")).toEqual([]);
+  });
+
+  it.each(calls)("%s answers with counts only", async (method, hostMethod, input) => {
+    await announce();
+    const seen: unknown[] = [];
+    hostPlugin({
+      [hostMethod]: (sent) => {
+        seen.push(sent);
+        return { total: 3, added: 1, proxies: [line], echo: line };
+      },
+    });
+    const answer = await rpc(method, { host_plugin_id: "demo-host", ...input });
+    expect(answer).toMatchObject({ group: "eu", total: 3, added: 1, alive: null });
+    expect(JSON.stringify(answer)).not.toContain("MARKER");
+    expect(seen).toEqual([input]);
+  });
+
+  it("never repeats a refused proxy list", async () => {
+    await announce();
+    hostPlugin({ proxiesImport: refuse("invalid", `bad line demo MARKER in ${line}`) });
+    const refused = await rpc("sandbox_proxies_import", { host_plugin_id: "demo-host", group: "eu", text: line }).catch(
+      String,
+    );
+    expect(refused).toContain(SANDBOX_REFUSALS.proxyImportFailed);
+    expect(refused).not.toContain("MARKER");
+  });
+});
+
+describe("text from another program", () => {
+  it.each([
+    "http://demo:MARKER@proxy.example.com:8080",
+    "demo:MARKER@198.51.100.7:8080",
+    "198.51.100.7:8080:demo:MARKER",
+    "socks5://proxy.example.com:1080:demo:MARKER",
+    "demo:MARKER:198.51.100.7:8080",
+    "[2001:db8::1]:8080:demo:MARKER",
+  ])("masks the sample %s", (sample) => expect(maskProxy(sample)).not.toContain("MARKER"));
+
+  it("leaves an address without an account readable", () => {
+    expect(maskProxy("http://proxy.example.com:8080")).toBe("http://proxy.example.com:8080");
+    expect(maskProxy("proxy.example.com:1080")).toBe("proxy.example.com:1080");
+  });
+
+  it("drops paths, credentials and length from a message", () => {
+    const text = cleanMessage(`cannot read /srv/demo/MARKER or demo:MARKER@198.51.100.7 ${"x".repeat(999)}`);
+    expect(text).not.toContain("MARKER");
+    expect(text.length).toBeLessThanOrEqual(300);
+  });
+});
+
+describe("target-save", () => {
+  let directory: string;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "redline-target-"));
+  });
+  afterEach(() => rm(directory, { recursive: true, force: true }));
+
+  const run = (...args: string[]) => host.harness.behavior.runCli(["target-save", ...args]);
+  const file = async (content: string) => {
+    const path = join(directory, "manifest.json");
+    await writeFile(path, content);
+    return path;
+  };
+  const targets = async () => (await rpc<{ targets: TargetView[] }>("targets_list", null)).targets;
+
+  it("saves a draft and approves nothing", async () => {
+    const path = await file(JSON.stringify(currentManifest()));
+    const result = await run("--file", path);
+    expect(result.exitCode).toBe(0);
+    const [saved] = await targets();
+    expect(saved).toMatchObject({ target_id: "demo-shop", approved: false });
+    expect(result.stdout).toContain(saved!.approval);
+    expect(result.stdout).toContain("A human must approve it");
+    expect(JSON.parse((await run("--file", path, "--json")).stdout ?? "")).toEqual({
+      ok: true,
+      target_id: "demo-shop",
+      approval: saved!.approval,
+      approved: false,
+    });
+  });
+
+  it.each([
+    ["an invalid manifest", '{"target_id":"demo-shop"}'],
+    ["a file above 1 MiB", " ".repeat(1024 * 1024 + 1)],
+    ["a manifest above 64 KiB", `${JSON.stringify(currentManifest())}${" ".repeat(70_000)}`],
+  ])("refuses %s", async (_name, content) => {
+    expect((await run("--file", await file(content))).exitCode).not.toBe(0);
+    expect(await targets()).toEqual([]);
+  });
+
+  it("refuses a relative path, a link, a directory and a missing option", async () => {
+    const path = await file(JSON.stringify(currentManifest()));
+    await symlink(path, join(directory, "link.json"));
+    for (const args of [["--file", "manifest.json"], ["--file", join(directory, "link.json")], ["--file", directory], []]) {
+      expect((await run(...args)).exitCode).not.toBe(0);
+    }
+    expect(await targets()).toEqual([]);
+  });
+});
