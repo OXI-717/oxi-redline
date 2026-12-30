@@ -393,25 +393,43 @@ impl SandboxSpec {
 mod tests {
     use super::*;
 
-    fn spec() -> SandboxSpec {
-        // Short enough for a Unix socket path inside.
-        let base = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
+    /// A spec with a run directory of its own. The directory goes away with the
+    /// value, also when the test fails.
+    struct TestSpec {
+        spec: SandboxSpec,
+        _run: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestSpec {
+        type Target = SandboxSpec;
+        fn deref(&self) -> &SandboxSpec {
+            &self.spec
+        }
+    }
+
+    impl std::ops::DerefMut for TestSpec {
+        fn deref_mut(&mut self) -> &mut SandboxSpec {
+            &mut self.spec
+        }
+    }
+
+    fn spec() -> TestSpec {
+        // Short enough for a Unix socket path inside, and the tests look for `/home/`.
+        let temp = std::env::temp_dir();
+        let base = if temp.as_os_str().len() <= 60 && !temp.starts_with("/home") {
+            temp
         } else {
-            std::env::temp_dir()
+            PathBuf::from("/tmp")
         };
-        let root = base.join(format!(
-            "rl-sb-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let run = tempfile::Builder::new()
+            .prefix("rl-sb-")
+            .tempdir_in(base)
+            .unwrap();
+        let root = run.path().to_path_buf();
         std::fs::create_dir_all(root.join("input")).unwrap();
         std::fs::create_dir_all(root.join("work")).unwrap();
         std::fs::write(root.join("ca.pem"), "cert").unwrap();
-        SandboxSpec {
+        let spec = SandboxSpec {
             program: PathBuf::from("/usr/bin/python3"),
             args: vec!["-c".to_owned(), "print(1)".to_owned()],
             run_root: root.clone(),
@@ -421,7 +439,20 @@ mod tests {
             ca_file: Some(root.join("ca.pem")),
             proxy_socket: None,
             env: vec![("TZ".to_owned(), "UTC".to_owned())],
-        }
+        };
+        TestSpec { spec, _run: run }
+    }
+
+    #[test]
+    fn run_directories_do_not_outlive_a_test() {
+        let root = spec().run_root.clone();
+        assert!(!root.exists(), "{}", root.display());
+        let failed = std::panic::catch_unwind(|| {
+            let spec = spec();
+            std::panic::panic_any(spec.run_root.clone());
+        });
+        let root = failed.unwrap_err().downcast::<PathBuf>().unwrap();
+        assert!(!root.exists(), "{}", root.display());
     }
 
     #[test]
@@ -611,7 +642,7 @@ mod tests {
     fn only_the_socket_of_the_proxy_is_mounted() {
         let spec = spec();
         let (path, _listener) = proxy_socket(&spec);
-        let args = spec.with_proxy_socket(&path).bwrap_args().unwrap();
+        let args = spec.clone().with_proxy_socket(&path).bwrap_args().unwrap();
         let source = std::fs::canonicalize(&path).unwrap().display().to_string();
         assert!(
             args.windows(3)
@@ -672,6 +703,7 @@ mod tests {
         );
         spec.args = vec!["-c".to_owned(), script];
         let status = spec
+            .clone()
             .with_proxy_socket(&path)
             .command()
             .unwrap()
