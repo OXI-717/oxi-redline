@@ -80,19 +80,28 @@ function maskAccount(word: string): string {
   return `${word.slice(0, start)}<credentials>${word.slice(at)}`;
 }
 
+const maskAccounts = (text: string) => text.replace(/\S+/g, maskAccount);
+
 /**
  * A report of a host: redacted and bounded, with its lines, Markdown and API
  * paths kept. Accounts go first, or the e-mail rule would take the end of a
  * password for an address and leave its start.
  */
-export function cleanReportMarkdown(text: string): string {
-  return sanitizeField(text.replace(/\S+/g, maskAccount), MAX_REPORT_CHARACTERS);
+export function cleanReportMarkdown(text: string): { markdown: string; truncated: boolean } {
+  const clean = sanitizeBeforeHash(maskAccounts(text));
+  return {
+    markdown: sanitizeField(clean, MAX_REPORT_CHARACTERS),
+    // Told after redaction: a marker can be longer than the secret it replaces.
+    truncated: Array.from(clean).length > MAX_REPORT_CHARACTERS,
+  };
 }
 
 /** A file name to save a report under, without a directory. */
 function reportName(filename: string): string {
-  const base = filename.slice(filename.lastIndexOf("/") + 1).slice(-100);
-  return sanitizeBeforeHash(base).replace(/[^\p{L}\p{N}._-]/gu, "_").replace(/^\.+/, "") || "findings.md";
+  // Redacted whole: a cut first could take off the words that show a secret.
+  const clean = sanitizeBeforeHash(maskAccounts(filename));
+  const base = clean.slice(clean.lastIndexOf("/") + 1).slice(-100);
+  return base.replace(/[^\p{L}\p{N}._-]/gu, "_").replace(/^\.+/, "") || "findings.md";
 }
 
 const hostReport = reportOutput.extend({
@@ -415,14 +424,13 @@ export function sandboxService({
         );
         // The report of another session must never be shown under this one.
         if (report.session_id !== sessionId) throw new Error("another session");
-        const markdown = cleanReportMarkdown(report.markdown);
+        const { markdown, truncated } = cleanReportMarkdown(report.markdown);
         const updated = Date.parse(report.updated_at ?? "");
         return {
           ...report,
           filename: reportName(report.filename),
           markdown,
-          // Redaction changes the length, so the cut is told by the limit itself.
-          truncated: report.truncated || Array.from(report.markdown).length > MAX_REPORT_CHARACTERS,
+          truncated: report.truncated || truncated,
           updated_at: Number.isNaN(updated) ? null : new Date(updated).toISOString(),
         };
       } catch (error) {

@@ -554,7 +554,7 @@ const dirty = [
 
 describe("cleanReportMarkdown", () => {
   it("hides secrets and keeps Markdown, line breaks and API paths", () => {
-    const clean = cleanReportMarkdown(dirty);
+    const clean = cleanReportMarkdown(dirty).markdown;
     for (const secret of [...Object.values(SECRETS), "MARKER"]) expect(clean).not.toContain(secret);
     expect(clean.split("\n")).toHaveLength(dirty.split("\n").length);
     expect(clean).toContain("# Report\n\n## Finding 1\n\n`POST /api/v1/auth/login`");
@@ -562,11 +562,14 @@ describe("cleanReportMarkdown", () => {
     expect(clean).toContain("@app.example.com/api/v1/me");
     expect(clean).toContain("@proxy.example.com:8080");
     expect(clean).toContain("- [link](ftp://");
-    expect(cleanReportMarkdown(clean)).toBe(clean);
+    expect(cleanReportMarkdown(clean).markdown).toBe(clean);
   });
 
   it("is bounded", () => {
-    expect(cleanReportMarkdown("line\n".repeat(40_000))).toHaveLength(131_072);
+    const cut = cleanReportMarkdown("line\n".repeat(40_000));
+    expect(cut.markdown).toHaveLength(131_072);
+    expect(cut.truncated).toBe(true);
+    expect(cleanReportMarkdown("line").truncated).toBe(false);
   });
 
   it("takes linear time on long runs without spaces", () => {
@@ -612,6 +615,25 @@ describe("sandbox_report", () => {
     await announce();
     reporting(() => answer({ markdown: "line\n".repeat(40_000) }));
     expect(await report()).toMatchObject({ truncated: true });
+  });
+
+  it("marks a report that only redaction made too long as truncated", async () => {
+    await announce();
+    reporting(() => answer({ markdown: `${"x".repeat(131_050)}\ntoken=a\nEND` }));
+    const found = await report();
+    // The cut falls inside the marker, so the marker goes as a whole.
+    expect(found.markdown).not.toContain("END");
+    expect(found.markdown.length).toBeLessThanOrEqual(131_072);
+    expect(found.truncated).toBe(true);
+  });
+
+  it.each([
+    ["a long secret", `token=${"z".repeat(110)}.md`],
+    ["a long account", `demo:${"z".repeat(110)}@files.example.com.md`],
+  ])("redacts %s in the whole file name before it shortens it", async (_name, filename) => {
+    await announce();
+    reporting(() => answer({ filename }));
+    expect((await report()).filename).not.toContain("zzz");
   });
 
   it("refuses without the capability, also for a host that does not send the field", async () => {
