@@ -382,6 +382,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       requireUser(caller, SANDBOX_REFUSALS.userOnly);
       return sandbox.cleanup(input);
     },
+    sandbox_report: (input, { experimental_caller: caller }) => {
+      requireUser(caller, SANDBOX_REFUSALS.userOnly);
+      return sandbox.reportSession(input.session_id);
+    },
     sandbox_proxies_import: (input, { experimental_caller: caller }) => {
       requireUser(caller, SANDBOX_REFUSALS.userOnly);
       return sandbox.proxies("proxiesImport", input);

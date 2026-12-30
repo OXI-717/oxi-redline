@@ -17,6 +17,8 @@ export const capabilities = z
     proxy_management: z.boolean(),
     disposable_inbox: z.boolean(),
     session_cleanup: z.boolean(),
+    /** A host that predates reports does not send it. */
+    session_reports: z.boolean().default(false),
   })
   .strict();
 export type SandboxCapabilities = z.infer<typeof capabilities>;
@@ -151,6 +153,20 @@ export const launchOutput = z.object({
 
 export const cleanupInput = z.object({ host_plugin_id: pluginId.nullable(), session_id: sessionId }).strict();
 export const cleanupOutput = z.object({ cleaned: z.boolean(), session_id: z.string() });
+
+export const reportInput = z
+  .object({ session_id: sessionId.refine((id) => id !== ".", "A session id cannot be .") })
+  .strict();
+export const reportOutput = z.object({
+  session_id: z.string(),
+  found: z.boolean(),
+  filename: z.string(),
+  markdown: z.string(),
+  truncated: z.boolean(),
+  bytes: z.number().int().nonnegative(),
+  updated_at: z.string().nullable(),
+});
+export type SandboxReport = z.infer<typeof reportOutput>;
 
 const group = z.string().min(1).max(64);
 export const proxiesImportInput = z

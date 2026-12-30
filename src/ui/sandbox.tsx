@@ -11,7 +11,14 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import type { panelContract } from "../api";
-import type { SandboxPreset, SandboxSession, SandboxState, ProxiesResult, ProxyGroup } from "../sandbox-api";
+import type {
+  SandboxPreset,
+  SandboxReport,
+  SandboxSession,
+  SandboxState,
+  ProxiesResult,
+  ProxyGroup,
+} from "../sandbox-api";
 import { PROXY_SCHEMES, PROXY_STRATEGIES, SANDBOX_REFUSALS } from "../sandbox-shared";
 import { Badge } from "./components/badge";
 import { Button } from "./components/button";
@@ -258,11 +265,73 @@ function Mailbox({ address }: { address: string }) {
   );
 }
 
+/** Saves text as a file of the browser; nothing is sent anywhere. */
+function download(filename: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // Some browsers read the address only after the click has returned.
+  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+function Report({ report, onClose }: { report: SandboxReport; onClose: () => void }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState<boolean | null>(null);
+  return (
+    <div data-report className="flex w-full min-w-0 flex-col gap-2 rounded-md border border-border p-2">
+      {report.found ? (
+        <>
+          <span className="break-all font-mono text-xs text-muted-foreground">{report.filename}</span>
+          {report.truncated ? <p className="text-xs text-muted-foreground">{t("sandbox.reportTruncated")}</p> : null}
+          <pre className="m-0 max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-2 font-mono text-xs">
+            {report.markdown}
+          </pre>
+        </>
+      ) : (
+        <p role="status" className="text-muted-foreground">
+          {t("sandbox.reportMissing")}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {report.found ? (
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label={t("sandbox.reportCopyNamed")}
+              onClick={() => void experimental_copyToClipboard({ text: report.markdown }).then(setCopied)}
+            >
+              {t("sandbox.reportCopy")}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => download(report.filename, report.markdown)}>
+              {t("sandbox.reportDownload")}
+            </Button>
+          </>
+        ) : null}
+        <Button variant="ghost" size="sm" onClick={onClose}>
+          {t("sandbox.reportClose")}
+        </Button>
+        {copied === null ? null : (
+          <span role="status" className="text-xs text-muted-foreground">
+            {t(copied ? "sandbox.copied" : "sandbox.copyFailed")}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Session({ data, session, reload }: { data: SandboxState; session: SandboxSession; reload: () => void }) {
   const rpc = useRpc<typeof panelContract>();
   const navigate = useBbNavigate();
   const { t } = useI18n();
   const { pending, error, act } = useAction(t("sandbox.cleanFailed"));
+  const reading = useAction(t("sandbox.reportFailed"));
+  const [report, setReport] = useState<SandboxReport | null>(null);
   const title = session.title || session.session_id;
   const progress = session.progress?.trim() ?? "";
   return (
@@ -302,6 +371,23 @@ function Session({ data, session, reload }: { data: SandboxState; session: Sandb
             >
               {t("sandbox.open")}
             </Button>
+            {data.capabilities.session_reports ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={reading.pending}
+                aria-label={t("sandbox.reportNamed", { title })}
+                onClick={() => {
+                  // An earlier answer must not pass for this one.
+                  setReport(null);
+                  reading.act(async () =>
+                    setReport(await rpc.call("sandbox_report", { session_id: session.session_id })),
+                  );
+                }}
+              >
+                {t("sandbox.report")}
+              </Button>
+            ) : null}
             {data.capabilities.session_cleanup ? (
               <Button
                 variant="destructive"
@@ -323,6 +409,10 @@ function Session({ data, session, reload }: { data: SandboxState; session: Sandb
             ) : null}
           </span>
           {error === null ? null : <Failure>{refusal(t, error)}</Failure>}
+          {reading.error === null ? null : <Failure>{refusal(t, reading.error)}</Failure>}
+          {report === null || !data.capabilities.session_reports ? null : (
+            <Report report={report} onClose={() => setReport(null)} />
+          )}
         </CardContent>
       </Card>
     </li>

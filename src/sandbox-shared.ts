@@ -17,4 +17,5 @@ export const SANDBOX_REFUSALS = {
   proxyImportFailed: "The sandbox plugin refused the proxy list",
   stopFailed: "The sandbox thread could not be stopped; try again",
   spawnFailed: "The sandbox thread could not be started",
+  noReports: "The sandbox plugin does not provide session reports",
 } as const;
