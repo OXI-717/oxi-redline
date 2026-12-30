@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { experimental_PluginRpcRefusal as RpcRefusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { CHANGED } from "./changed";
-import { sanitizeBeforeHash } from "./contracts/index";
+import { sanitizeBeforeHash, sanitizeField } from "./contracts/index";
 import {
   SANDBOX_REFUSALS,
   capabilities,
@@ -62,6 +62,12 @@ export function cleanMessage(text: string): string {
     .replace(/[\w.-]+:\d{1,5}:[^\s:]+:\S+/g, "<proxy>")
     .replace(/(?<![\w.])(?:[A-Za-z]:\\|\\\\|~?\/)[^\s"'`,;()<>]+/g, "<path>")
     .slice(0, 300);
+}
+
+/** A progress line from a host: redacted and bounded before the panel sees it. */
+export function cleanProgress(progress: string | null | undefined): string | null | undefined {
+  if (progress === undefined || progress === null) return progress;
+  return sanitizeField(cleanMessage(progress), 240);
 }
 
 /** A sample proxy without its account, whatever form the host wrote it in. */
@@ -142,7 +148,11 @@ export function sandboxService({
         ...group,
         sample: group.sample === null ? null : maskProxy(group.sample),
       })),
-      sessions: snapshot.sessions.map((session) => ({ ...session, title: sanitizeBeforeHash(session.title) })),
+      sessions: snapshot.sessions.map((session) => ({
+        ...session,
+        title: sanitizeBeforeHash(session.title),
+        ...(session.progress === undefined ? {} : { progress: cleanProgress(session.progress) }),
+      })),
     };
   };
 

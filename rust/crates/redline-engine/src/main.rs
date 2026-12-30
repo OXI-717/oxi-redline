@@ -113,6 +113,9 @@ struct LoadArgs {
     proxy: SocketAddr,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100_000))]
     virtual_users: u32,
+    /// PEM file with a private CA for the target; refused on external-owned manifests.
+    #[arg(long, value_name = "FILE")]
+    target_ca_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -189,6 +192,7 @@ fn load_command(args: &LoadArgs) -> ExitCode {
             SecretString::new(scenario),
             args.virtual_users,
             args.proxy,
+            args.target_ca_file.as_deref(),
         )
     };
     match run() {

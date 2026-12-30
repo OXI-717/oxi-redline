@@ -2,20 +2,23 @@
 mod config;
 mod metrics;
 pub(crate) mod session;
+mod target_ca;
 mod transport;
 mod vu;
 mod watchdog;
 
 use std::{
     net::SocketAddr,
+    path::Path,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use redline_core::{
     SecretString,
-    contracts::{NetworkProfile, TargetManifest},
+    contracts::{Contour, NetworkProfile, TargetManifest},
 };
+use rustls::pki_types::CertificateDer;
 use tokio::{
     sync::watch,
     task::JoinSet,
@@ -39,10 +42,12 @@ pub fn run_cli(
     scenario: SecretString,
     virtual_users: u32,
     proxy: SocketAddr,
+    target_ca_file: Option<&Path>,
 ) -> Result<bool, &'static str> {
     if manifest.network_profile != NetworkProfile::Load {
         return Err("manifest must permit load");
     }
+    check_target_ca(&manifest, target_ca_file)?;
     if virtual_users > manifest.max_concurrency {
         return Err("virtual_users exceeds max_concurrency");
     }
@@ -50,6 +55,7 @@ pub fn run_cli(
     drop(scenario);
     plan.validate(&manifest, virtual_users, proxy)?;
     plan.authorize(&manifest)?;
+    let tls = load_tls(&manifest, target_ca_file, &[])?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -63,7 +69,7 @@ pub fn run_cli(
             manifest,
             users: virtual_users,
             proxy,
-            tls: Tls::public(),
+            tls,
         },
         &output,
         failed,
@@ -74,6 +80,32 @@ pub fn run_cli(
     let written = output.finish(completed);
     fuse.disarm();
     Ok(completed && written)
+}
+
+/// A private target CA is only meaningful on non-external contours.
+pub(crate) fn check_target_ca(
+    manifest: &TargetManifest,
+    target_ca_file: Option<&Path>,
+) -> Check<()> {
+    if target_ca_file.is_some() && manifest.contour == Contour::ExternalOwned {
+        return Err("target CA file is not allowed on an external-owned contour");
+    }
+    Ok(())
+}
+
+/// Builds the load TLS configuration from the public roots, any lab roots and
+/// the optional private target CA file.
+pub(crate) fn load_tls(
+    manifest: &TargetManifest,
+    target_ca_file: Option<&Path>,
+    extra_roots: &[CertificateDer<'static>],
+) -> Check<Tls> {
+    check_target_ca(manifest, target_ca_file)?;
+    let mut roots = extra_roots.to_vec();
+    if let Some(path) = target_ca_file {
+        roots.extend(target_ca::read_target_ca(path)?);
+    }
+    Tls::with_extra_roots(&roots)
 }
 
 pub(crate) struct Input {

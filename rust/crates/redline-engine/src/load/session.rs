@@ -1,7 +1,7 @@
 //! `serve --stdio`, `action=load`: the load run of a session, through a proxy
 //! of its own unless the job names one.
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc, time::Duration};
 
 use redline_core::{
     SecretString,
@@ -19,11 +19,10 @@ use crate::{
 };
 
 use super::{
-    Input,
+    Input, check_target_ca,
     config::{Model, Plan},
-    drive,
+    drive, load_tls,
     metrics::{MetricWriter, Output, Totals},
-    transport::Tls,
     watchdog::Fuse,
 };
 
@@ -48,10 +47,16 @@ struct Request {
     plan: Plan,
     users: u32,
     proxy: Option<SocketAddr>,
+    target_ca_file: Option<PathBuf>,
 }
 
 fn request(job: &Job) -> Result<Request, Failure> {
-    job.only_parameters(&["scenario_path", "virtual_users", "proxy_addr"])?;
+    job.only_parameters(&[
+        "scenario_path",
+        "virtual_users",
+        "proxy_addr",
+        "target_ca_file",
+    ])?;
     job.require_level(Level::L2)?;
     let manifest = job.gate.manifest();
     if manifest.network_profile != NetworkProfile::Load {
@@ -78,6 +83,14 @@ fn request(job: &Job) -> Result<Request, Failure> {
         .map(Path::new)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| Failure::parameters("scenario_path must be an absolute path"))?;
+    let target_ca_file = text(parameters, "target_ca_file")?
+        .map(PathBuf::from)
+        .map(|path| {
+            path.is_absolute()
+                .then_some(path)
+                .ok_or_else(|| Failure::parameters("target_ca_file must be an absolute path"))
+        })
+        .transpose()?;
     // The scenario may carry credentials: it is never echoed.
     let scenario = SecretString::new(
         read_bounded(path)
@@ -86,7 +99,12 @@ fn request(job: &Job) -> Result<Request, Failure> {
     let mut plan =
         Plan::parse(&scenario).map_err(|reason| Failure::new("invalid-input", reason))?;
     plan.run_id = job.session.run_id().to_owned();
-    Ok(Request { plan, users, proxy })
+    Ok(Request {
+        plan,
+        users,
+        proxy,
+        target_ca_file,
+    })
 }
 
 /// A load proxy on loopback with a health listener, both on free ports.
@@ -118,8 +136,10 @@ pub(crate) async fn run(job: &Job) -> Result<CommitOutcome, Failure> {
         mut plan,
         users,
         proxy,
+        target_ca_file,
     } = request(job)?;
     let manifest = job.gate.manifest().clone();
+    check_target_ca(&manifest, target_ca_file.as_deref()).map_err(Failure::scope)?;
     let (running, address) = match proxy {
         Some(address) => (None, address),
         None => {
@@ -139,8 +159,12 @@ pub(crate) async fn run(job: &Job) -> Result<CommitOutcome, Failure> {
         stop(running).await;
         return Err(failure);
     }
-    let tls = Tls::with_extra_roots(&job.options.extra_roots())
-        .map_err(|reason| Failure::new("internal", reason))?;
+    let tls = load_tls(
+        &manifest,
+        target_ca_file.as_deref(),
+        &job.options.extra_roots(),
+    )
+    .map_err(|reason| Failure::new("invalid-input", reason))?;
     let summary = json!({
         "host": plan.host,
         "port": plan.port,

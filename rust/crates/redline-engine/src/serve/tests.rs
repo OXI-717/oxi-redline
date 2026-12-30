@@ -245,11 +245,9 @@ async fn a_closed_port_has_no_data_and_never_passes() {
     );
 }
 
-/// A load job through the own proxy against the lab target.
-async fn load_job(rig: &lab::Lab, websocket: bool) -> (u8, Vec<Message>) {
-    // What `serve` fills in itself is left out of the scenario.
-    let scenario: String = rig
-        .yaml
+/// The scenario of a load job, without what `serve` fills in itself.
+fn load_scenario(rig: &lab::Lab, websocket: bool) -> String {
+    rig.yaml
         .lines()
         .filter(|line| {
             let line = line.trim_start();
@@ -259,10 +257,14 @@ async fn load_job(rig: &lab::Lab, websocket: bool) -> (u8, Vec<Message>) {
                 && (websocket || !line.starts_with("websocket:"))
         })
         .map(|line| format!("{line}\n"))
-        .collect();
+        .collect()
+}
+
+/// A load job through the own proxy against the lab target.
+async fn load_job(rig: &lab::Lab, websocket: bool) -> (u8, Vec<Message>) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("scenario.yaml");
-    std::fs::write(&path, scenario).unwrap();
+    std::fs::write(&path, load_scenario(rig, websocket)).unwrap();
     let parameters = json!({"action": "load", "scenario_path": path, "virtual_users": 1});
     session(vec![rig.certificate.clone()], rig.target.port(), parameters).await
 }
@@ -292,6 +294,27 @@ async fn a_load_run_goes_through_a_proxy_of_its_own() {
     // Neither the path of the scenario nor its contents are recorded.
     let output = serde_json::to_string(&frames).unwrap();
     assert!(!output.contains("scenario.yaml") && !output.contains(&lab::marker()));
+}
+
+#[tokio::test]
+async fn a_load_job_uses_the_target_ca_file_parameter() {
+    let rig = lab::Lab::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("scenario.yaml");
+    std::fs::write(&path, load_scenario(&rig, false)).unwrap();
+    let ca = directory.path().join("ca.pem");
+    std::fs::write(&ca, &rig.ca).unwrap();
+    let parameters = json!({
+        "action": "load",
+        "scenario_path": path,
+        "virtual_users": 1,
+        "target_ca_file": ca,
+    });
+    let (code, frames) = session(Vec::new(), rig.target.port(), parameters).await;
+    assert_eq!(code, 0, "{frames:?}");
+    let records = committed(&frames, CommitOutcome::Completed);
+    assert_eq!(status_of(&records, "#load"), CoverageStatus::Pass);
+    assert_eq!(summary_of(&records)["totals"]["target_errors"], 0);
 }
 
 #[tokio::test]

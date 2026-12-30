@@ -127,7 +127,7 @@ describe("sandbox_state", () => {
     expect(found.available).toBe(true);
     expect(found.allowed_providers.map((provider) => provider.id)).toEqual(["sandboxed-agent", "other-agent"]);
     expect(found.capabilities).toMatchObject({ proxy_management: false, session_cleanup: true });
-    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free"]);
+    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free", "l4-staging"]);
     for (const preset of found.presets) {
       expect(preset.prompt.en).toContain("{target}");
       expect(preset.prompt.ru).toMatch(/[а-я]/);
@@ -147,7 +147,7 @@ describe("sandbox_state", () => {
       available: true,
     });
     expect(found.proxy_groups[0]!.sample).toBe("http://***@proxy.example.com:8080");
-    expect(found.presets.length).toBe(3);
+    expect(found.presets.length).toBe(4);
     expect(JSON.stringify(found)).not.toContain("MARKER");
     expect(sdkCalls("plugins.callRpc")[0]).toMatchObject({ pluginId: "demo-host", method: "sandbox_snapshot" });
   });
@@ -190,6 +190,45 @@ describe("sandbox_state", () => {
     for (id of BAD_SESSION_IDS) {
       expect(await state()).toMatchObject({ host_error: SANDBOX_REFUSALS.hostSilent, sessions: [] });
     }
+  });
+
+  it("keeps an optional session progress string and stays compatible without it", async () => {
+    await announce();
+    const withProgress = { ...listed("s1"), progress: "Phase 2/4 · API checks" };
+    const withoutProgress = listed("s2");
+    const emptyProgress = { ...listed("s3"), progress: null };
+    hostPlugin({
+      sandbox_snapshot: () => snapshot({ sessions: [withProgress, withoutProgress, emptyProgress] }),
+    });
+    const found = await state();
+    expect(found.sessions.map((session) => session.progress)).toEqual([
+      "Phase 2/4 · API checks",
+      undefined,
+      null,
+    ]);
+    hostPlugin({
+      sandbox_snapshot: () => snapshot({ sessions: [{ ...listed("s4"), progress: "x".repeat(241) }] }),
+    });
+    expect(await state()).toMatchObject({ host_error: SANDBOX_REFUSALS.hostSilent, sessions: [] });
+  });
+
+  it("redacts tokens, proxy credentials and emails in session progress", async () => {
+    await announce();
+    const token = ["ghp", "_", "A".repeat(36)].join("");
+    const apiKey = ["sk", "-", "B".repeat(24)].join("");
+    const email = ["analyst", "@", "example.com"].join("");
+    const progress = `Phase 2/4 · API checks ${token} ${apiKey} http://proxyuser:proxypass@proxy.example.com:8080 ${email}`;
+    hostPlugin({ sandbox_snapshot: () => snapshot({ sessions: [{ ...listed("s1"), progress }] }) });
+    const value = (await state()).sessions[0]!.progress ?? "";
+    expect(value).toContain("Phase 2/4 · API checks");
+    expect(value).not.toContain(token);
+    expect(value).not.toContain(apiKey);
+    expect(value).not.toContain("proxyuser");
+    expect(value).not.toContain("proxypass");
+    expect(value).not.toContain(email);
+    expect(value).toContain("[REDACTED:token]");
+    expect(value).toContain("[REDACTED:email]");
+    expect(value.length).toBeLessThanOrEqual(240);
   });
 
   it("forgets a host that was uninstalled", async () => {

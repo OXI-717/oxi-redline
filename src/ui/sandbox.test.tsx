@@ -355,6 +355,29 @@ describe("launch card", () => {
     expect(view.queryByTestId("bb-new-thread-composer")).toBeNull();
   });
 
+  it("offers the staging L4 preset in both languages", async () => {
+    const view = await open({ sandbox_state: () => state() });
+    await view.findByTestId("bb-new-thread-composer");
+    const select = () => view.getByLabelText("Task preset") as HTMLSelectElement;
+    expect([...select().options].map((option) => option.value)).toContain("l4-staging");
+    expect([...select().options].map((option) => option.textContent)).toContain("Staging · L4 Resilience & Chains");
+    fill("Task preset", "l4-staging");
+    expect(view.getByText(/Staging\/testbed only/)).toBeTruthy();
+    expect(draft()).toContain("staging or testbed");
+    expect(draft()).toContain("health check");
+    expect(draft()).toContain("rollback");
+    expect(draft()).toContain("STATUS.md");
+    click("RU");
+    await waitFor(() => {
+      const russian = view.getByLabelText("Заготовка задачи") as HTMLSelectElement;
+      expect([...russian.options].map((option) => option.textContent)).toContain(
+        "Стенд · L4 устойчивость и цепочки",
+      );
+    });
+    expect(draft()).toContain("STATUS.md");
+    expect(draft()).toMatch(/[а-я]/);
+  });
+
   it("names a host that did not answer", async () => {
     const view = await open({
       sandbox_state: () => state({ host_error: SANDBOX_REFUSALS.hostSilent, available: false }),
@@ -365,6 +388,24 @@ describe("launch card", () => {
 });
 
 describe("sandbox list", () => {
+  it("renders a progress row when present and omits it otherwise", async () => {
+    const sessions = [
+      { ...session, progress: "Phase 2/4 · API checks" },
+      { ...session, session_id: "s2", thread_id: "thr_session_2", title: "Plain session" },
+    ];
+    const view = await open({ sandbox_state: () => state({ sessions }) });
+    const title = await view.findByText("Audit of the shop");
+    const card = within(title.closest("li")!);
+    expect(card.getByText("Progress")).toBeTruthy();
+    expect(card.getByText("Phase 2/4 · API checks")).toBeTruthy();
+    const plain = within(view.getByText("Plain session").closest("li")!);
+    expect(plain.queryByText("Progress")).toBeNull();
+    expect(plain.queryByText("Phase 2/4 · API checks")).toBeNull();
+    click("RU");
+    await waitFor(() => expect(view.getByText("Прогресс")).toBeTruthy());
+    expect(view.getByText("Phase 2/4 · API checks")).toBeTruthy();
+  });
+
   it("shows a session, copies its mailbox, opens and cleans it", async () => {
     let sessions = [session];
     const view = await open({
