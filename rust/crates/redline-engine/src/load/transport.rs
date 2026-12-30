@@ -107,11 +107,6 @@ pub struct Tls {
     ws: Arc<ClientConfig>,
 }
 impl Tls {
-    pub fn public() -> Self {
-        Self::new(RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
-    }
     /// The public roots and, in the lab rig, the roots of its targets.
     pub fn with_extra_roots(extra: &[CertificateDer<'static>]) -> Result<Self, &'static str> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

@@ -60,7 +60,7 @@ const sessionId = z
   .string()
   .regex(/^[A-Za-z0-9._:-]{1,80}$/)
   .refine((id) => !id.includes(".."), "A session id cannot contain ..");
-const session = z.object({
+export const sandboxSessionSchema = z.object({
   session_id: sessionId,
   thread_id: z.string().max(128),
   title: z.string().max(400),
@@ -70,8 +70,9 @@ const session = z.object({
   proxy_group: z.string().max(64).nullable(),
   mailbox: z.string().max(320).nullable(),
   created_at: z.string().max(64),
+  progress: z.string().max(240).nullable().optional(),
 });
-export type SandboxSession = z.infer<typeof session>;
+export type SandboxSession = z.infer<typeof sandboxSessionSchema>;
 
 /** What a host answers. Unknown keys are dropped, so nothing else reaches the panel. */
 export const hostSnapshot = z.object({
@@ -81,7 +82,7 @@ export const hostSnapshot = z.object({
   proxy_groups: z.array(proxyGroup).max(128).default([]),
   default_proxy_group: z.string().max(64).nullable().default(null),
   presets: z.array(preset).max(32).default([]),
-  sessions: z.array(session).max(200).default([]),
+  sessions: z.array(sandboxSessionSchema).max(200).default([]),
 });
 
 export const sandboxState = z.object({
@@ -95,7 +96,7 @@ export const sandboxState = z.object({
   proxy_groups: z.array(proxyGroup),
   default_proxy_group: z.string().nullable(),
   presets: z.array(preset),
-  sessions: z.array(session),
+  sessions: z.array(sandboxSessionSchema),
 });
 export type SandboxState = z.infer<typeof sandboxState>;
 

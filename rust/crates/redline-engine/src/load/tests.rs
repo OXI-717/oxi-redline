@@ -1,5 +1,8 @@
-use super::{lab::*, *};
-use redline_core::contracts::OnMetric;
+use super::{lab::*, target_ca, *};
+use redline_core::{
+    Contract, SecretString,
+    contracts::{Contour, OnMetric, TargetManifest},
+};
 use std::sync::atomic::Ordering::Relaxed;
 use tokio::time::sleep;
 
@@ -415,6 +418,129 @@ async fn regression_target_certificate_is_not_a_proxy_failure() {
     assert!(!ok);
     assert_eq!(count(&samples, "proxy_errors"), 0);
     assert!(count(&samples, "target_errors") > 0);
+}
+
+fn target_ca_pem() -> String {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["lab-web".to_owned()]).unwrap();
+    params.self_signed(&key).unwrap().pem()
+}
+
+#[test]
+fn target_ca_file_is_strict_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pem = target_ca_pem();
+    let valid = dir.path().join("valid.pem");
+    std::fs::write(&valid, &pem).unwrap();
+    assert_eq!(target_ca::read_target_ca(&valid).unwrap().len(), 1);
+
+    let missing = dir.path().join("missing.pem");
+    assert!(
+        target_ca::read_target_ca(&missing)
+            .unwrap_err()
+            .contains("does not exist")
+    );
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    assert!(target_ca::read_target_ca(&empty).is_err());
+    let garbage = dir.path().join("garbage.pem");
+    std::fs::write(&garbage, "not a certificate").unwrap();
+    assert!(
+        target_ca::read_target_ca(&garbage)
+            .unwrap_err()
+            .contains("outside a CERTIFICATE")
+    );
+    let bad = dir.path().join("bad.pem");
+    std::fs::write(
+        &bad,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    assert!(
+        target_ca::read_target_ca(&bad)
+            .unwrap_err()
+            .contains("invalid certificate")
+    );
+    assert!(
+        target_ca::read_target_ca(dir.path())
+            .unwrap_err()
+            .contains("regular file")
+    );
+    let big = dir.path().join("big.pem");
+    std::fs::write(&big, format!("{pem}{}", " ".repeat(256 * 1024))).unwrap();
+    assert!(
+        target_ca::read_target_ca(&big)
+            .unwrap_err()
+            .contains("exceeds 256 KiB")
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert!(
+            target_ca::read_target_ca(&link)
+                .unwrap_err()
+                .contains("symlink")
+        );
+    }
+    let multi = dir.path().join("multi.pem");
+    std::fs::write(&multi, format!("{pem}\n{}", target_ca_pem())).unwrap();
+    assert_eq!(target_ca::read_target_ca(&multi).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn target_ca_file_trusts_local_self_signed_http_and_websocket() {
+    let lab = Lab::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    std::fs::write(&path, &lab.ca).unwrap();
+    let roots = target_ca::read_target_ca(&path).unwrap();
+    let mut input = lab.input(1);
+    input.tls = Tls::with_extra_roots(&roots).unwrap();
+    let (ok, samples) = exercise(input).await;
+    assert!(ok);
+    assert_eq!(count(&samples, "target_errors"), 0);
+    assert!(lab.state.http.load(Relaxed) > 0);
+    assert!(lab.state.ws.load(Relaxed) > 0);
+
+    // Without the private CA the same self-signed target is still refused.
+    let mut input = lab.input(1);
+    input.plan.websocket = None;
+    input.tls = Tls::with_extra_roots(&[]).unwrap();
+    let (ok, samples) = exercise(input).await;
+    assert!(!ok);
+    assert_eq!(count(&samples, "proxy_errors"), 0);
+    assert!(count(&samples, "target_errors") > 0);
+}
+
+#[test]
+fn external_owned_contour_refuses_target_ca_file() {
+    let manifest = TargetManifest::from_json(include_str!(
+        "../../../../../schemas/v1/fixtures/target-manifest.valid.local-lab-load.json"
+    ))
+    .unwrap();
+    assert_eq!(manifest.contour, Contour::LocalLab);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, target_ca_pem()).unwrap();
+    assert!(check_target_ca(&manifest, Some(&ca)).is_ok());
+    let mut external = manifest;
+    external.contour = Contour::ExternalOwned;
+    assert!(
+        check_target_ca(&external, Some(&ca))
+            .unwrap_err()
+            .contains("external-owned")
+    );
+    assert!(check_target_ca(&external, None).is_ok());
+    let error = run_cli(
+        external,
+        SecretString::new(String::new()),
+        1,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        Some(&ca),
+    )
+    .unwrap_err();
+    assert!(error.contains("external-owned"));
 }
 
 fn refresh(ahead_ms: u64) -> config::Refresh {

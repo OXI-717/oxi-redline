@@ -270,7 +270,6 @@ pub struct Lab {
     pub state: Arc<State>,
     pub target: SocketAddr,
     pub proxy: SocketAddr,
-    #[cfg(target_os = "linux")]
     pub ca: String,
     pub roots: RootCertStore,
     pub certificate: rustls::pki_types::CertificateDer<'static>,
@@ -340,7 +339,6 @@ scenarios:
             state,
             target,
             proxy,
-            #[cfg(target_os = "linux")]
             ca: keys.cert.pem(),
             roots,
             certificate: keys.cert.der().clone(),

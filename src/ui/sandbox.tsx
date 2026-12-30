@@ -264,6 +264,7 @@ function Session({ data, session, reload }: { data: SandboxState; session: Sandb
   const { t } = useI18n();
   const { pending, error, act } = useAction(t("sandbox.cleanFailed"));
   const title = session.title || session.session_id;
+  const progress = session.progress?.trim() ?? "";
   return (
     <li data-session={session.session_id}>
       <Card>
@@ -280,6 +281,18 @@ function Session({ data, session, reload }: { data: SandboxState; session: Sandb
             <span className="w-full text-muted-foreground">{t("sandbox.proxy", { group: session.proxy_group })}</span>
           )}
           {session.mailbox === null ? null : <Mailbox address={session.mailbox} />}
+          {progress === "" ? null : (
+            <span
+              data-progress
+              className="flex w-full min-w-0 items-baseline gap-1 text-xs text-muted-foreground"
+            >
+              <span className="shrink-0 font-medium">{t("sandbox.progress")}</span>
+              <span aria-hidden="true">·</span>
+              <span className="min-w-0 truncate" title={progress}>
+                {progress}
+              </span>
+            </span>
+          )}
           <span className="ml-auto flex flex-wrap items-center gap-2">
             <Button
               variant="outline"

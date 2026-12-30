@@ -4,6 +4,8 @@ Run `redline-engine load --manifest approved.json --scenario scenario.yml --prox
 
 The example uses a synthetic lab host. Supply an approved load manifest with an exact host, port, methods and an open time window. `load` and `proxy` apply one authorization rule: every contour except `local-lab` needs a current ownership check for the host, and an external contour needs a pinned-IP check for load. A `local-lab` host needs no check, but a declared one must be current for the whole run. Allow enough time for warm-up, measurement and one second of shutdown. The proxy must pin the upstream IP. The full scenario and any credentials belong outside the repository.
 
+Optional `--target-ca-file <path>` (and the `target_ca_file` parameter of `serve --stdio` `action=load`) adds a private CA to the HTTP and WebSocket trust roots. The file must be an existing regular non-symlink PEM file of at most 256 KiB containing only valid `CERTIFICATE` blocks; an empty or malformed file is refused. It is refused fail-closed on an `external-owned` manifest. TLS verification is never disabled.
+
 ```yaml
 run_id: run_local001
 host: lab-web
