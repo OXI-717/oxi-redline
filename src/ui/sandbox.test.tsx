@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BUILT_IN_PRESETS } from "../sandbox-presets";
 import { SANDBOX_REFUSALS, type SandboxState } from "../sandbox-api";
 import { HOST_REFUSALS, en, ru, type MessageKey } from "./messages";
@@ -12,7 +12,13 @@ const state = (extra: Partial<SandboxState> = {}): SandboxState => ({
   host_plugin_id: "demo-host",
   host_name: "Demo sandbox",
   host_error: null,
-  capabilities: { proxy_groups: true, proxy_management: true, disposable_inbox: true, session_cleanup: true },
+  capabilities: {
+    proxy_groups: true,
+    proxy_management: true,
+    disposable_inbox: true,
+    session_cleanup: true,
+    session_reports: false,
+  },
   available: true,
   default_project_id: "proj_default",
   allowed_providers: [
@@ -307,7 +313,7 @@ describe("launch card", () => {
     const view = await open({
       sandbox_state: () =>
         state({
-          capabilities: { proxy_groups: false, proxy_management: false, disposable_inbox: false, session_cleanup: false },
+          capabilities: { proxy_groups: false, proxy_management: false, disposable_inbox: false, session_cleanup: false, session_reports: false },
           sessions: [session],
         }),
       sandbox_launch: () => started,
@@ -430,6 +436,92 @@ describe("sandbox list", () => {
     click("Stop and clean Audit of the shop");
     await view.findByText("No sandboxes are running.");
     expect(calls("sandbox_cleanup")[0]!.input).toEqual({ host_plugin_id: "demo-host", session_id: "s1" });
+  });
+});
+
+describe("session report", () => {
+  const capabilities = { ...state().capabilities, session_reports: true };
+  const reported = (extra: Record<string, unknown> = {}) => ({
+    session_id: "s1",
+    found: true,
+    filename: "findings.md",
+    markdown: "# Findings\n\n`/api/v1/auth/login`",
+    truncated: false,
+    bytes: 34,
+    updated_at: AT,
+    ...extra,
+  });
+  const withReport = (answer: () => unknown) =>
+    open({ sandbox_state: () => state({ capabilities, sessions: [session] }), sandbox_report: answer });
+
+  it("is not offered by a host without reports", async () => {
+    const view = await open({ sandbox_state: () => state({ sessions: [session] }) });
+    await view.findByText("Audit of the shop");
+    expect(view.queryByRole("button", { name: /report/i })).toBeNull();
+  });
+
+  it("shows, copies, downloads and closes the report", async () => {
+    const view = await withReport(() => reported());
+    await view.findByText("Audit of the shop");
+    click("Report of Audit of the shop");
+    const body = await view.findByText(/# Findings/);
+    expect(body.textContent).toBe(reported().markdown);
+    expect(body.className).toContain("whitespace-pre-wrap");
+    expect(view.queryByText(/The report is cut/)).toBeNull();
+    expect(calls("sandbox_report")[0]!.input).toEqual({ session_id: "s1" });
+    click("Copy report");
+    await view.findByText("Copied");
+    expect(view.inspection.experimental_clipboardWrites).toEqual([{ text: reported().markdown }]);
+
+    const blobs: Blob[] = [];
+    const names: string[] = [];
+    URL.createObjectURL = (blob) => (blobs.push(blob as Blob), "blob:report");
+    URL.revokeObjectURL = () => {};
+    const anchor = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      names.push(this.download);
+    });
+    click("Download .md");
+    anchor.mockRestore();
+    expect(names).toEqual(["findings.md"]);
+    expect(blobs[0]!.size).toBe(reported().markdown.length);
+
+    click("Close");
+    expect(view.queryByText(/# Findings/)).toBeNull();
+  });
+
+  it("notes a cut report, in both languages", async () => {
+    const view = await withReport(() => reported({ truncated: true }));
+    await view.findByText("Audit of the shop");
+    click("Report of Audit of the shop");
+    await view.findByText(/The report is cut/);
+    click("RU");
+    await view.findByText(/Отчёт обрезан/);
+    view.getByRole("button", { name: "Отчёт: Audit of the shop" });
+    view.getByRole("button", { name: "Скачать .md" });
+    view.getByRole("button", { name: "Закрыть" });
+  });
+
+  it("says that there is no report yet, in both languages", async () => {
+    const view = await withReport(() => reported({ found: false, markdown: "", bytes: 0, updated_at: null }));
+    await view.findByText("Audit of the shop");
+    click("Report of Audit of the shop");
+    await view.findByText(/No report yet/);
+    expect(view.queryByRole("button", { name: "Download .md" })).toBeNull();
+    click("RU");
+    await view.findByText(/Отчёт ещё не сформирован/);
+  });
+
+  it("shows a refusal", async () => {
+    const view = await withReport(() => {
+      throw new Error(SANDBOX_REFUSALS.noReports);
+    });
+    await view.findByText("Audit of the shop");
+    click("Report of Audit of the shop");
+    await view.findByRole("alert");
+    click("RU");
+    await view.findByText(ru["refusal.noReports"] as string);
   });
 });
 

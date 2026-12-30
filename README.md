@@ -116,7 +116,8 @@ A sandbox plugin announces itself with `sandbox_host_announce`:
       "proxy_groups": true,
       "proxy_management": false,
       "disposable_inbox": false,
-      "session_cleanup": true
+      "session_cleanup": true,
+      "session_reports": true
     }
   }
 }
@@ -130,10 +131,16 @@ decides itself what may start:
 | `sandbox_snapshot` | `null` | `available`, `default_project_id`, `allowed_providers`, `proxy_groups`, `default_proxy_group`, `presets`, `sessions` |
 | `sandbox_launch` | `proxy_group`, `enable_inbox`, `preset_id?`, `title?`, `request` | `session_id`, `thread_id`, `status` |
 | `sandbox_cleanup` | `session_id` | `cleaned` |
+| `sandbox_report` | `session_id` | `session_id`, `found`, `filename`, `markdown`, `truncated`, `bytes`, `updated_at` |
 | `proxiesImport`, `proxiesCheck`, `proxiesRemove` | `group` and their options | counts, see below |
 
 A `session_id` is 1 to 80 letters, digits, `.`, `_`, `:` or `-`, without `..`;
 an answer with any other one is refused.
+
+`session_reports` is optional and off when left out. With it, each session has a
+**Report** button. The host answers with the Markdown report of that session, at
+most 1,048,576 characters. Redline redacts it again and shows, copies and
+downloads at most 131,072 of them. Without a report, `found` is `false`.
 
 Proxy calls pass on counts only: `total`, `added`, `rejected`, `duplicates`,
 `checked`, `alive` and `failed`. After an import `total` stands in for a missing

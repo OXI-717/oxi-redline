@@ -10,6 +10,7 @@ import {
   capabilities,
   hostSnapshot,
   launchOutput,
+  reportOutput,
   type SandboxCapabilities,
   type SandboxLaunchRequest,
   type SandboxSession,
@@ -24,6 +25,9 @@ const MAX_SESSIONS = 100;
 const SNAPSHOT_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 120_000;
 const CHECK_TIMEOUT_MS = 600_000;
+const MAX_REPORT_CHARACTERS = 131_072;
+/** More than a host should ever send; a longer answer is refused unread. */
+const MAX_HOST_REPORT_CHARACTERS = 1_048_576;
 const RUNNING = new Set(["pending", "starting", "active", "stopping"]);
 
 const NO_CAPABILITIES: SandboxCapabilities = {
@@ -31,6 +35,7 @@ const NO_CAPABILITIES: SandboxCapabilities = {
   proxy_management: false,
   disposable_inbox: false,
   session_cleanup: false,
+  session_reports: false,
 };
 
 const hostRecord = z.object({ name: z.string(), capabilities });
@@ -63,6 +68,37 @@ export function cleanMessage(text: string): string {
     .replace(/(?<![\w.])(?:[A-Za-z]:\\|\\\\|~?\/)[^\s"'`,;()<>]+/g, "<path>")
     .slice(0, 300);
 }
+
+/** The `user:pass` of one word, kept host and path. Linear: no backtracking. */
+function maskAccount(word: string): string {
+  const at = word.lastIndexOf("@");
+  if (at < 1 || at === word.length - 1) return word;
+  const scheme = word.indexOf("://");
+  const start = scheme !== -1 && scheme < at ? scheme + 3 : /^[([{<*_|`"']*/.exec(word)![0].length;
+  const account = word.slice(start, at);
+  if (!account.includes(":") || account.startsWith("[REDACTED:")) return word;
+  return `${word.slice(0, start)}<credentials>${word.slice(at)}`;
+}
+
+/**
+ * A report of a host: redacted and bounded, with its lines, Markdown and API
+ * paths kept. Accounts go first, or the e-mail rule would take the end of a
+ * password for an address and leave its start.
+ */
+export function cleanReportMarkdown(text: string): string {
+  return sanitizeField(text.replace(/\S+/g, maskAccount), MAX_REPORT_CHARACTERS);
+}
+
+/** A file name to save a report under, without a directory. */
+function reportName(filename: string): string {
+  const base = filename.slice(filename.lastIndexOf("/") + 1).slice(-100);
+  return sanitizeBeforeHash(base).replace(/[^\p{L}\p{N}._-]/gu, "_").replace(/^\.+/, "") || "findings.md";
+}
+
+const hostReport = reportOutput.extend({
+  filename: z.string().max(4096),
+  markdown: z.string().max(MAX_HOST_REPORT_CHARACTERS),
+});
 
 /** A progress line from a host: redacted and bounded before the panel sees it. */
 export function cleanProgress(progress: string | null | undefined): string | null | undefined {
@@ -361,6 +397,36 @@ export function sandboxService({
         throw hostFailure(hostId, "sandbox_cleanup", error);
       } finally {
         changed();
+      }
+    },
+
+    async reportSession(sessionId: string) {
+      const active = await state();
+      const hostId = active.host_plugin_id;
+      if (active.host_error !== null) {
+        throw new RpcRefusal({ code: "conflict", message: SANDBOX_REFUSALS.hostSilent });
+      }
+      if (hostId === null || !active.capabilities.session_reports) {
+        throw new RpcRefusal({ code: "forbidden", message: SANDBOX_REFUSALS.noReports });
+      }
+      try {
+        const report = hostReport.parse(
+          await callHost(hostId, "sandbox_report", { session_id: sessionId }, SNAPSHOT_TIMEOUT_MS),
+        );
+        // The report of another session must never be shown under this one.
+        if (report.session_id !== sessionId) throw new Error("another session");
+        const markdown = cleanReportMarkdown(report.markdown);
+        const updated = Date.parse(report.updated_at ?? "");
+        return {
+          ...report,
+          filename: reportName(report.filename),
+          markdown,
+          // Redaction changes the length, so the cut is told by the limit itself.
+          truncated: report.truncated || Array.from(report.markdown).length > MAX_REPORT_CHARACTERS,
+          updated_at: Number.isNaN(updated) ? null : new Date(updated).toISOString(),
+        };
+      } catch (error) {
+        throw hostFailure(hostId, "sandbox_report", error);
       }
     },
 

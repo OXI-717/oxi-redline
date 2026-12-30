@@ -7,11 +7,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TargetView } from "./api";
 import { currentManifest } from "./orchestrator/testing";
 import { SANDBOX_REFUSALS, type SandboxState } from "./sandbox-api";
-import { cleanMessage, maskProxy } from "./sandbox";
+import { cleanMessage, cleanReportMarkdown, maskProxy } from "./sandbox";
 import plugin from "./server";
 
 const HOST = { experimental_caller: { kind: "plugin", pluginId: "demo-host" } } as const;
-const ALL = { proxy_groups: true, proxy_management: true, disposable_inbox: true, session_cleanup: true };
+const ALL = {
+  proxy_groups: true,
+  proxy_management: true,
+  disposable_inbox: true,
+  session_cleanup: true,
+  session_reports: true,
+};
 
 const request = (extra: Record<string, unknown> = {}) => ({
   projectId: "proj_demo",
@@ -127,7 +133,7 @@ describe("sandbox_state", () => {
     expect(found.available).toBe(true);
     expect(found.allowed_providers.map((provider) => provider.id)).toEqual(["sandboxed-agent", "other-agent"]);
     expect(found.capabilities).toMatchObject({ proxy_management: false, session_cleanup: true });
-    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free", "l4-staging"]);
+    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free", "l4-staging", "autonomous-redteam"]);
     for (const preset of found.presets) {
       expect(preset.prompt.en).toContain("{target}");
       expect(preset.prompt.ru).toMatch(/[а-я]/);
@@ -147,7 +153,7 @@ describe("sandbox_state", () => {
       available: true,
     });
     expect(found.proxy_groups[0]!.sample).toBe("http://***@proxy.example.com:8080");
-    expect(found.presets.length).toBe(4);
+    expect(found.presets.length).toBe(5);
     expect(JSON.stringify(found)).not.toContain("MARKER");
     expect(sdkCalls("plugins.callRpc")[0]).toMatchObject({ pluginId: "demo-host", method: "sandbox_snapshot" });
   });
@@ -517,6 +523,126 @@ describe("text from another program", () => {
     const text = cleanMessage(`cannot read /srv/demo/MARKER or demo:MARKER@198.51.100.7 ${"x".repeat(999)}`);
     expect(text).not.toContain("MARKER");
     expect(text.length).toBeLessThanOrEqual(300);
+  });
+});
+
+// Token-shaped inputs are written in parts.
+const SECRETS = {
+  jwt: ["eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"].join(""),
+  bearer: ["abcdefgh", "12345678"].join(""),
+  github: ["ghp", "_", "a".repeat(36)].join(""),
+  key: ["sk", "-", "b".repeat(32)].join(""),
+};
+
+const dirty = [
+  "# Report",
+  "",
+  "## Finding 1",
+  "",
+  "`POST /api/v1/auth/login` on http://app.example.com/api/v1/users accepts:",
+  "",
+  "```",
+  `Authorization: Bearer ${SECRETS.bearer}`,
+  `jwt ${SECRETS.jwt}`,
+  `git ${SECRETS.github}`,
+  `llm ${SECRETS.key}`,
+  "curl http://demo:MARKERone@app.example.com/api/v1/me",
+  "proxy demo:MARKERtwo!x@proxy.example.com:8080",
+  "```",
+  "- [link](ftp://demo:MARKERthree@files.example.com/a)",
+].join("\n");
+
+describe("cleanReportMarkdown", () => {
+  it("hides secrets and keeps Markdown, line breaks and API paths", () => {
+    const clean = cleanReportMarkdown(dirty);
+    for (const secret of [...Object.values(SECRETS), "MARKER"]) expect(clean).not.toContain(secret);
+    expect(clean.split("\n")).toHaveLength(dirty.split("\n").length);
+    expect(clean).toContain("# Report\n\n## Finding 1\n\n`POST /api/v1/auth/login`");
+    expect(clean).toContain("http://app.example.com/api/v1/users");
+    expect(clean).toContain("@app.example.com/api/v1/me");
+    expect(clean).toContain("@proxy.example.com:8080");
+    expect(clean).toContain("- [link](ftp://");
+    expect(cleanReportMarkdown(clean)).toBe(clean);
+  });
+
+  it("is bounded", () => {
+    expect(cleanReportMarkdown("line\n".repeat(40_000))).toHaveLength(131_072);
+  });
+
+  it("takes linear time on long runs without spaces", () => {
+    const started = performance.now();
+    cleanReportMarkdown("a:".repeat(200_000));
+    cleanReportMarkdown("a".repeat(400_000));
+    expect(performance.now() - started).toBeLessThan(10_000);
+  });
+});
+
+describe("sandbox_report", () => {
+  const answer = (extra: Record<string, unknown> = {}) => ({
+    session_id: "s1",
+    found: true,
+    filename: "findings.md",
+    markdown: dirty,
+    truncated: false,
+    bytes: dirty.length,
+    updated_at: "2026-01-15T11:07:49Z",
+    ...extra,
+  });
+  const report = (session_id = "s1") => rpc("sandbox_report", { session_id });
+
+  /** A host that answers both the snapshot and the report. */
+  const reporting = (method: (input: any) => unknown) =>
+    hostPlugin({ sandbox_snapshot: () => snapshot(), sandbox_report: method });
+
+  it("asks the active host and cleans what it answers", async () => {
+    await announce();
+    const seen: unknown[] = [];
+    reporting((input) => {
+      seen.push(input);
+      return answer({ filename: "/srv/demo/findings.md", secret_path: "MARKER" });
+    });
+    const found = await report();
+    expect(seen).toEqual([{ session_id: "s1" }]);
+    expect(found).toMatchObject({ session_id: "s1", found: true, filename: "findings.md", truncated: false });
+    expect(JSON.stringify(found)).not.toContain("MARKER");
+    expect(found.markdown).toContain("/api/v1/auth/login");
+  });
+
+  it("marks a report it had to cut as truncated", async () => {
+    await announce();
+    reporting(() => answer({ markdown: "line\n".repeat(40_000) }));
+    expect(await report()).toMatchObject({ truncated: true });
+  });
+
+  it("refuses without the capability, also for a host that does not send the field", async () => {
+    await expect(report()).rejects.toThrow(SANDBOX_REFUSALS.noReports);
+    const { session_reports: _omitted, ...old } = ALL;
+    await rpc("sandbox_host_announce", { host: { name: "Old sandbox", capabilities: old } }, HOST);
+    const called: unknown[] = [];
+    reporting((input) => called.push(input));
+    expect((await state()).capabilities.session_reports).toBe(false);
+    await expect(report()).rejects.toThrow(SANDBOX_REFUSALS.noReports);
+    expect(called).toEqual([]);
+  });
+
+  it("is for the user only and takes a plain session id", async () => {
+    await expect(rpc("sandbox_report", { session_id: "s1" }, HOST)).rejects.toThrow(SANDBOX_REFUSALS.userOnly);
+    for (const id of [".", ...BAD_SESSION_IDS]) await expect(report(id)).rejects.toThrow();
+    await expect(rpc("sandbox_report", { session_id: "s1", path: "x" })).rejects.toThrow();
+  });
+
+  it("refuses an answer for another session or of another shape", async () => {
+    await announce();
+    reporting(() => answer({ session_id: "s2" }));
+    await expect(report()).rejects.toThrow(SANDBOX_REFUSALS.hostSilent);
+    reporting(() => ({ found: true }));
+    await expect(report()).rejects.toThrow(SANDBOX_REFUSALS.hostSilent);
+  });
+
+  it("names a host that did not answer", async () => {
+    await announce();
+    hostPlugin({});
+    await expect(report()).rejects.toThrow(SANDBOX_REFUSALS.hostSilent);
   });
 });
 

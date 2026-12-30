@@ -32,6 +32,8 @@ import {
   proxiesOutput,
   proxiesRemoveInput,
   sandboxState,
+  reportInput,
+  reportOutput,
 } from "./sandbox-api";
 
 const count = z.number().int().nonnegative();
@@ -287,6 +289,10 @@ export const panelContract = defineRpcContract({
   sandbox_cleanup: {
     input: cleanupInput,
     output: cleanupOutput,
+  },
+  sandbox_report: {
+    input: reportInput,
+    output: reportOutput,
   },
   sandbox_proxies_import: {
     input: proxiesImportInput,
