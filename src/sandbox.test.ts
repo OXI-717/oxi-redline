@@ -82,6 +82,8 @@ const refuse = (code: string, message: string) => () => {
   });
 };
 
+const BAD_SESSION_IDS = ["", "a/b", "a\\b", "..", "a..b", "a b", "a\nb", "x".repeat(81)];
+
 function threads(extra: Record<string, unknown> = {}) {
   let number = 0;
   stub("threads.spawn", async (args) => ({ id: `thr_${(number += 1)}`, providerId: args.providerId, status: "starting" }));
@@ -161,6 +163,35 @@ describe("sandbox_state", () => {
     expect(JSON.stringify(found)).not.toContain("MARKER");
   });
 
+  const listed = (session_id: string) => ({
+    session_id,
+    thread_id: "thr_1",
+    title: "Audit",
+    status: "idle",
+    provider_id: "sandboxed-agent",
+    model: "demo-model",
+    proxy_group: null,
+    mailbox: null,
+    created_at: "2026-01-01T00:00:00.000Z",
+  });
+
+  it("lists only sessions that can be cleaned up", async () => {
+    await announce();
+    let id = "sandbox:123";
+    hostPlugin({
+      sandbox_snapshot: () => snapshot({ sessions: [listed(id)] }),
+      sandbox_cleanup: () => ({ cleaned: true }),
+    });
+    expect((await state()).sessions.map((session) => session.session_id)).toEqual([id]);
+    expect(await rpc("sandbox_cleanup", { host_plugin_id: "demo-host", session_id: id })).toEqual({
+      cleaned: true,
+      session_id: id,
+    });
+    for (id of BAD_SESSION_IDS) {
+      expect(await state()).toMatchObject({ host_error: SANDBOX_REFUSALS.hostSilent, sessions: [] });
+    }
+  });
+
   it("forgets a host that was uninstalled", async () => {
     await announce();
     hostPlugin({ sandbox_snapshot: refuse("plugin_not_found", "gone") });
@@ -236,10 +267,22 @@ describe("sandbox_launch", () => {
     ["an unknown field", { cwd: "/srv/demo" }],
     ["a saved-draft submission", { pluginSubmission: { pluginId: "drafts", data: null } }],
     ["no input", { input: [] }],
+    ["a permission mode BB does not list", { permissionMode: "workspace-write" }],
     ["an unknown environment", { environment: { type: "elsewhere" } }],
   ])("refuses a request with %s", async (_name, extra) => {
     await expect(rpc("sandbox_launch", { request: request(extra) })).rejects.toThrow();
     expect(sdkCalls("threads.spawn")).toEqual([]);
+  });
+
+  it("refuses a host answer with a session that could not be cleaned up", async () => {
+    await announce();
+    let session_id = "";
+    hostPlugin({ sandbox_launch: () => ({ session_id, thread_id: "thr_host", status: "starting" }) });
+    for (session_id of BAD_SESSION_IDS) {
+      await expect(launch({ host_plugin_id: "demo-host" })).rejects.toThrow(SANDBOX_REFUSALS.hostSilent);
+    }
+    session_id = "sandbox:123";
+    expect(await launch({ host_plugin_id: "demo-host" })).toMatchObject({ session_id });
   });
 
   it("forwards to the announced host and drops what it adds to the answer", async () => {
@@ -355,6 +398,54 @@ describe("proxy forwarding", () => {
     expect(answer).toMatchObject({ group: "eu", total: 3, added: 1, alive: null });
     expect(JSON.stringify(answer)).not.toContain("MARKER");
     expect(seen).toEqual([input]);
+  });
+
+  const counted = (method: string, answer: object) => {
+    hostPlugin({ [method]: () => answer });
+    return method === "proxiesImport"
+      ? rpc("sandbox_proxies_import", { host_plugin_id: "demo-host", group: "eu", text: line })
+      : rpc("sandbox_proxies_check", { host_plugin_id: "demo-host", group: "eu" });
+  };
+
+  it("reads the other names of import and check counts", async () => {
+    await announce();
+    expect(await counted("proxiesImport", { total: 4, invalid: 2, duplicates: 1 })).toMatchObject({
+      added: 4,
+      rejected: 2,
+      duplicates: 1,
+    });
+    expect(await counted("proxiesImport", { total: 4, added: 3, rejected: 0, invalid: 9 })).toMatchObject({
+      added: 3,
+      rejected: 0,
+    });
+    expect(await counted("proxiesCheck", { checked: 5, healthy: 3, dead: 2 })).toMatchObject({
+      checked: 5,
+      alive: 3,
+      failed: 2,
+      added: null,
+    });
+    expect(await counted("proxiesCheck", { healthy: 3, cooldown: 1 })).toMatchObject({ alive: 3, failed: 1 });
+    expect(await counted("proxiesCheck", { alive: 0, healthy: 3, failed: 0, dead: 2 })).toMatchObject({
+      alive: 0,
+      failed: 0,
+    });
+  });
+
+  it.each([
+    ["a longer timeout", { timeoutMs: 30_001 }],
+    ["a shorter timeout", { timeoutMs: 99 }],
+    ["a longer target", { target: "x".repeat(65) }],
+  ])("refuses a check with %s than hosts take", async (_name, extra) => {
+    await announce();
+    await expect(rpc("sandbox_proxies_check", { host_plugin_id: "demo-host", group: "eu", ...extra })).rejects.toThrow();
+    expect(sdkCalls("plugins.callRpc")).toEqual([]);
+  });
+
+  it.each(["socks4", "socks5h"])("refuses an import with the %s scheme", async (defaultScheme) => {
+    await announce();
+    const input = { host_plugin_id: "demo-host", group: "eu", text: line, defaultScheme };
+    await expect(rpc("sandbox_proxies_import", input)).rejects.toThrow();
+    expect(sdkCalls("plugins.callRpc")).toEqual([]);
   });
 
   it("never repeats a refused proxy list", async () => {

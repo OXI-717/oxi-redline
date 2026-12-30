@@ -263,7 +263,7 @@ describe("sandbox list", () => {
 });
 
 describe("proxy pools", () => {
-  const counts = { group: "eu", total: 3, added: 3, rejected: 0, alive: null, failed: null };
+  const counts = { group: "eu", total: 3, added: 3, rejected: 0, duplicates: null, checked: null, alive: null, failed: null };
 
   it("checks, and removes only after a second click", async () => {
     const view = await open({

@@ -378,17 +378,22 @@ export function sandboxService({
       } finally {
         changed();
       }
-      const countOf = (field: string) => {
-        const value = errorField(answer, field);
-        return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
-      };
+      // The first of these fields that holds a count. Hosts name some differently.
+      const countOf = (...fields: string[]) =>
+        fields
+          .map((field) => errorField(answer, field))
+          .find((value): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0) ?? null;
+      const imported = method === "proxiesImport";
+      const checked = method === "proxiesCheck";
       return {
         group: input.group,
         total: countOf("total"),
-        added: countOf("added"),
-        rejected: countOf("rejected"),
-        alive: countOf("alive"),
-        failed: countOf("failed"),
+        added: imported ? countOf("added", "total") : countOf("added"),
+        rejected: imported ? countOf("rejected", "invalid") : countOf("rejected"),
+        duplicates: countOf("duplicates"),
+        checked: countOf("checked"),
+        alive: checked ? countOf("alive", "healthy") : countOf("alive"),
+        failed: checked ? countOf("failed", "dead", "cooldown") : countOf("failed"),
       };
     },
   };

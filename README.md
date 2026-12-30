@@ -130,7 +130,15 @@ decides itself what may start:
 | `sandbox_snapshot` | `null` | `available`, `default_project_id`, `allowed_providers`, `proxy_groups`, `default_proxy_group`, `presets`, `sessions` |
 | `sandbox_launch` | `proxy_group`, `enable_inbox`, `preset_id?`, `title?`, `request` | `session_id`, `thread_id`, `status` |
 | `sandbox_cleanup` | `session_id` | `cleaned` |
-| `proxiesImport`, `proxiesCheck`, `proxiesRemove` | `group` and their options | counts: `total`, `added`, `rejected`, `alive`, `failed` |
+| `proxiesImport`, `proxiesCheck`, `proxiesRemove` | `group` and their options | counts, see below |
+
+A `session_id` is 1 to 80 letters, digits, `.`, `_`, `:` or `-`, without `..`;
+an answer with any other one is refused.
+
+Proxy calls pass on counts only: `total`, `added`, `rejected`, `duplicates`,
+`checked`, `alive` and `failed`. After an import `total` stands in for a missing
+`added`, and `invalid` for `rejected`. After a check `healthy` stands in for
+`alive`, and `dead`, then `cooldown`, for `failed`.
 
 `request` is the request of the BB composer, ready for `threads.spawn`. The exact
 shapes are in [`src/sandbox-api.ts`](src/sandbox-api.ts). Redline forwards these

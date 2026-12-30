@@ -55,8 +55,13 @@ const preset = z.object({
   prompt: localized,
 });
 export type SandboxPreset = z.infer<typeof preset>;
+/** One rule wherever a session is named, so every session shown can be cleaned up. */
+const sessionId = z
+  .string()
+  .regex(/^[A-Za-z0-9._:-]{1,80}$/)
+  .refine((id) => !id.includes(".."), "A session id cannot contain ..");
 const session = z.object({
-  session_id: z.string().max(80),
+  session_id: sessionId,
   thread_id: z.string().max(128),
   title: z.string().max(400),
   status: z.string().max(40),
@@ -104,7 +109,7 @@ export const sandboxLaunchRequestSchema = z
     providerId: z.string().min(1).max(128),
     model: z.string().min(1).max(200),
     reasoningLevel: z.string().min(1).max(40),
-    permissionMode: z.enum(["accept-edits", "auto", "full", "workspace-write"]),
+    permissionMode: z.enum(["accept-edits", "auto", "full"]),
     serviceTier: z.string().max(40).optional(),
     sessionOptions: z.record(z.string().max(128), z.union([z.string().max(4096), z.boolean()])).optional(),
     executionInputSources: z
@@ -138,12 +143,11 @@ export const launchInput = z
   })
   .strict();
 export const launchOutput = z.object({
-  session_id: z.string().max(80),
+  session_id: sessionId,
   thread_id: z.string().min(1).max(128),
   status: z.string().max(40),
 });
 
-const sessionId = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
 export const cleanupInput = z.object({ host_plugin_id: pluginId.nullable(), session_id: sessionId }).strict();
 export const cleanupOutput = z.object({ cleaned: z.boolean(), session_id: z.string() });
 
@@ -164,8 +168,8 @@ export const proxiesCheckInput = z
     group,
     limit: z.number().int().min(1).max(1000).optional(),
     offset: count.optional(),
-    timeoutMs: z.number().int().min(100).max(120_000).optional(),
-    target: z.string().min(1).max(512).optional(),
+    timeoutMs: z.number().int().min(100).max(30_000).optional(),
+    target: z.string().min(1).max(64).optional(),
   })
   .strict();
 export const proxiesRemoveInput = z.object({ host_plugin_id: pluginId, group }).strict();
@@ -175,6 +179,8 @@ export const proxiesOutput = z.object({
   total: count.nullable(),
   added: count.nullable(),
   rejected: count.nullable(),
+  duplicates: count.nullable(),
+  checked: count.nullable(),
   alive: count.nullable(),
   failed: count.nullable(),
 });

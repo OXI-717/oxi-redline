@@ -1,7 +1,7 @@
 // Constants of the sandbox contract that the browser needs too. No imports, so
 // that the app bundle carries no validator.
 export const PROXY_STRATEGIES = ["sticky", "round-robin", "random", "failover"] as const;
-export const PROXY_SCHEMES = ["http", "https", "socks4", "socks5", "socks5h"] as const;
+export const PROXY_SCHEMES = ["http", "https", "socks5"] as const;
 export const MAX_PROXY_TEXT = 512 * 1024;
 
 /** Refusals of this plugin. The panel translates exactly these texts. */
