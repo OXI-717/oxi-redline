@@ -414,13 +414,11 @@ mod tests {
     }
 
     fn spec() -> TestSpec {
-        // Short enough for a Unix socket path inside, and the tests look for `/home/`.
-        let temp = std::env::temp_dir();
-        let base = if temp.as_os_str().len() <= 60 && !temp.starts_with("/home") {
-            temp
-        } else {
-            PathBuf::from("/tmp")
-        };
+        // A place the sandbox accepts, short enough for a Unix socket path inside. The tests look for `/home/`.
+        let base = check_run_root(&std::env::temp_dir())
+            .ok()
+            .filter(|temp| temp.as_os_str().len() <= 60 && !temp.starts_with("/home"))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let run = tempfile::Builder::new()
             .prefix("rl-sb-")
             .tempdir_in(base)
