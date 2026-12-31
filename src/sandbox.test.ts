@@ -133,12 +133,45 @@ describe("sandbox_state", () => {
     expect(found.available).toBe(true);
     expect(found.allowed_providers.map((provider) => provider.id)).toEqual(["sandboxed-agent", "other-agent"]);
     expect(found.capabilities).toMatchObject({ proxy_management: false, session_cleanup: true });
-    expect(found.presets.map((preset) => preset.id)).toEqual(["audit", "blind", "free", "l4-staging", "autonomous-redteam"]);
+    expect(found.presets.map((preset) => preset.id)).toEqual([
+      "audit",
+      "blind",
+      "free",
+      "l4-staging",
+      "autonomous-redteam",
+      "internal-corporate-audit",
+    ]);
     for (const preset of found.presets) {
       expect(preset.prompt.en).toContain("{target}");
       expect(preset.prompt.ru).toMatch(/[а-я]/);
     }
     await expect(host.harness.behavior.setSettings({ sandboxProviders: "two words" })).rejects.toThrow();
+  });
+
+  it("offers a safe internal corporate audit in both languages", async () => {
+    const found = await state();
+    const preset = found.presets.find((entry) => entry.id === "internal-corporate-audit")!;
+    expect(preset.label).toEqual({
+      en: "Internal corporate audit · LAN / AD / backups",
+      ru: "Внутренний корпоративный аудит · LAN / AD / бэкапы",
+    });
+    expect(preset.description).toEqual({
+      en: "Safe non-destructive ransomware-path simulation: LAN map, read-only AD/ADCS, anti-lockout hygiene, backup resilience and executive+IT report",
+      ru: "Безопасная имитация пути шифровальщика без ущерба: карта LAN, разбор AD/ADCS на чтение, anti-lockout, проверка бэкапов и отчёт директору + ИТ",
+    });
+    for (const text of [preset.prompt.en, preset.prompt.ru]) {
+      for (const part of ["{target}", "anti-lockout", "ADCS", "tmp/", "STATUS.md", "findings.md", "≤ 3"]) {
+        expect(text).toContain(part);
+      }
+      expect(text.match(/^[1-5]\. /gm)).toHaveLength(5);
+      // Neutral text: no addresses of any real system.
+      expect(text).not.toMatch(/https?:|\d{1,3}(\.\d{1,3}){3}/);
+    }
+    expect(preset.prompt.en).toMatch(/backup servers and hypervisors/);
+    expect(preset.prompt.en).toMatch(/threshold is 3 or lower \(≤ 3\) or unknown, domain authentication probes are forbidden/);
+    expect(preset.prompt.ru).toMatch(/серверы бэкапов и гипервизоры/);
+    expect(preset.prompt.ru).toMatch(/пороге ≤ 3 или неизвестном пороге доменные пробы запрещены/);
+    expect(preset.prompt.ru).toMatch(/резервн[а-я]+ копи/);
   });
 
   it("shows what the host answers, without unknown fields or proxy passwords", async () => {
@@ -153,7 +186,7 @@ describe("sandbox_state", () => {
       available: true,
     });
     expect(found.proxy_groups[0]!.sample).toBe("http://***@proxy.example.com:8080");
-    expect(found.presets.length).toBe(5);
+    expect(found.presets.length).toBe(6);
     expect(JSON.stringify(found)).not.toContain("MARKER");
     expect(sdkCalls("plugins.callRpc")[0]).toMatchObject({ pluginId: "demo-host", method: "sandbox_snapshot" });
   });
