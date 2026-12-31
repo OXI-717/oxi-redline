@@ -384,6 +384,22 @@ describe("launch card", () => {
     expect(draft()).toMatch(/[а-я]/);
   });
 
+  it("offers the internal corporate audit preset in both languages", async () => {
+    const view = await open({ sandbox_state: () => state() });
+    await view.findByTestId("bb-new-thread-composer");
+    const select = view.getByLabelText("Task preset") as HTMLSelectElement;
+    expect([...select.options].map((option) => option.textContent)).toContain(
+      "Internal corporate audit · LAN / AD / backups",
+    );
+    fill("Task preset", "internal-corporate-audit");
+    expect(view.getByText(/Safe non-destructive ransomware-path simulation/)).toBeTruthy();
+    expect(draft()).toContain("anti-lockout");
+    click("RU");
+    await waitFor(() => expect(view.getByLabelText("Заготовка задачи")).toBeTruthy());
+    expect(view.getByText(/Безопасная имитация пути шифровальщика/)).toBeTruthy();
+    expect(draft()).toContain("бэкап");
+  });
+
   it("names a host that did not answer", async () => {
     const view = await open({
       sandbox_state: () => state({ host_error: SANDBOX_REFUSALS.hostSilent, available: false }),
